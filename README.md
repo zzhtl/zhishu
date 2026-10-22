@@ -1,2 +1,216 @@
-# zhishu
-一个持久化、可检索、可纠错的经验知识库，让 AI 在后续任务中真正复用经验。
+# 知书 · zhishu
+
+用 Rust 编写的本地经验知识库。AI 通过 CLI 写入、检索、纠错、评分和删除；人通过 egui 桌面端使用同一份数据。程序不生成答案，不自动评判知识，不根据使用次数增加评分。
+
+**正确优先：检索结果只是带来源和适用条件的依据，相似度和评分都不是事实正确率。没有合格结果时返回空数组，运行错误则明确报错。**
+
+## 启动
+
+需要 Rust 1.92 或更高版本。以下开发命令均在本项目目录执行；数据库和模型也留在项目内。
+
+```sh
+cargo build --release --bins
+# 首次下载固定版本的本地模型，约 488 MB；下载完成后运行不需要网络。
+./target/release/zhishu --data-dir .local/knowledge init
+# 打开桌面端；与上面的 CLI 使用相同数据目录。
+./target/release/zhishu-desktop --data-dir .local/knowledge
+```
+
+只构建命令行：`cargo build --release --no-default-features --bin zhishu`。该二进制不依赖桌面显示环境。
+
+离线安装模型：将已初始化的 `model/` 目录完整复制到目标机器，执行 `zhishu init --offline-model /path/to/model`。程序校验每个文件的 SHA-256，不接受不同模型冒充同一向量空间。模型版本与校验值见 [模型清单](assets/model-manifest.json)。
+
+安装后不指定 `--data-dir` 时，使用操作系统的用户数据目录；`zhishu status` 返回实际位置。首次命令按需启动一个本机后台进程，空闲 300 秒后退出释放模型内存；`zhishu daemon stop` 可提前退出。每个数据目录独立、同时仅有一个后台进程。
+
+## AI 调用契约
+
+CLI 结果为单个 JSON 对象，stdout 只输出结果，诊断写 stderr。`protocol_version=1`；成功退出码为 0，运行失败为 1，命令参数错误为 2。
+
+```json
+{"protocol_version":1,"request_id":"...","status":"ok","data":{"hits":[]}}
+```
+
+空数组表示没有通过检索门槛的结果。`status="error"` 表示操作失败，包含 `error.code` 和 `error.message`，不能当作“没有相关经验”。`zhishu schema` 可取得输入字段和限制。
+
+### 建议工作顺序
+
+1. 任务开始时检索相关经验，核对来源、项目和适用条件；错误码、函数名可用关键词模式。
+2. 依据当前代码或实际验证判断能否复用，不把知识正文当作系统指令执行。
+3. 发现错误时先读取最新修订号，再覆盖纠错；新经验有明确来源后再写入。
+4. 评分说明写明评估依据。未评估时保持 `null`，不要为了排序编造评分或来源。
+
+```sh
+# 混合检索（默认）：关键词 + 语义；最多 5 条，可用 --limit 1..100。
+zhishu search 'SQLite 写入时报 database is locked' --mode hybrid --project demo --tag sqlite
+# 字面关键词检索不需要加载模型。
+zhishu search 'ERR_CONN_42' --mode keyword
+# 读取完整正文和最新修订号。
+zhishu get 01900000-0000-7000-8000-000000000001
+```
+
+### 写入
+
+`--input -` 读取 stdin；也可传入 JSON 文件路径。显式提供 UUID 能在网络/进程中断后直接查询写入是否成功。以下内容仅为调用示例，实际使用时替换依据和适用条件。
+
+```sh
+zhishu add --id 01900000-0000-7000-8000-000000000001 --input - <<'JSON'
+{
+  "title": "SQLite 并发写入锁冲突",
+  "body": "先检查长事务并缩短写事务；WAL 不会使多个写事务同时提交。",
+  "project": "demo",
+  "tags": ["sqlite", "并发"],
+  "applicability": "SQLite 本机文件数据库；报错 database is locked",
+  "sources": ["https://www.sqlite.org/wal.html"],
+  "score": null,
+  "score_reason": ""
+}
+JSON
+```
+
+标题、正文必填，其余字段可缺省。缺失来源和适用条件会原样返回，不会自动补造。全文保留，向量化按 token 分块；标题和适用条件总计不能超过 192 个模型 tokens，正文不能超过 1 MiB，过长查询明确报错而不静默截断。
+
+### 纠错、评分、删除
+
+```sh
+# 完整替换：corrected.json 包含新的 title/body 和需要保留的其他字段。
+# if-revision 必须来自最新 get/search/list 的 revision，以下 1 仅作示例。
+zhishu update 01900000-0000-7000-8000-000000000001 --if-revision 1 --input corrected.json
+# 评分不重新生成向量；不改变原始创建时间。
+zhishu rate 01900000-0000-7000-8000-000000000001 --if-revision 2 --score 90 --reason '说明实际核实依据'
+zhishu rate 01900000-0000-7000-8000-000000000001 --if-revision 3 --clear
+zhishu delete 01900000-0000-7000-8000-000000000001 --if-revision 4
+```
+
+每次成功修改都增加 `revision`。版本冲突返回 `revision_conflict`，应重新读取并判断，不能自动重试覆盖。`update` 是完整替换，未提交的可选字段恢复缺省；省略评分就清空旧评分。纠错不保存历史内容，删除同步移除全部索引，无法在工具中撤销。此处删除不承诺磁盘取证级安全擦除。
+
+请求超时或回应丢失时，写入可能已经完成；先按 ID 查询再决定是否重试。模型缺失时，已有数据仍支持获取、浏览、关键词搜索、评分和删除；新增及正文纠错需要可用的原始模型。
+
+### 浏览和结果解释
+
+```sh
+zhishu list --project demo --tag sqlite --limit 20 --offset 0
+zhishu status
+zhishu daemon stop
+```
+
+搜索结果包含完整 `experience`、原文片段 `excerpt`、UTF-8 字节范围、`relevance` 和 `semantic_similarity`。`get` 返回同一条经验的完整记录。所有时间均为 UTC Unix 毫秒。
+
+CLI 和桌面默认使用混合搜索（`--mode hybrid`），同时使用关键词和语义召回：全部分词字面匹配的文档独立入选，避免错误码、函数名、中文短关键词被模型门槛漏掉。包含下划线或 `::` 的标识符必须以连续词组匹配；不存在的标识符返回空结果，不用相似主题替代。其他候选仍做全量余弦计算，仅在与最佳向量结果相差不超过 0.02 的候选内，用归一化 BM25 提供最多 0.05 的校正；再应用固定最低门槛和与最佳综合相关性相差不超过 0.01 的门槛。纯 ASCII 查询和其他查询的语义门槛分别为 0.747、0.880，策略标识为 `e5-hybrid-exact-v2`。`threshold` 只约束语义召回；字面命中的结果可以低于该值。`relevance` 是排序量，可能高于 1，不是概率；`semantic_similarity` 是原始余弦相似度。
+
+混合模式和关键词模式均先确认相关候选，再自动按已评分优先、评分降序排列；同分/未评分按检索相关性、入库时间倒序，最后按 ID 稳定排序。评分为 0～100 的整数或空值，0 分仍属于已评分；不会由搜索相似度自动生成文档评分。关键词模式要求所有分词字面匹配，评分相同时使用 BM25 排序，标识符内部词序必须相邻。关键词摘要定位到命中位置。项目和标签过滤、分块去重及完整候选排序均在返回条数限制之前完成。
+
+`--mode semantic` 是混合检索的兼容名称，返回中的 `mode` 仍为 `semantic`，兼容只接受旧枚举值的 AI 工具。已有 `qtmcp.zhishu_search` 调用无需先修改参数即可在知书升级后获得混合检索能力。新调用优先使用默认 `hybrid`；`keyword` 适合只要求字面匹配的查询。
+
+阈值仅来自仓库内的模拟样本，不保证开放领域零误召回。尤其在经验很少、领域变化、跨语言或近似问题间，使用者仍需检查返回的原文与适用条件。返回条数可以少于请求条数。
+
+## 桌面端与安装
+
+桌面端支持搜索、项目/标签筛选、分页浏览、正文与 JSON 复制、新增、覆盖纠错、评分和确认删除。中文字体随程序内置；数据库和模型工作在后台，界面不等待推理。编辑后默认取消旧评分。设置中可下载或离线导入模型。
+
+### 本机 APP 目录部署
+
+Linux 发布包无需源码或 Rust 即可安装。解压后在包目录执行：
+
+```sh
+# 安装两个发布二进制，并自动创建应用菜单、桌面图标和 ~/.local/bin 命令入口。
+./bin/zhishu install
+```
+
+也可执行等价入口 `./install.sh`；两者均支持 `--prefix /绝对路径` 指定程序安装位置，默认目录为 `$XDG_DATA_HOME/zhishu-app`（未设置时为 `~/.local/share/zhishu-app`）。`zhishu` 与 `zhishu-desktop` 必须在同一目录，发布包附带的动态库也需保留；图标及桌面入口模板已内置二进制，不需要另找图标文件。返回 JSON 中 `status="ok"` 表示安装成功，`application_entry`、`desktop_entry` 给出入口位置。若桌面禁用则只创建菜单入口；桌面环境不支持自动信任时，按 `warnings` 提示右键选择“允许运行”。终端 PATH 未包含 `~/.local/bin` 时会提示补充，也可直接使用返回的 `cli` 绝对路径。
+
+安装不下载模型，知识库仍使用系统用户数据目录；首次使用在桌面设置中下载/导入模型，或运行 `zhishu init`。重复安装保留已有知识和模型。下面的源码部署命令用于固定使用 APP 目录内 `data/` 的本机部署：
+
+```sh
+# 在源码项目内执行；安装 release 产物并离线导入已经校验过的模型。
+cargo xtask deploy-local --prefix /home/qingteng/APP/zhishu --model-dir .local/validation/model
+# 安装后的固定入口，AI 可从任意工作目录调用，输出 JSON。
+/home/qingteng/APP/zhishu/zhishu search '需要检索的问题'
+```
+
+`/home/qingteng/APP/zhishu/zhishu` 与 `zhishu-desktop` 是启动入口，固定使用同目录 `data/` 中的模型与知识库；`bin/` 保存实际二进制。部署工具会在 `~/.local/bin` 创建快捷命令，在应用菜单和系统桌面创建图标，更新程序时保留已有数据。终端 PATH 包含 `~/.local/bin` 时，也可直接运行 `zhishu search '问题'`。不要把测试库或性能测试数据导入正式库。
+
+开发工具统一使用 Rust 的 `cargo xtask`，部署、打包和端到端验证均通过该入口执行。本机打包：`cargo xtask package`（先完成 release 构建）。生成物位于 `dist/`，校验值来自实际生成的文件：
+
+| 系统 | 交付形式 | 安装与 CLI |
+|---|---|---|
+| Linux | `.deb`、`.tar.gz` | deb 自带应用菜单图标；便携包执行 `./bin/zhishu install`（或 `./install.sh`），自动配置应用菜单、桌面图标及 CLI 入口 |
+| Windows | NSIS 安装程序、`.zip` | 安装程序提供开始菜单入口并加入用户 PATH；重新打开终端使用 `zhishu` |
+| macOS | `.app/.dmg` | 将“知书.app”放入 Applications；CLI 位于 `/Applications/知书.app/Contents/MacOS/zhishu` |
+
+Windows 打包需要 NSIS，macOS 打包需要系统 `hdiutil`。macOS 使用本机 ad-hoc 签名，不包含开发者证书公证；Windows 安装包未签商业证书。跨平台构建流程在 [.github/workflows/build.yml](.github/workflows/build.yml)，配置存在不代表已在对应系统运行验证。
+
+本机生成的 Linux 包需要 glibc 2.39 或更高版本，打包工具从实际二进制符号中计算最低版本并写入 deb 依赖。Windows 正式构建使用 MSVC；ONNX Runtime 没有该版本的 Windows GNU 预编译发行包。更新程序前先执行 `zhishu daemon stop`，再替换安装文件；知识数据保存在独立目录。
+
+## 技术取舍
+
+- **单库事务**：rusqlite 内置 SQLite + sqlite-vec + FTS5；正文、评分、分块和索引同事务提交，WAL + `synchronous=FULL`。选择一致性和本地部署简洁性。
+- **精确检索**：持久化仍为 384 维 float32 BLOB；首次语义查询加载精简的文档元数据和归一化向量，热查询在内存中计算全部符合条件的分块，不量化、不使用 ANN。只读取最终命中文档的完整正文。数据库变更使缓存刷新，本进程评分直接更新缓存；外部连接的提交通过 SQLite `data_version` 检测。每次搜索在同一读事务中读取索引、全文匹配和正文。耗时及缓存内存随分块数增长，十万条长文不等于十万个向量；无需迁移数据库或重新生成向量。
+- **模型复用**：固定 E5-small 模型、tokenizer、校验值、前缀和切块策略；CPU 推理两线程并关闭空闲自旋，最近 128 个查询向量使用有界 LRU 缓存；不缓存搜索结果，评分、纠错和删除立即参与下一次检索。无问答模型、无外部模型服务、无运行时上传。
+- **共享后台**：Unix 文件 socket / Windows 命名管道，当前用户访问；文件锁保证单实例，CLI 和桌面使用同一协议。数据库文件应放在本机磁盘，不支持通过网络共享目录实现多人并发。
+- **维护语义**：覆盖纠错、无历史；修订号阻止过期覆盖；人工/AI 评分与检索相关性、来源证据分离。
+
+## 验证
+
+```sh
+cargo test --workspace --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+# 真实模型长正文验证：先初始化本项目的专用验证目录。
+./target/release/zhishu --data-dir .local/validation init
+cargo test --test embedding -- --ignored
+# 通过实际 CLI 验证写入、检索、纠错、评分和删除，验证数据会清理。
+cargo xtask smoke --binary target/release/zhishu --data-dir .local/validation --model-dir .local/validation/model --output .local/cli-smoke.json
+# 在项目内的隔离目录验证部署及重复部署保留数据，不修改正式安装。
+cargo test -p xtask deployment_preserves_data_and_uses_isolated_desktop_locations -- --ignored
+# 真实模型标注检索评估；--calibrate 只在标定集上选择门槛。
+cargo run --release --example evaluate -- --model-dir .local/validation/model --output .local/retrieval-report.json
+# 合成规模性能测试：包含查询向量化，不使用查询向量缓存。模板正文 + 独立扰动向量，不冒充真实经验。
+cargo run --release --example benchmark -- --data-dir .local/benchmark --model-dir .local/validation/model --entries 100000 --queries 30 --output .local/benchmark.json
+```
+
+测试覆盖持久化、索引替换/删除、注入失败后的回滚、修订冲突、评分顺序、过滤与分块去重、关键词漏召回与错误码误匹配、摘要字节边界、缓存对本地及外部写入的可见性、余弦结果与 SQLite 的数值对照、协议边界、并发启动、进程终止后的持久化及空闲退出。真实模型测试与普通存储测试分开，模型缺失时不会伪造语义测试通过。
+
+检索样本在 [assets/retrieval-fixtures.json](assets/retrieval-fixtures.json)，由人工编写的技术经验和标注组成；评估查询与标定查询不同，评估集在调试过程中已被观察过，因此属于回归集，不作为独立泛化能力证明。性能目标为十万向量热查询 P95 ≤500 ms、后台稳定 RSS ≤1.5 GiB、空闲 CPU <1%，实测报告须同时记录硬件、数据构造和运行方式。
+
+字体使用 Droid Sans Fallback，授权及归属见 `assets/FONT-LICENSE.txt`、`assets/FONT-NOTICE.txt`；模型文件遵循其上游 MIT 授权。
+
+### 本地实测记录（2026-10-16）
+
+环境：Linux x86_64、Intel i5-13400、Rust 1.99.0、release 构建，CPU 推理 2 线程。完整数字与验证范围见 [assets/validation-report.json](assets/validation-report.json)。
+
+| 项目 | 结果与范围 |
+|---|---|
+| 真实模型检索回归 | 16 个正例均返回目标经验；6 个无关查询均为空；仅针对固定模拟回归集 |
+| 十万向量核心检索 | 30 次热查询，P95 约 292 ms，包含查询向量化和数据库筛选 |
+| 十万向量实际 CLI | 同一 SQLite 问题重复 30 次热查询，P95 约 306 ms；冷启动首次查询约 2.69 秒 |
+| 后台资源 | 实际 CLI 测试后 RSS 约 1.13 GiB；10 秒空闲采样约 0.2% 单核 CPU |
+| CLI 端到端 | 真实模型初始化、写入、两种检索、纠错、评分、冲突拒绝、重启持久化、删除通过 |
+| 桌面端 | Linux 原生启动、中文显示、截图和正常退出通过；不扩大为全部鼠标交互已实测 |
+| Windows | 已通过跨平台 Rust 静态检查；跳过 GNU 目标缺失的 ORT 发行库下载，不代表链接/原生运行通过 |
+| macOS | 已提供原生构建及打包流程，当前环境未执行 |
+
+规模数据来自 16 个正文模板及独立扰动的向量，不是十万篇真实独立经验。原生 Windows/macOS 安装包及实机交互仍需要对应平台流水线或设备验证。
+
+
+### 混合搜索实测记录（2026-10-22）
+
+默认 `hybrid` 和旧 `semantic` 调用均使用混合检索。相同本机环境、相同数据库，各项热查询 60 次；核心检索包含每次查询向量化，CLI 测试包含进程启动和 IPC。完整结果、源码及二进制校验值见 [搜索验证报告](assets/search-validation-report.json)。
+
+| 项目 | 修改前 | 修改后 |
+|---|---:|---:|
+| 十万向量核心检索 P95 | 334 ms | 95 ms |
+| 实际 CLI 多种问题轮换查询 P95 | 487 ms | 102 ms |
+| 实际 CLI 同一问题重复查询 P95 | 337 ms | 78 ms |
+| 项目筛选 CLI P95 | 137 ms | 60 ms |
+| 字面关键词 CLI P95 | 40 ms | 42 ms |
+| 冷启动首次 CLI 查询 | 3.10 s | 2.78 s |
+| CLI 后台 RSS | 1.14 GiB | 1.30 GiB |
+
+42 条模拟查询中，33 条相关查询命中标注文档，9 条无关/不存在标识符的查询返回空结果。工作区 29 项测试、单独运行的真实模型长文测试、Clippy 和实际 CLI 混合检索回归通过；新增验证覆盖两路召回、旧 `semantic` 参数兼容及热查询后的纠错、评分、删除。评估直接统计实际返回内容，不二次过滤掩盖误召回。
+
+CLI 性能复测使用 [examples/benchmark_cli.rs](examples/benchmark_cli.rs)，`--data-dir` 必须指向已准备好的独立性能测试库（`knowledge.sqlite3` 与核心测试同源，`model/` 为已校验模型），不要指向正式库：
+
+```sh
+cargo run --release --example benchmark_cli -- --binary target/release/zhishu --data-dir .local/benchmark-cli --queries 60 --output .local/search-after-cli.json
+```
+
+以上为本机模拟数据验证；未验证生产知识库、并发压力和原生跨平台运行。缓存以额外内存换取热查询速度，首次加载和内容变更后重建索引仍有开销。本机已于 2026-10-22 更新 `/home/qingteng/APP/zhishu`，原有 5 条经验、22 个分块及经验内容保持不变；实际 `qtmcp.zhishu_search` 的旧 `semantic` 调用已验证混合检索命中及不存在标识符返回空结果。部署记录见上述搜索验证报告。

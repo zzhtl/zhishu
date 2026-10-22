@@ -1,0 +1,57 @@
+[package]
+name = "zhishu"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Local, correctable experience knowledge base for AI and people"
+license = "MIT"
+default-run = "zhishu"
+
+[workspace]
+members = ["xtask"]
+default-members = ["."]
+resolver = "3"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:image", "dep:chrono"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+chrono = { version = "0.4", optional = true, default-features = false, features = ["clock"] }
+directories = "6"
+eframe = { version = "0.34", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+fastembed = { version = "=7.1.1", default-features = false, features = ["ort-download-binaries-rustls-tls"] }
+fs2 = "0.4"
+interprocess = "2.4"
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
+jieba-rs = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+rusqlite = { version = "0.39", features = ["bundled", "functions"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlite-vec = "0.1"
+thiserror = "2"
+tempfile = "3"
+uuid = { version = "1", features = ["v7"] }
+
+[target.'cfg(windows)'.dependencies]
+widestring = "1"
+
+[[bin]]
+name = "zhishu"
+path = "src/bin/zhishu.rs"
+
+[[bin]]
+name = "zhishu-desktop"
+path = "src/bin/desktop.rs"
+required-features = ["desktop"]
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"
+
+[profile.dev]
+debug = 1

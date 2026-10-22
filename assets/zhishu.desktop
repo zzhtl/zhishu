@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=知书
+Name[en]=Zhishu
+Comment=本地经验知识库
+Exec=zhishu-desktop
+Icon=zhishu
+Terminal=false
+Categories=Utility;Development;
+StartupWMClass=zhishu

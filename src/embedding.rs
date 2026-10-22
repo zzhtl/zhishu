@@ -1,0 +1,167 @@
+use std::{fs::File, io::{Read, Write}, path::{Path, PathBuf}, time::Duration};
+use fastembed::{InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel};
+use sha2::{Digest, Sha256};
+use crate::{error::{Error, Result}, model::{EmbeddedChunk, ExperienceInput}, store::validate_vector};
+
+pub const MODEL_REVISION: &str = "614241f622f53c4eeff9890bdc4f31cfecc418b3";
+pub const FINGERPRINT: &str = "multilingual-e5-small:614241f622f53c4eeff9890bdc4f31cfecc418b3:fp32:mean:l2:passage-title-context:448:64:v1";
+// Calibrated and evaluated by examples/evaluate.rs; see assets/retrieval-fixtures.json.
+pub const THRESHOLD: f64 = 0.88;
+pub const ASCII_THRESHOLD: f64 = 0.747;
+pub const LEXICAL_BONUS: f64 = 0.05;
+pub const CANDIDATE_WINDOW: f64 = 0.01;
+pub const RETRIEVAL_POLICY: &str = "e5-hybrid-exact-v2";
+
+pub fn threshold(query: &str) -> f64 {
+    if query.is_ascii() { ASCII_THRESHOLD } else { THRESHOLD }
+}
+
+pub struct ModelFile { pub path: &'static str, pub sha256: &'static str }
+pub const MODEL_FILES: &[ModelFile] = &[
+    ModelFile { path: "onnx/model.onnx", sha256: "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665" },
+    ModelFile { path: "tokenizer.json", sha256: "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39" },
+    ModelFile { path: "config.json", sha256: "69137736cab8b8903a07fe8afaafdda25aac55415a12a55d1bffa9f581abf959" },
+    ModelFile { path: "special_tokens_map.json", sha256: "d05497f1da52c5e09554c0cd874037a083e1dc1b9cfd48034d1c717f1afc07a7" },
+    ModelFile { path: "tokenizer_config.json", sha256: "a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b" },
+];
+
+pub fn verify_model(directory: &Path) -> Result<()> {
+    for file in MODEL_FILES {
+        let path = directory.join(file.path);
+        let hash = hash_file(&path).map_err(|e| Error::ModelUnavailable(format!("{}: {e}",path.display())))?;
+        if hash != file.sha256 {
+            return Err(Error::ModelMismatch(format!("Model checksum mismatch: {}",path.display())));
+        }
+    }
+    Ok(())
+}
+
+pub fn model_present(directory: &Path) -> bool {
+    MODEL_FILES.iter().all(|f| directory.join(f.path).is_file())
+}
+
+/// Downloads only pinned, checksum-verified files. Search and writes never use the network.
+pub fn install_model(directory: &Path, offline: Option<&Path>) -> Result<()> {
+    std::fs::create_dir_all(directory.join("onnx"))?;
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(directory.join("install.lock"))?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    let client = reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(1200)).build().map_err(|e| Error::Unavailable(e.to_string()))?;
+    for file in MODEL_FILES {
+        let target = directory.join(file.path);
+        if hash_file(&target).ok().as_deref() == Some(file.sha256) { continue; }
+        let temporary = target.with_extension("download");
+        if let Some(source) = offline {
+            std::fs::copy(source.join(file.path), &temporary)?;
+        } else {
+            eprintln!("Downloading pinned model file: {}",file.path);
+            let url = format!("https://huggingface.co/intfloat/multilingual-e5-small/resolve/{MODEL_REVISION}/{}",file.path);
+            let mut response = client.get(url).send().and_then(|r| r.error_for_status())
+                .map_err(|e| Error::Unavailable(format!("Model download failed: {e}; an offline import is supported")))?;
+            let mut output = File::create(&temporary)?;
+            std::io::copy(&mut response, &mut output)?;
+            output.flush()?;
+            output.sync_all()?;
+        }
+        if hash_file(&temporary)? != file.sha256 {
+            return Err(Error::ModelMismatch(format!("Downloaded/imported file has incorrect checksum: {}",file.path)));
+        }
+        // Windows rename cannot replace an existing file. An invalid target is safe to remove:
+        // the verified replacement remains available and no active model is modified in memory.
+        if target.exists() { std::fs::remove_file(&target)?; }
+        std::fs::rename(&temporary, &target)?;
+    }
+    verify_model(directory)
+}
+
+pub fn hash_file(path: &Path) -> Result<String> {
+    let mut input = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 { break; }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}",hasher.finalize()))
+}
+
+pub struct Embedder { model: TextEmbedding }
+
+impl Embedder {
+    pub fn load(directory: &Path) -> Result<Self> {
+        verify_model(directory)?;
+        let files = TokenizerFiles {
+            tokenizer_file: std::fs::read(directory.join("tokenizer.json"))?,
+            config_file: std::fs::read(directory.join("config.json"))?,
+            special_tokens_map_file: std::fs::read(directory.join("special_tokens_map.json"))?,
+            tokenizer_config_file: std::fs::read(directory.join("tokenizer_config.json"))?,
+        };
+        let user_model = UserDefinedEmbeddingModel::new(std::fs::read(directory.join("onnx/model.onnx"))?,files).with_pooling(Pooling::Mean);
+        let mut model = TextEmbedding::try_new_from_user_defined(user_model,
+            InitOptionsUserDefined::new().with_max_length(512).with_intra_threads(2)
+                .with_session_config("session.intra_op.allow_spinning","0")
+                .with_session_config("session.inter_op.allow_spinning","0"))
+            .map_err(|e| Error::ModelUnavailable(e.to_string()))?;
+        model.tokenizer.with_truncation(None).map_err(|e| Error::Internal(e.to_string()))?;
+        Ok(Self { model })
+    }
+
+    pub fn query(&mut self, query: &str) -> Result<Vec<f32>> {
+        let text = format!("query: {query}");
+        if self.token_count(&text)? > 512 {
+            return Err(Error::Invalid("Query exceeds the model's 512-token window; shorten the query".into()));
+        }
+        let mut embeddings = self.model.embed(vec![text],Some(1)).map_err(|e| Error::Internal(e.to_string()))?;
+        let vector = embeddings.pop().ok_or_else(|| Error::Internal("Model returned no query vector".into()))?;
+        validate_vector(&vector)?;
+        Ok(vector)
+    }
+
+    pub fn document(&mut self, input: &ExperienceInput) -> Result<Vec<EmbeddedChunk>> {
+        input.validate()?;
+        let prefix = format!("passage: {}\n{}\n",input.title,input.applicability);
+        let overhead = self.token_count(&prefix)?;
+        if overhead > 192 {
+            return Err(Error::Invalid("Title and applicability exceed 192 model tokens; move detail into body".into()));
+        }
+        let encoding = self.model.tokenizer.encode(input.body.as_str(),false).map_err(|e| Error::Internal(e.to_string()))?;
+        let offsets = encoding.get_offsets();
+        if offsets.is_empty() { return Err(Error::Invalid("Body contains no indexable tokens".into())); }
+        let budget = 448 - overhead;
+        let mut ranges = Vec::new();
+        let mut texts = Vec::new();
+        let mut index = 0;
+        while index < offsets.len() {
+            let stop = (index + budget).min(offsets.len());
+            let mut start = if index == 0 { 0 } else { offsets[index].0 };
+            let mut end = if stop == offsets.len() { input.body.len() } else { offsets[stop-1].1 };
+            while start > 0 && !input.body.is_char_boundary(start) { start -= 1; }
+            while end < input.body.len() && !input.body.is_char_boundary(end) { end += 1; }
+            let text = format!("{prefix}{}", &input.body[start..end]);
+            if self.token_count(&text)? > 512 {
+                return Err(Error::Invalid("Chunk exceeds model window after tokenization; shorten title/applicability".into()));
+            }
+            texts.push(text);
+            ranges.push((start,end));
+            if stop == offsets.len() { break; }
+            index = stop - 64;
+        }
+        let vectors = self.model.embed(texts,Some(8)).map_err(|e| Error::Internal(e.to_string()))?;
+        if vectors.len() != ranges.len() { return Err(Error::Internal("Model returned an incorrect chunk count".into())); }
+        ranges.into_iter().zip(vectors).map(|((start,end),vector)| {
+            validate_vector(&vector)?;
+            Ok(EmbeddedChunk { start,end,vector })
+        }).collect()
+    }
+
+    fn token_count(&self, text: &str) -> Result<usize> {
+        // The pinned fastembed tokenizer uses BatchLongest, so a single encoding has
+        // no extra padding. Avoid copying the large multilingual vocabulary per call.
+        Ok(self.model.tokenizer.encode(text,true).map_err(|e| Error::Internal(e.to_string()))?.len())
+    }
+}
+
+pub fn offline_path(path: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    path.map(|p| p.canonicalize().map_err(Error::from)).transpose()
+}

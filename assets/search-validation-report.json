@@ -1,0 +1,658 @@
+{
+  "created_at": "2026-10-22T02:02:47.585993+00:00",
+  "os": "Linux-7.0.0-38-generic-x86_64-with-glibc2.39",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-13400",
+  "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "profile": "release",
+  "model": "multilingual-e5-small:614241f622f53c4eeff9890bdc4f31cfecc418b3:fp32:mean:l2:passage-title-context:448:64:v1",
+  "retrieval_policy": "e5-hybrid-exact-v2",
+  "default_search_mode": "hybrid",
+  "semantic_compatibility": "Existing semantic requests use hybrid retrieval and retain semantic in hit.mode; keyword remains model-free.",
+  "corpus_scope": "Synthetic 16-document technical corpus; scale data repeats templates with independently perturbed vectors. Not a production corpus or an open-domain accuracy guarantee.",
+  "benchmark_database_sha256": "b2f7d21dfcbf114b17c082112a4b9efc75108250821d860029c070796aa2a554",
+  "benchmark_database_equality": "Core benchmark and CLI database SHA-256 are identical.",
+  "core_before": {
+    "corpus": "16 technical templates, independently perturbed float32 vectors; not 100k unique embedded documents",
+    "database_p95_ms": 323.091181,
+    "embedding_p95_ms": 16.402307,
+    "entries": 100000,
+    "ingestion_seconds": 2.42e-07,
+    "model": "multilingual-e5-small:614241f622f53c4eeff9890bdc4f31cfecc418b3:fp32:mean:l2:passage-title-context:448:64:v1",
+    "model_load_ms": 2025.759791,
+    "queries": 60,
+    "rss_kib": 1188880,
+    "synthetic": true,
+    "total_p50_ms": 291.296491,
+    "total_p95_ms": 334.415916,
+    "vectors": 100000,
+    "warmups": 3
+  },
+  "core_after": {
+    "corpus": "16 technical templates, independently perturbed float32 vectors; not 100k unique embedded documents",
+    "database_p95_ms": 81.710105,
+    "embedding_p95_ms": 16.416979,
+    "entries": 100000,
+    "first_search_ms": 674.756793,
+    "ingestion_seconds": 2.17e-07,
+    "model": "multilingual-e5-small:614241f622f53c4eeff9890bdc4f31cfecc418b3:fp32:mean:l2:passage-title-context:448:64:v1",
+    "model_load_ms": 2004.391016,
+    "queries": 60,
+    "query_vector_cache": false,
+    "retrieval_policy": "e5-hybrid-exact-v2",
+    "rss_kib": 1358276,
+    "synthetic": true,
+    "total_p50_ms": 64.695909,
+    "total_p95_ms": 94.90312800000001,
+    "vectors": 100000,
+    "warmups": 3
+  },
+  "cli_before": {
+    "binary": "/home/qingteng/rust-workspace/zhishu/.local/search-before/zhishu",
+    "binary_sha256": "8d0bcaa31a065cd3c4fc14d2d6e1ce9570f4c49681a0d3b5aec9d0da820af329",
+    "cold_cli_ms": 3096.675321,
+    "entries": 100000,
+    "filtered": {
+      "p50_ms": 109.141663,
+      "p95_ms": 137.339602,
+      "queries": 60
+    },
+    "keyword": {
+      "p50_ms": 34.699655,
+      "p95_ms": 39.730070999999995,
+      "queries": 60
+    },
+    "mixed": {
+      "p50_ms": 335.669441,
+      "p95_ms": 486.560039,
+      "queries": 60
+    },
+    "repeated": {
+      "p50_ms": 322.49810099999996,
+      "p95_ms": 336.849115,
+      "queries": 60
+    },
+    "retrieval_policy": "e5-lexical-nearby-v1",
+    "rss_kib": 1191988,
+    "scope": "Existing synthetic scale corpus; one CLI process per query; warm mixed/repeated/keyword/project-filtered queries",
+    "synthetic": true,
+    "vectors": 100000
+  },
+  "cli_after": {
+    "binary": "/home/qingteng/rust-workspace/zhishu/target/release/zhishu",
+    "binary_sha256": "d99a17c63991cb4fce3b768ec39c2fd3b6d4ebdb35c7cf099fd0485aab0589f4",
+    "cold_cli_ms": 2776.675571,
+    "entries": 100000,
+    "filtered": {
+      "p50_ms": 47.015815,
+      "p95_ms": 60.123252,
+      "queries": 60
+    },
+    "keyword": {
+      "p50_ms": 34.648486999999996,
+      "p95_ms": 41.72941,
+      "queries": 60
+    },
+    "mixed": {
+      "p50_ms": 73.725699,
+      "p95_ms": 102.015831,
+      "queries": 60
+    },
+    "repeated": {
+      "p50_ms": 72.426085,
+      "p95_ms": 78.48754,
+      "queries": 60
+    },
+    "retrieval_policy": "e5-hybrid-exact-v2",
+    "rss_kib": 1361700,
+    "scope": "Existing synthetic scale corpus; one CLI process per query; warm mixed/repeated/keyword/project-filtered queries",
+    "synthetic": true,
+    "vectors": 100000
+  },
+  "improvement": {
+    "core_p95_reduction_percent": 71.62122869773937,
+    "cli_mixed_p95_reduction_percent": 79.03324917318169
+  },
+  "retrieval": {
+    "evaluation": {
+      "empty_correct": 6,
+      "empty_queries": 6,
+      "precision": 1.0,
+      "recall_at_5": 1.0,
+      "returned": 16
+    },
+    "keyword_regression": {
+      "empty_correct": 3,
+      "empty_queries": 3,
+      "precision": 1.0,
+      "recall_at_5": 1.0,
+      "returned": 17
+    },
+    "queries": 42,
+    "observations": [
+      {
+        "candidates": [
+          [
+            "sqlite-lock",
+            0.9913943886756897
+          ]
+        ],
+        "expected": [
+          "sqlite-lock"
+        ],
+        "query": "为什么开启 WAL 以后 SQLite 的两个写事务仍会争锁"
+      },
+      {
+        "candidates": [
+          [
+            "async-blocking",
+            0.954007375240326
+          ]
+        ],
+        "expected": [
+          "async-blocking"
+        ],
+        "query": "Rust async 中的大量 CPU 运算应该放在哪里执行"
+      },
+      {
+        "candidates": [
+          [
+            "n-plus-one",
+            0.8814623236656189
+          ]
+        ],
+        "expected": [
+          "n-plus-one"
+        ],
+        "query": "How can I avoid the N+1 query problem when loading a list and its relations?"
+      },
+      {
+        "candidates": [
+          [
+            "container-port",
+            0.8820140838623047
+          ]
+        ],
+        "expected": [
+          "container-port"
+        ],
+        "query": "Docker app binds to 127.0.0.1 and the published port is unreachable"
+      },
+      {
+        "candidates": [
+          [
+            "uncertain-write",
+            0.9162880475215822
+          ]
+        ],
+        "expected": [
+          "uncertain-write"
+        ],
+        "query": "网络断开后不知道新增记录是否成功，重试前应该做什么"
+      },
+      {
+        "candidates": [
+          [
+            "utf8",
+            0.9708601713180542
+          ]
+        ],
+        "expected": [
+          "utf8"
+        ],
+        "query": "为什么按 byte index 切 Rust 的 UTF-8 文本会崩溃"
+      },
+      {
+        "candidates": [
+          [
+            "oom",
+            0.9644869446754456
+          ]
+        ],
+        "expected": [
+          "oom"
+        ],
+        "query": "Kubernetes 容器内存超限被杀掉，如何定位内存峰值"
+      },
+      {
+        "candidates": [
+          [
+            "vector-correction",
+            0.9737539172172547
+          ]
+        ],
+        "expected": [
+          "vector-correction"
+        ],
+        "query": "经验库纠错时如何保证正文和向量不会不一致"
+      },
+      {
+        "candidates": [
+          [
+            "tenant-cache",
+            0.7981612682342529
+          ]
+        ],
+        "expected": [
+          "tenant-cache"
+        ],
+        "query": "How should a shared cache key isolate tenants?"
+      },
+      {
+        "candidates": [
+          [
+            "tls-clock",
+            0.9578958630561829
+          ]
+        ],
+        "expected": [
+          "tls-clock"
+        ],
+        "query": "机器时钟快了导致 TLS certificate expired，要关闭证书检查吗"
+      },
+      {
+        "candidates": [
+          [
+            "rate-limit",
+            0.9148831679607977
+          ]
+        ],
+        "expected": [
+          "rate-limit"
+        ],
+        "query": "收到 Too Many Requests 和 Retry-After 后怎样安排下一次请求"
+      },
+      {
+        "candidates": [
+          [
+            "ime",
+            0.9549593210220337
+          ]
+        ],
+        "expected": [
+          "ime"
+        ],
+        "query": "egui 输入中文时提交候选词与提交查询如何区分"
+      },
+      {
+        "candidates": [
+          [
+            "pool-leak",
+            0.9856931447982789
+          ]
+        ],
+        "expected": [
+          "pool-leak"
+        ],
+        "query": "事务没有结束导致连接一直不归还，连接池已经耗尽"
+      },
+      {
+        "candidates": [
+          [
+            "file-limit",
+            0.9207425594329834
+          ]
+        ],
+        "expected": [
+          "file-limit"
+        ],
+        "query": "网络套接字一直没有关闭最终报文件描述符不足"
+      },
+      {
+        "candidates": [
+          [
+            "utc",
+            0.9612063050270081
+          ]
+        ],
+        "expected": [
+          "utc"
+        ],
+        "query": "多个国家的用户共享时间数据，数据库保存本地时间还是 UTC"
+      },
+      {
+        "candidates": [
+          [
+            "mq-duplicate",
+            0.948866355419159
+          ]
+        ],
+        "expected": [
+          "mq-duplicate"
+        ],
+        "query": "消费者重启后再次收到已经处理过的消息，如何避免副作用重复"
+      },
+      {
+        "candidates": [],
+        "expected": [],
+        "query": "如何给阳台的兰花浇水"
+      },
+      {
+        "candidates": [],
+        "expected": [],
+        "query": "小提琴初学者怎样练习音阶"
+      },
+      {
+        "candidates": [],
+        "expected": [],
+        "query": "去海边拍日落用什么构图"
+      },
+      {
+        "candidates": [],
+        "expected": [],
+        "query": "做面包时酵母放多少合适"
+      },
+      {
+        "candidates": [],
+        "expected": [],
+        "query": "月亮为什么有阴晴圆缺"
+      },
+      {
+        "candidates": [],
+        "expected": [],
+        "query": "跑马拉松前一周如何安排休息"
+      },
+      {
+        "candidates": [
+          [
+            "sqlite-lock",
+            0.9127749681472779
+          ]
+        ],
+        "expected": [
+          "sqlite-lock"
+        ],
+        "query": "SQLite WAL"
+      },
+      {
+        "candidates": [
+          [
+            "sqlite-lock",
+            0.8124871253967285
+          ]
+        ],
+        "expected": [
+          "sqlite-lock"
+        ],
+        "query": "busy_timeout"
+      },
+      {
+        "candidates": [
+          [
+            "async-blocking",
+            0.8125460147857666
+          ]
+        ],
+        "expected": [
+          "async-blocking"
+        ],
+        "query": "spawn_blocking"
+      },
+      {
+        "candidates": [
+          [
+            "n-plus-one",
+            0.8864760279655457
+          ]
+        ],
+        "expected": [
+          "n-plus-one"
+        ],
+        "query": "N+1"
+      },
+      {
+        "candidates": [
+          [
+            "container-port",
+            0.9192724704742432
+          ]
+        ],
+        "expected": [
+          "container-port"
+        ],
+        "query": "127.0.0.1"
+      },
+      {
+        "candidates": [
+          [
+            "utf8",
+            0.790029764175415
+          ]
+        ],
+        "expected": [
+          "utf8"
+        ],
+        "query": "char_indices"
+      },
+      {
+        "candidates": [
+          [
+            "utf8",
+            0.7889375686645508
+          ]
+        ],
+        "expected": [
+          "utf8"
+        ],
+        "query": "is_char_boundary"
+      },
+      {
+        "candidates": [
+          [
+            "oom",
+            0.8907392501831055
+          ]
+        ],
+        "expected": [
+          "oom"
+        ],
+        "query": "OOMKilled"
+      },
+      {
+        "candidates": [
+          [
+            "pool-leak",
+            0.9707901954650879
+          ]
+        ],
+        "expected": [
+          "pool-leak"
+        ],
+        "query": "连接池 耗尽"
+      },
+      {
+        "candidates": [
+          [
+            "pool-leak",
+            0.9841800212860108
+          ]
+        ],
+        "expected": [
+          "pool-leak"
+        ],
+        "query": "数据库连接池耗尽"
+      },
+      {
+        "candidates": [
+          [
+            "tenant-cache",
+            0.969314980506897
+          ]
+        ],
+        "expected": [
+          "tenant-cache"
+        ],
+        "query": "缓存 租户"
+      },
+      {
+        "candidates": [
+          [
+            "tls-clock",
+            0.9474354267120362
+          ]
+        ],
+        "expected": [
+          "tls-clock"
+        ],
+        "query": "TLS 证书"
+      },
+      {
+        "candidates": [
+          [
+            "rate-limit",
+            0.8726295709609986
+          ]
+        ],
+        "expected": [
+          "rate-limit"
+        ],
+        "query": "Retry-After"
+      },
+      {
+        "candidates": [
+          [
+            "ime",
+            0.8668115019798279
+          ]
+        ],
+        "expected": [
+          "ime"
+        ],
+        "query": "IME Preedit"
+      },
+      {
+        "candidates": [
+          [
+            "file-limit",
+            0.8684837102890015
+          ]
+        ],
+        "expected": [
+          "file-limit"
+        ],
+        "query": "EMFILE"
+      },
+      {
+        "candidates": [
+          [
+            "utc",
+            0.8705567598342896
+          ]
+        ],
+        "expected": [
+          "utc"
+        ],
+        "query": "UTC"
+      },
+      {
+        "candidates": [
+          [
+            "mq-duplicate",
+            0.9711633801460267
+          ]
+        ],
+        "expected": [
+          "mq-duplicate"
+        ],
+        "query": "消息队列 幂等"
+      },
+      {
+        "candidates": [],
+        "expected": [],
+        "query": "err_unknown_734"
+      },
+      {
+        "candidates": [],
+        "expected": [],
+        "query": "不存在的函数 foobar_unknown_923"
+      },
+      {
+        "candidates": [],
+        "expected": [],
+        "query": "番茄炒蛋"
+      }
+    ]
+  },
+  "automated_checks": {
+    "workspace_tests_passed": 29,
+    "workspace_ignored": 2,
+    "ignored_real_model_test_run_separately": "passed",
+    "ignored_deployment_test": "passed separately during local deployment",
+    "clippy": "passed with warnings denied",
+    "release_cli_and_desktop_build": "passed",
+    "format_check": "Existing repository and saved pre-change source both differ from rustfmt; no existing code was formatted."
+  },
+  "cli_smoke": {
+    "checks": [
+      "real-model init",
+      "CLI add",
+      "keyword and hybrid retrieval",
+      "legacy semantic mode compatibility",
+      "warm query cache observes correction, rating and deletion",
+      "correction replaces indexes and clears score",
+      "stale revision rejected",
+      "explicit rating",
+      "restart persistence",
+      "deletion"
+    ],
+    "result": "passed",
+    "runner": "cargo xtask smoke",
+    "synthetic": true
+  },
+  "limits": [
+    "All latency measurements are single-client local synthetic tests; concurrent load and production corpus accuracy are not measured.",
+    "Cold CLI includes model loading and index construction and remains about 2.8 seconds.",
+    "Warm index uses additional memory; CLI RSS increased from about 1.14 GiB to 1.30 GiB and grows with chunk count.",
+    "Full GUI interaction and native Windows/macOS runtime were not rerun."
+  ],
+  "validation_commands": [
+    "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+    "cargo test --workspace --all-features",
+    "cargo test --test embedding -- --ignored",
+    "cargo build --release --all-features --bins --examples",
+    "target/release/examples/evaluate --model-dir .local/validation/model --output .local/search-after-evaluation.json",
+    "target/release/examples/benchmark --data-dir .local/benchmark --model-dir .local/validation/model --entries 100000 --queries 60 --output .local/search-after-benchmark.json",
+    "target/release/examples/benchmark_cli --binary target/release/zhishu --data-dir .local/benchmark-cli --queries 60 --output .local/search-after-cli.json",
+    "cargo xtask smoke --binary target/release/zhishu --data-dir .local/validation --model-dir .local/validation/model --output .local/search-after-smoke.json"
+  ],
+  "source_sha256": {
+    "src/store.rs": "53cf6f1e452f5773eb5d671a0c3534dc29bf0f47eb79d4e5fdcb930239b404f8",
+    "src/engine.rs": "0b82f12cf9a29604bba3a8c7c00350029d8304873a5f94141080a0f3a829ef6b",
+    "src/model.rs": "df456a5118f7b8b928da210a64f2544603f943133ff782932f1300cf125cfe9a",
+    "src/embedding.rs": "d94b9bb79514961f666900e6b2a77d7e6c26337f27ce4416745c10361c23e62f",
+    "src/cli.rs": "08026576c414ff465661def9edbac6948269e450344692ca8ed1c4354b346cc0",
+    "src/desktop.rs": "3109693d5898f4df4ed7d26680e55ce2df2e8939ce616c949b1a233851e8e6f6",
+    "tests/storage.rs": "3c76f6219b901744133078e35415933b9d277de6328ea9d1ff4f70c96c904874",
+    "tests/protocol.rs": "34725445737a50fae8d30ef3f6af0552392345413474226b3f9577b9a04592ec",
+    "examples/evaluate.rs": "8272cc2f104470ba0a00b658e97e14a03abc2e65f8455efa7acf4319abd7100f",
+    "examples/benchmark.rs": "ebbb06e8d23ef3cfee7605c05d3460dfba88d0f13ba47d22476e161fc09a18cf",
+    "examples/benchmark_cli.rs": "1688e0afb5ba1d56febf1615f5685bd8ee376fc98355b74b0da04b7019f8fb74",
+    "xtask/src/smoke.rs": "7126fa1a83d2cb53ab482a24a927298493b218fd83944292ce2a0352aedd4193",
+    "assets/retrieval-fixtures.json": "4d57ce0e7525140ee54a62e1828d222f2f39f8e528fdeb66c2073c2bc26a6117",
+    "Cargo.lock": "a0417883abc281c8215da85818b4feb6a7b1de680a807f9445b0c4227cf7f007"
+  },
+  "local_deployment": {
+    "verified_at": "2026-10-22T02:10:03.613529+00:00",
+    "prefix": "/home/qingteng/APP/zhishu",
+    "binary_sha256": {
+      "zhishu": "d99a17c63991cb4fce3b768ec39c2fd3b6d4ebdb35c7cf099fd0485aab0589f4",
+      "zhishu-desktop": "b61d701a226c5ccad86a606c41be4a24422392f211ca95eb64c4af74b1e6fb24"
+    },
+    "retrieval_policy": "e5-hybrid-exact-v2",
+    "existing_entries_preserved": 5,
+    "existing_chunks_preserved": 22,
+    "existing_experience_content_unchanged": true,
+    "cli_default_hybrid_verified": true,
+    "ai_tool_checks": {
+      "ai_semantic_compatibility": true,
+      "known_document_found": true,
+      "unknown_identifier_returns_empty": true
+    },
+    "desktop_shortcuts_validated": true,
+    "desktop_interaction": "not rerun",
+    "deployment_test": "isolated installation and repeat installation preserve existing data: passed",
+    "deployment_sources_sha256": {
+      "xtask/src/deploy.rs": "79f6498dd63f18b5bf6c3a99891fe38075477f869961b6d51c29523045a57547",
+      "xtask/src/package.rs": "00b5c81fd0ea15e01c2474122f84159e9878b0aa0116573611784bb5b2852480"
+    }
+  }
+}

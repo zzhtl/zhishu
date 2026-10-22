@@ -1,0 +1,114 @@
+{
+  "created_at": "2026-10-16T03:03:37.752856+00:00",
+  "os": "Linux-7.0.0-38-generic-x86_64-with-glibc2.39",
+  "cpu": "Intel Core i5-13400",
+  "rust": "1.99.0",
+  "profile": "release",
+  "model": "multilingual-e5-small:614241f622f53c4eeff9890bdc4f31cfecc418b3:fp32:mean:l2:passage-title-context:448:64:v1",
+  "retrieval_policy": "e5-lexical-nearby-v1",
+  "retrieval_thresholds": {
+    "ascii": 0.747,
+    "other": 0.88
+  },
+  "retrieval_calibration": {
+    "empty_correct": 10,
+    "empty_queries": 10,
+    "precision": 1.0,
+    "recall_at_5": 1.0,
+    "returned": 21
+  },
+  "retrieval_regression": {
+    "empty_correct": 6,
+    "empty_queries": 6,
+    "precision": 1.0,
+    "recall_at_5": 1.0,
+    "returned": 16
+  },
+  "retrieval_scope": "Hand-labelled synthetic regression set; evaluation queries observed during debugging, not a blind generalization test",
+  "benchmark": {
+    "corpus": "16 technical templates, independently perturbed float32 vectors; not 100k unique embedded documents",
+    "database_p95_ms": 282.052452,
+    "embedding_p95_ms": 12.299575,
+    "entries": 100000,
+    "ingestion_seconds": 2.15e-07,
+    "model": "multilingual-e5-small:614241f622f53c4eeff9890bdc4f31cfecc418b3:fp32:mean:l2:passage-title-context:448:64:v1",
+    "model_load_ms": 2094.830673,
+    "queries": 30,
+    "rss_kib": 1374892,
+    "synthetic": true,
+    "total_p50_ms": 258.692953,
+    "total_p95_ms": 291.527329,
+    "vectors": 100000,
+    "warmups": 3
+  },
+  "cli_performance": {
+    "workload": "30 repetitions of the same SQLite write-lock query; model warm, no query-result cache",
+    "entries": 100000,
+    "queries": 30,
+    "cold_cli_ms": 2687.665916979313,
+    "warm_cli_p50_ms": 281.92998247686774,
+    "warm_cli_p95_ms": 306.06838897801936,
+    "rss_kib": 1184396,
+    "idle_cpu_percent_one_core": 0.1999832255260926,
+    "idle_sample_seconds": 10,
+    "synthetic": true
+  },
+  "cli_smoke": {
+    "result": "passed",
+    "runner": "cargo xtask smoke",
+    "synthetic": true,
+    "checks": [
+      "real-model init",
+      "CLI add",
+      "keyword and semantic retrieval",
+      "correction replaces indexes and clears score",
+      "stale revision rejected",
+      "explicit rating",
+      "restart persistence",
+      "deletion"
+    ]
+  },
+  "native_gui": "Linux launch, screenshot and normal exit passed; all interactive operations not independently automated",
+  "windows": "Rust cargo check passed for x86_64-pc-windows-gnu with ORT_SKIP_DOWNLOAD=1; no link or native runtime validation; release CI uses MSVC",
+  "macos": "Native build/package workflow supplied; not executed in this environment",
+  "automated_tests": {
+    "storage": 7,
+    "protocol": 2,
+    "process": 3,
+    "real_embedding": 1,
+    "real_embedding_run_separately": true
+  },
+  "validation_commands": [
+    "cargo test --all-features",
+    "cargo test --test embedding -- --ignored",
+    "cargo clippy --all-targets --all-features -- -D warnings",
+    "ORT_SKIP_DOWNLOAD=1 cargo check --target x86_64-pc-windows-gnu --all-targets --all-features",
+    "target/release/examples/evaluate --model-dir .local/validation/model --output .local/retrieval-final.json",
+    "target/release/examples/benchmark --data-dir .local/benchmark --model-dir .local/validation/model --entries 100000 --queries 30 --output .local/benchmark-100000-final.json",
+    "cargo xtask smoke --binary target/release/zhishu --data-dir .local/validation --model-dir .local/validation/model --output .local/cli-smoke-rust.json"
+  ],
+  "tooling_validation": {
+    "verified_date": "2026-10-16",
+    "scope": "Tooling migration only. CLI smoke was rerun with the Rust runner; original performance measurements and source_sha256 remain historical.",
+    "result": "passed",
+    "checks": [
+      "workspace Clippy with warnings denied",
+      "workspace unit and integration tests",
+      "Rust CLI smoke with the real local model",
+      "isolated Linux deployment with spaces and apostrophes in the path",
+      "repeat deployment retains existing experience and score",
+      "unrelated CLI entry is not overwritten",
+      "Windows GNU static check of xtask; native packaging not executed",
+      "Rust Linux packaging: deb and tar.gz generated, SHA-256 verified, extracted CLI runs and both binaries match release inputs"
+    ],
+    "commands": [
+      "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+      "cargo test --workspace --all-features",
+      "cargo xtask smoke --binary target/release/zhishu --data-dir .local/validation --model-dir .local/validation/model --output .local/cli-smoke-rust.json",
+      "cargo test -p xtask deployment_preserves_data_and_uses_isolated_desktop_locations -- --ignored --nocapture",
+      "cargo check -p xtask --target x86_64-pc-windows-gnu",
+      "cargo xtask package"
+    ]
+  },
+  "source_sha256": "e43f42cc19da5189e6ee8132d5d249f5fa1e43149297c96c8ee40cba38f27f34"
+}

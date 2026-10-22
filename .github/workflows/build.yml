@@ -1,0 +1,51 @@
+name: Native builds
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Linux native dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libgl1-mesa-dev xvfb
+      - name: Windows installer compiler
+        if: runner.os == 'Windows'
+        run: choco install nsis -y --no-progress
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --workspace --all-features
+      - run: cargo build --locked --release --bins
+      - uses: actions/cache@v6
+        if: runner.os == 'Linux'
+        with:
+          path: .local/validation/model
+          key: e5-small-614241f622f53c4eeff9890bdc4f31cfecc418b3
+      - name: Real model regression and CLI integration
+        if: runner.os == 'Linux'
+        run: |
+          target/release/zhishu --data-dir .local/validation init
+          cargo test --locked --test embedding -- --ignored
+          cargo run --locked --release --example evaluate -- --model-dir .local/validation/model --output .local/retrieval-report.json
+          cargo xtask smoke --binary target/release/zhishu --data-dir .local/validation --model-dir .local/validation/model --output .local/cli-smoke.json
+          cargo test --locked -p xtask deployment_preserves_data_and_uses_isolated_desktop_locations -- --ignored
+      - name: Linux graphical smoke test
+        if: runner.os == 'Linux'
+        run: mkdir -p .local && xvfb-run -a target/release/zhishu-desktop --data-dir .local/smoke --smoke-test --screenshot .local/smoke.png
+      - run: cargo xtask package
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zhishu-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.exe
+            dist/*.dmg
+            dist/*-checksums.json
+          if-no-files-found: error

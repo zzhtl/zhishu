@@ -1,0 +1,12 @@
+pub mod cli;
+pub mod client;
+pub mod daemon;
+pub mod embedding;
+pub mod engine;
+pub mod error;
+#[cfg(target_os = "linux")]
+pub mod install;
+pub mod model;
+pub mod paths;
+pub mod protocol;
+pub mod store;
