@@ -160,6 +160,48 @@ impl Embedder {
         // no extra padding. Avoid copying the large multilingual vocabulary per call.
         Ok(self.model.tokenizer.encode(text,true).map_err(|e| Error::Internal(e.to_string()))?.len())
     }
+
+    #[cfg(feature = "server")]
+    pub fn passage_ranges(&self, title: &str, text: &str) -> Result<Vec<(usize, usize)>> {
+        let prefix = self.passage_prefix(title)?;
+        let budget = 448 - self.token_count(&prefix)?;
+        let encoding = self.model.tokenizer.encode(text, false).map_err(|error| Error::Internal(error.to_string()))?;
+        let offsets = encoding.get_offsets();
+        let mut ranges = Vec::new();
+        let mut index = 0;
+        while index < offsets.len() {
+            let stop = (index + budget).min(offsets.len());
+            let mut start = if index == 0 { 0 } else { offsets[index].0 };
+            let mut end = if stop == offsets.len() { text.len() } else { offsets[stop - 1].1 };
+            while start > 0 && !text.is_char_boundary(start) { start -= 1; }
+            while end < text.len() && !text.is_char_boundary(end) { end += 1; }
+            if start < end { ranges.push((start, end)); }
+            if stop == offsets.len() { break; }
+            index = stop - 64;
+        }
+        Ok(ranges)
+    }
+
+    #[cfg(feature = "server")]
+    pub fn passages(&mut self, title: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let prefix = self.passage_prefix(title)?;
+        let inputs: Vec<_> = texts.iter().map(|text| format!("{prefix}{text}")).collect();
+        for input in &inputs {
+            if self.token_count(input)? > 512 { return Err(Error::Invalid("Document chunk exceeds model token window".into())); }
+        }
+        let vectors = self.model.embed(inputs, Some(4)).map_err(|error| Error::Internal(error.to_string()))?;
+        if vectors.len() != texts.len() { return Err(Error::Internal("Model returned an incorrect chunk count".into())); }
+        for vector in &vectors { validate_vector(vector)?; }
+        Ok(vectors)
+    }
+
+    #[cfg(feature = "server")]
+    fn passage_prefix(&self, title: &str) -> Result<String> {
+        // Limit embedding metadata only; the original title and body remain intact.
+        let mut title: String = title.chars().take(128).collect();
+        while self.token_count(&format!("passage: {title}\n"))? > 128 { title.pop(); }
+        Ok(format!("passage: {title}\n"))
+    }
 }
 
 pub fn offline_path(path: Option<PathBuf>) -> Result<Option<PathBuf>> {

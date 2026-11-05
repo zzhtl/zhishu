@@ -25,6 +25,40 @@ pub enum Operation {
     List { filter: Filter, offset: usize, limit: usize },
     Status,
     Stop,
+    #[cfg(feature = "server")]
+    Retrieve { request: crate::knowledge::types::RetrieveRequest },
+    #[cfg(feature = "server")]
+    Import { path: std::path::PathBuf, options: crate::knowledge::types::ImportOptions },
+    #[cfg(feature = "server")]
+    Jobs { id: Option<String>, #[serde(default)] retry: bool },
+    #[cfg(feature = "server")]
+    Documents { filter: Filter, offset: usize, limit: usize },
+    #[cfg(feature = "server")]
+    ExperienceSummaries { filter: Filter, offset: usize, limit: usize },
+    #[cfg(feature = "server")]
+    Document { id: String, #[serde(default)] offset: usize },
+    #[cfg(feature = "server")]
+    Original { id: String },
+    #[cfg(feature = "server")]
+    DeleteDocument { id: String, if_revision: u64 },
+    #[cfg(feature = "server")]
+    Conversations,
+    #[cfg(feature = "server")]
+    Conversation { id: String, #[serde(default)] before: Option<String> },
+    #[cfg(feature = "server")]
+    DeleteConversation { id: String },
+    #[cfg(feature = "server")]
+    PrepareAsk { request: crate::knowledge::types::AskRequest, retrieval_query: Option<String> },
+    #[cfg(feature = "server")]
+    FinishAsk { id: String, body: String, citations: Vec<crate::knowledge::types::Evidence>, state: String, error: Option<String> },
+    #[cfg(feature = "server")]
+    Settings,
+    #[cfg(feature = "server")]
+    SaveSettings { settings: crate::knowledge::types::ModelSettings, #[serde(default)] clear_api_key: bool },
+    #[cfg(feature = "server")]
+    IndexStatus,
+    #[cfg(feature = "server")]
+    OptimizeIndex,
 }
 
 impl Request {
@@ -60,7 +94,7 @@ impl Response {
     pub fn into_data(self) -> Result<serde_json::Value> {
         match self.result {
             Outcome::Ok { data } => Ok(data),
-            Outcome::Error { error } => Err(Error::Unavailable(format!("{}: {}",error.code,error.message))),
+            Outcome::Error { error } => Err(Error::Remote(error)),
         }
     }
 }

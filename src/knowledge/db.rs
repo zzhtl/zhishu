@@ -1,0 +1,304 @@
+use std::{io::{Read, Seek, SeekFrom}, path::Path};
+use rusqlite::{Connection, OptionalExtension, params};
+use crate::{error::{Error, Result}, model::{Filter, now_ms}, paths::Paths};
+use super::types::*;
+
+pub struct KnowledgeDb { pub connection: Connection }
+
+pub struct Chunk {
+    pub id: i64,
+    pub version: String,
+    pub source_id: String,
+    pub kind: String,
+    pub revision: u64,
+    pub title: String,
+    pub project: String,
+    pub tags: Vec<String>,
+    pub text: String,
+    pub location: Location,
+    pub vector: Option<Vec<f32>>,
+}
+
+impl KnowledgeDb {
+    pub fn save_token(path: &Path, token: &str) -> Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+        let mut file = options.open(path)?;
+        file.write_all(token.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    }
+    pub fn open(paths: &Paths) -> Result<Self> {
+        let connection = Connection::open(paths.database())?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-16384;")?;
+        let exists: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='kb_versions')", [], |row| row.get(0))?;
+        if !exists {
+            let count: i64 = connection.query_row("SELECT count(*) FROM experiences", [], |row| row.get(0))?;
+            if count > 0 {
+                let directory = paths.root.join("backups");
+                std::fs::create_dir_all(&directory)?;
+                connection.backup("main", directory.join(format!("before-knowledge-{}.sqlite3", now_ms())), None)?;
+            }
+            connection.execute_batch(include_str!("schema.sql"))?;
+        }
+        // State polls must not visit the overflow pages of every long document.
+        connection.execute_batch("CREATE INDEX IF NOT EXISTS kb_versions_state ON kb_versions(state,id);")?;
+        connection.execute("UPDATE kb_jobs SET state='queued',error=NULL WHERE state='parsing'", [])?;
+        connection.execute("UPDATE kb_messages SET state='interrupted',error='Service restarted before generation completed' WHERE state='generating'", [])?;
+        connection.execute("UPDATE metadata SET value='queued' WHERE key='knowledge_index_maintenance' AND value='running'", [])?;
+        Ok(Self { connection })
+    }
+
+    pub fn jobs(&self, id: Option<&str>) -> Result<Vec<ImportJob>> {
+        let mut statement = self.connection.prepare("SELECT id,source_id,filename,state,completed,total,error,created_at_ms,updated_at_ms FROM kb_jobs WHERE (?1 IS NULL OR id=?1) ORDER BY created_at_ms DESC LIMIT 100")?;
+        let jobs = statement.query_map([id], |row| Ok(ImportJob {
+            id: row.get(0)?, document_id: row.get(1)?, filename: row.get(2)?, state: row.get(3)?,
+            completed_chunks: row.get::<_, i64>(4)? as usize, total_chunks: row.get::<_, i64>(5)? as usize,
+            error: row.get(6)?, created_at_ms: row.get(7)?, updated_at_ms: row.get(8)?,
+        }))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        if id.is_some() && jobs.is_empty() { return Err(Error::NotFound(id.unwrap_or_default().into())); }
+        Ok(jobs)
+    }
+
+    pub fn retry(&self, id: &str) -> Result<()> {
+        let count = self.connection.execute("UPDATE kb_jobs SET state=CASE WHEN version_id IS NULL THEN 'queued' ELSE 'embedding' END,error=NULL,updated_at_ms=?2 WHERE id=?1 AND state='failed'", params![id, now_ms()])?;
+        if count == 0 { return Err(Error::Invalid("Only failed import jobs can be retried".into())); }
+        Ok(())
+    }
+
+    pub fn fail_job(&self, id: &str, error: &str) -> Result<()> {
+        self.connection.execute("UPDATE kb_jobs SET state='failed',error=?2,updated_at_ms=?3 WHERE id=?1 AND state NOT IN ('ready','cancelled')", params![id, error, now_ms()])?;
+        Ok(())
+    }
+
+    pub fn pending(&self) -> Result<usize> {
+        let count: i64 = self.connection.query_row("SELECT (SELECT count(*) FROM kb_jobs WHERE state IN ('queued','parsing','embedding','publishing'))+(SELECT count(*) FROM kb_changes)+(SELECT count(*) FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.indexed=0 AND v.state='ready')+(SELECT count(*) FROM metadata WHERE key='knowledge_index_maintenance' AND value IN ('queued','running'))", [], |row| row.get(0))?;
+        Ok(count as usize)
+    }
+
+    pub fn active(&self, chunk: &Chunk) -> Result<bool> {
+        if chunk.kind == "experience" {
+            return Ok(self.connection.query_row("SELECT revision FROM experiences WHERE id=?1", [&chunk.source_id], |row| unsigned(row, 0)).optional()? == Some(chunk.revision));
+        }
+        let version: Option<String> = self.connection.query_row("SELECT version_id FROM kb_documents WHERE id=?1", [&chunk.source_id], |row| row.get(0)).optional()?;
+        Ok(version.as_deref() == Some(chunk.version.as_str()))
+    }
+
+    pub fn chunk(&self, id: i64) -> Result<Option<Chunk>> {
+        self.connection.query_row("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,c.text,c.location,c.vector FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.id=?1 AND v.state='ready'", [id], read_chunk).optional().map_err(Error::from)
+    }
+
+    pub fn pending_chunks(&self, version: &str, limit: usize) -> Result<Vec<Chunk>> {
+        let mut statement = self.connection.prepare("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,c.text,c.location,c.vector FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.version_id=?1 AND c.indexed=0 ORDER BY c.id LIMIT ?2")?;
+        Ok(statement.query_map(params![version, limit as i64], read_chunk)?.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn lexical(&self, request: &RetrieveRequest, limit: usize) -> Result<Vec<i64>> {
+        let terms = crate::store::tokenize(&request.query);
+        let stop = ["的","了","是","怎么","如何","什么","应该","可以","为什么","是否","一个","the","a","an","to","of","in","is","are","how","what","why","and","or","with","should","can","i"];
+        let mut words: Vec<_> = terms.split_whitespace().filter(|word| !stop.contains(word)).collect();
+        words.sort_unstable(); words.dedup();
+        let expression = if request.keyword { crate::store::keyword_expression(&request.query) }
+            else { words.iter().map(|word| format!("\"{}\"", word.replace('"', "\"\""))).collect::<Vec<_>>().join(" OR ") };
+        if expression.is_empty() { return Ok(Vec::new()); }
+        let mut statement = self.connection.prepare("SELECT c.id FROM kb_fts JOIN kb_chunks c ON c.id=kb_fts.rowid JOIN kb_versions v ON v.id=c.version_id
+            WHERE kb_fts MATCH ?1 AND v.state='ready' AND (?2 IS NULL OR v.project=?2) AND (?3 IS NULL OR v.kind=?3)
+            AND NOT EXISTS(SELECT 1 FROM json_each(?4) t WHERE t.value NOT IN (SELECT value FROM json_each(v.tags)))
+            AND ((v.kind='document' AND EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id))
+              OR (v.kind='experience' AND EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)))
+            ORDER BY bm25(kb_fts,3.0,1.0),c.id LIMIT ?5")?;
+        Ok(statement.query_map(params![expression, request.filter.project, request.kind, serde_json::to_string(&request.filter.tags)?, limit as i64], |row| row.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn evidence(&self, chunk: Chunk, relevance: f64, similarity: Option<f64>) -> Result<Evidence> {
+        let (score, sources) = if chunk.kind == "experience" {
+            self.connection.query_row("SELECT score,sources FROM experiences WHERE id=?1", [&chunk.source_id], |row| Ok((row.get::<_, Option<u8>>(0)?, row.get::<_, String>(1)?))).optional()?.unwrap_or((None, "[]".into()))
+        } else { (None, "[]".into()) };
+        // Adjacent text is taken only from the same published source version.
+        let mut excerpt = chunk.text.clone();
+        let mut location = chunk.location.clone();
+        let next: Option<(String, String)> = self.connection.query_row("SELECT text,location FROM kb_chunks WHERE version_id=?1 AND id>?2 ORDER BY id LIMIT 1", params![chunk.version, chunk.id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+        if let Some((text, loc)) = next {
+            let next: Location = serde_json::from_str(&loc)?;
+            if next.page == location.page && next.section == location.section && next.start <= location.end && next.end > location.end
+                && let Some(tail) = text.get(location.end.saturating_sub(next.start)..)
+                && excerpt.len() + tail.len() <= 8192 { excerpt.push_str(tail); location.end = next.end; }
+        }
+        Ok(Evidence { citation: 0, chunk_id: chunk.id, source_id: chunk.source_id, kind: chunk.kind,
+            revision: chunk.revision, title: chunk.title, project: chunk.project, tags: chunk.tags, excerpt,
+            location, relevance, semantic_similarity: similarity, score, sources: serde_json::from_str(&sources)? })
+    }
+
+    pub fn documents(&self, filter: &Filter, offset: usize, limit: usize) -> Result<Vec<Document>> {
+        if !(1..=100).contains(&limit) || offset > i64::MAX as usize { return Err(Error::Invalid("Invalid document page".into())); }
+        let mut statement = self.connection.prepare("SELECT d.id,v.title,v.project,v.tags,v.revision,v.filename,v.media_type,v.sha256,v.text_bytes,v.chunk_count,d.created_at_ms,d.updated_at_ms
+            FROM kb_documents d JOIN kb_versions v ON v.id=d.version_id WHERE (?1 IS NULL OR v.project=?1)
+            AND NOT EXISTS(SELECT 1 FROM json_each(?2) t WHERE t.value NOT IN (SELECT value FROM json_each(v.tags))) ORDER BY d.updated_at_ms DESC,d.id LIMIT ?3 OFFSET ?4")?;
+        Ok(statement.query_map(params![filter.project, serde_json::to_string(&filter.tags)?, limit as i64, offset as i64], read_document)?.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn experience_summaries(&self, filter: &Filter, offset: usize, limit: usize) -> Result<serde_json::Value> {
+        if !(1..=100).contains(&limit) || offset > i64::MAX as usize { return Err(Error::Invalid("Invalid experience page".into())); }
+        let mut statement = self.connection.prepare("SELECT e.id,e.title,e.project,e.tags,e.score,e.revision,e.updated_at_ms,substr(e.body,1,160) FROM experiences e WHERE (?1 IS NULL OR e.project=?1) AND NOT EXISTS(SELECT 1 FROM json_each(?2) t WHERE t.value NOT IN (SELECT value FROM json_each(e.tags))) ORDER BY e.created_at_ms DESC,e.id LIMIT ?3 OFFSET ?4")?;
+        let rows = statement.query_map(params![filter.project, serde_json::to_string(&filter.tags)?, limit as i64, offset as i64], |row| {
+            let tags: String = row.get(3)?;
+            let tags: Vec<String> = parse_json(&tags)?;
+            Ok(serde_json::json!({"id":row.get::<_,String>(0)?,"title":row.get::<_,String>(1)?,"project":row.get::<_,String>(2)?,
+                "tags":tags,"score":row.get::<_,Option<u8>>(4)?,"revision":unsigned(row,5)?,"updated_at_ms":row.get::<_,i64>(6)?,"excerpt":row.get::<_,String>(7)?}))
+        })?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(serde_json::Value::Array(rows))
+    }
+
+    pub fn document(&self, id: &str, offset: usize) -> Result<DocumentPage> {
+        validate_id(id)?;
+        let document = self.connection.query_row("SELECT d.id,v.title,v.project,v.tags,v.revision,v.filename,v.media_type,v.sha256,v.text_bytes,v.chunk_count,d.created_at_ms,d.updated_at_ms FROM kb_documents d JOIN kb_versions v ON v.id=d.version_id WHERE d.id=?1", [id], read_document).optional()?.ok_or_else(|| Error::NotFound(id.into()))?;
+        if offset > document.text_bytes { return Err(Error::Invalid("Offset is outside the document".into())); }
+        // Read one bounded byte window; do not deserialize the whole long document per page.
+        let (rowid, locations): (i64, String) = self.connection.query_row("SELECT v.rowid,v.locations FROM kb_versions v JOIN kb_documents d ON d.version_id=v.id WHERE d.id=?1", [id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut blob = self.connection.blob_open("main", "kb_versions", "body", rowid, true)?;
+        blob.seek(SeekFrom::Start(offset as u64))?;
+        let mut bytes = Vec::new();
+        blob.take((TEXT_PAGE_BYTES + 4) as u64).read_to_end(&mut bytes)?;
+        let mut skip = 0;
+        while skip < bytes.len() && bytes[skip] & 0xc0 == 0x80 { skip += 1; }
+        let mut length = (bytes.len() - skip).min(TEXT_PAGE_BYTES);
+        while length > 0 && std::str::from_utf8(&bytes[skip..skip+length]).is_err() { length -= 1; }
+        let body = std::str::from_utf8(&bytes[skip..skip+length]).map_err(|_| Error::Internal("Corrupt document UTF-8".into()))?.to_owned();
+        let start = offset + skip;
+        let end = start + length;
+        let locations: Vec<Location> = serde_json::from_str(&locations)?;
+        Ok(DocumentPage { next_offset: (end < document.text_bytes).then_some(end), document, body, offset: start,
+            locations: locations.into_iter().filter(|loc| loc.end > start && loc.start < end).collect() })
+    }
+
+    pub fn original(&self, id: &str) -> Result<(String, String, String)> {
+        validate_id(id)?;
+        self.connection.query_row("SELECT v.original_path,v.filename,v.media_type FROM kb_versions v JOIN kb_documents d ON d.version_id=v.id WHERE d.id=?1", [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional()?.ok_or_else(|| Error::NotFound(id.into()))
+    }
+
+    pub fn delete_document(&mut self, id: &str, expected: u64) -> Result<()> {
+        let transaction = self.connection.transaction()?;
+        let revision: u64 = transaction.query_row("SELECT v.revision FROM kb_documents d JOIN kb_versions v ON d.version_id=v.id WHERE d.id=?1", [id], |row| unsigned(row,0)).optional()?.ok_or_else(|| Error::NotFound(id.into()))?;
+        if revision != expected { return Err(Error::Conflict { expected, current: revision }); }
+        transaction.execute("DELETE FROM kb_documents WHERE id=?1", [id])?;
+        transaction.execute("UPDATE kb_versions SET state='obsolete' WHERE source_id=?1 AND kind='document'", [id])?;
+        transaction.execute("UPDATE kb_jobs SET state='cancelled',error='Document deleted',updated_at_ms=?2 WHERE source_id=?1 AND state NOT IN ('ready','cancelled')", params![id, now_ms()])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn conversations(&self) -> Result<Vec<Conversation>> {
+        let mut statement = self.connection.prepare("SELECT id,title,created_at_ms,updated_at_ms FROM kb_conversations ORDER BY updated_at_ms DESC LIMIT 100")?;
+        Ok(statement.query_map([], |row| Ok(Conversation { id: row.get(0)?, title: row.get(1)?, created_at_ms: row.get(2)?, updated_at_ms: row.get(3)? }))?.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn messages(&self, id: &str) -> Result<Vec<Message>> {
+        self.message_page(id, None)
+    }
+
+    pub fn message_page(&self, id: &str, before: Option<&str>) -> Result<Vec<Message>> {
+        validate_id(id)?;
+        if !self.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_conversations WHERE id=?1)", [id], |row| row.get::<_, bool>(0))? { return Err(Error::NotFound(id.into())); }
+        if let Some(before) = before {
+            validate_id(before)?;
+            if !self.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_messages WHERE conversation_id=?1 AND id=?2)", params![id,before], |row| row.get::<_,bool>(0))? { return Err(Error::NotFound(before.into())); }
+        }
+        let mut statement = self.connection.prepare("SELECT id,conversation_id,role,body,state,citations,error,created_at_ms FROM (SELECT * FROM kb_messages WHERE conversation_id=?1 AND (?2 IS NULL OR seq<(SELECT seq FROM kb_messages WHERE id=?2)) ORDER BY seq DESC LIMIT 20) ORDER BY seq")?;
+        Ok(statement.query_map(params![id,before], |row| {
+            let citations: String = row.get(5)?;
+            Ok(Message { id: row.get(0)?, conversation_id: row.get(1)?, role: row.get(2)?, body: row.get(3)?, state: row.get(4)?, citations: parse_json(&citations)?, error: row.get(6)?, created_at_ms: row.get(7)? })
+        })?.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn prepare_messages(&mut self, request: &AskRequest) -> Result<(String, String, Vec<Message>)> {
+        let history = match &request.conversation_id { Some(id) => self.messages(id)?, None => Vec::new() };
+        if history.iter().any(|message| message.state == "generating") { return Err(Error::Invalid("This conversation already has a running answer".into())); }
+        let id = request.conversation_id.clone().unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let answer_id = uuid::Uuid::now_v7().to_string();
+        let transaction = self.connection.transaction()?;
+        transaction.execute("INSERT INTO kb_conversations(id,title,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?3) ON CONFLICT(id) DO UPDATE SET updated_at_ms=excluded.updated_at_ms", params![id, request.question.chars().take(60).collect::<String>(), now_ms()])?;
+        transaction.execute("INSERT INTO kb_messages(id,conversation_id,role,body,state,citations,created_at_ms) VALUES(?1,?2,'user',?3,'complete','[]',?4)", params![uuid::Uuid::now_v7().to_string(), id, request.question, now_ms()])?;
+        transaction.execute("INSERT INTO kb_messages(id,conversation_id,role,body,state,citations,created_at_ms) VALUES(?1,?2,'assistant','','generating','[]',?3)", params![answer_id, id, now_ms()])?;
+        transaction.commit()?;
+        Ok((id, answer_id, history))
+    }
+
+    pub fn finish_message(&self, id: &str, body: &str, citations: &[Evidence], state: &str, error: Option<&str>) -> Result<()> {
+        if !matches!(state, "complete" | "failed" | "cancelled") || body.len() > 128 * 1024 { return Err(Error::Invalid("Invalid answer completion".into())); }
+        self.connection.execute("UPDATE kb_messages SET body=?2,citations=?3,state=?4,error=?5 WHERE id=?1 AND state='generating'", params![id, body, serde_json::to_string(citations)?, state, error])?;
+        Ok(())
+    }
+
+    pub fn delete_conversation(&self, id: &str) -> Result<()> {
+        if self.messages(id)?.iter().any(|message| message.state == "generating") { return Err(Error::Invalid("Stop the running answer before deleting the conversation".into())); }
+        self.connection.execute("DELETE FROM kb_conversations WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn load_settings(paths: &Paths) -> Result<ModelSettings> {
+        let path = paths.root.join("model-settings.json");
+        if !path.exists() { return Ok(ModelSettings::default()); }
+        let settings: ModelSettings = serde_json::from_slice(&std::fs::read(path)?)?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    pub fn save_settings(paths: &Paths, mut settings: ModelSettings, clear_key: bool) -> Result<ModelSettings> {
+        settings.validate()?;
+        if clear_key && !settings.api_key.is_empty() { return Err(Error::Invalid("Choose either a replacement API key or clearing the existing key".into())); }
+        if settings.api_key.is_empty() && !clear_key {
+            let previous = Self::load_settings(paths)?;
+            let origin = |url: &str| reqwest::Url::parse(url).ok().map(|url| url.origin().ascii_serialization());
+            if !previous.api_key.is_empty() && origin(&settings.base_url) != origin(&previous.base_url) {
+                return Err(Error::Invalid("Changing the model API origin requires a new key or explicitly clearing the previous key".into()));
+            }
+            settings.api_key = previous.api_key;
+        }
+        if clear_key { settings.api_key.clear(); }
+        settings.validate()?;
+        atomic_private(&paths.root.join("model-settings.json"), &serde_json::to_vec_pretty(&settings)?)?;
+        Ok(settings)
+    }
+}
+
+pub fn atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().ok_or_else(|| Error::Invalid("Path requires a parent directory".into()))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| Error::Io(error.error))?;
+    #[cfg(unix)] std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(value: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(value).map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))
+}
+
+fn read_chunk(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chunk> {
+    let tags: String = row.get(7)?;
+    let location: String = row.get(9)?;
+    let vector: Option<Vec<u8>> = row.get(10)?;
+    if vector.as_ref().is_some_and(|bytes| bytes.len() != crate::model::DIMENSIONS * 4) {
+        return Err(rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Blob,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, "Corrupt embedding byte length"))));
+    }
+    Ok(Chunk { id: row.get(0)?, version: row.get(1)?, source_id: row.get(2)?, kind: row.get(3)?, revision: unsigned(row,4)?,
+        title: row.get(5)?, project: row.get(6)?, tags: parse_json(&tags)?, text: row.get(8)?, location: parse_json(&location)?,
+        vector: vector.map(|bytes| bytes.as_chunks::<4>().0.iter().map(|part| f32::from_le_bytes(*part)).collect()) })
+}
+
+fn read_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
+    let tags: String = row.get(3)?;
+    Ok(Document { id: row.get(0)?, title: row.get(1)?, project: row.get(2)?, tags: parse_json(&tags)?, revision: unsigned(row,4)?,
+        filename: row.get(5)?, media_type: row.get(6)?, sha256: row.get(7)?, text_bytes: row.get::<_, i64>(8)? as usize,
+        chunks: row.get::<_, i64>(9)? as usize, created_at_ms: row.get(10)?, updated_at_ms: row.get(11)? })
+}
+
+pub fn unsigned(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    u64::try_from(row.get::<_, i64>(column)?).map_err(|error| rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Integer, Box::new(error)))
+}

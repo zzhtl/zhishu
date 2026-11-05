@@ -22,6 +22,8 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Internal(String),
+    #[error("{0}")]
+    Remote(ApiError),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -32,9 +34,14 @@ pub struct ApiError {
     pub message: String,
 }
 
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(formatter, "{}: {}", self.code, self.message) }
+}
+
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
         let code = match &error {
+            Error::Remote(error) => return error.clone(),
             Error::Invalid(_) | Error::Json(_) => "invalid_input",
             Error::NotFound(_) => "not_found",
             Error::Conflict { .. } => "revision_conflict",

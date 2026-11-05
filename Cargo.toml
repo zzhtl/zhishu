@@ -13,8 +13,9 @@ default-members = ["."]
 resolver = "3"
 
 [features]
-default = ["desktop"]
+default = ["desktop", "server"]
 desktop = ["dep:eframe", "dep:image", "dep:chrono"]
+server = ["dep:axum", "dep:axum-server", "dep:tokio", "dep:tokio-stream", "dep:tokio-util", "dep:futures-util", "dep:lancedb", "dep:lance", "dep:arrow-array", "dep:arrow-schema", "dep:pdf-extract", "dep:subtle", "dep:getrandom", "dep:rustls", "reqwest/json", "reqwest/stream", "reqwest/multipart", "rusqlite/backup"]
 
 [dependencies]
 anyhow = "1"
@@ -28,7 +29,7 @@ interprocess = "2.4"
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 jieba-rs = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
-rusqlite = { version = "0.39", features = ["bundled", "functions"] }
+rusqlite = { version = "0.39", features = ["bundled", "functions", "blob"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -36,6 +37,22 @@ sqlite-vec = "0.1"
 thiserror = "2"
 tempfile = "3"
 uuid = { version = "1", features = ["v7"] }
+axum = { version = "0.8", optional = true, features = ["multipart"] }
+axum-server = { version = "0.8", optional = true, features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "sync", "signal", "time", "fs", "io-util"] }
+tokio-stream = { version = "0.1", optional = true }
+tokio-util = { version = "0.7", optional = true, features = ["io"] }
+futures-util = { version = "0.3", optional = true }
+# 0.40.0 job decoding references Error::Http without a feature guard.
+# Enable its definition; application connections still use local paths only.
+lancedb = { version = "=0.40.0", optional = true, default-features = false, features = ["remote"] }
+lance = { version = "=13.0.0", optional = true, default-features = false }
+arrow-array = { version = "58", optional = true }
+arrow-schema = { version = "58", optional = true }
+pdf-extract = { version = "0.12", optional = true }
+subtle = { version = "2", optional = true }
+getrandom = { version = "0.4", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1"

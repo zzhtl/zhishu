@@ -52,7 +52,7 @@ impl Store {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456;")?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version > 2 {
+        if version > 3 {
             return Err(Error::Invalid(format!("Database schema {version} is newer than this application")));
         }
         if version == 0 {
@@ -434,7 +434,7 @@ fn keyword_terms(text: &str) -> Vec<String> {
     terms
 }
 
-fn keyword_expression(text: &str) -> String {
+pub(crate) fn keyword_expression(text: &str) -> String {
     // Keep ASCII identifiers as FTS phrases: ERR_CONN_42 must not become
     // three independent words that can match unrelated parts of a document.
     keyword_terms(text).iter().map(|s| format!("\"{}\"",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" AND ")

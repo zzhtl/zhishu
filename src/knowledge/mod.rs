@@ -1,0 +1,354 @@
+pub mod db;
+pub mod ingest;
+pub mod types;
+mod vectors;
+
+use std::{collections::HashMap, sync::mpsc, time::{Duration, Instant}};
+use rusqlite::{OptionalExtension, params};
+use crate::{embedding::Embedder, error::{Error, Result}, model::{Experience, now_ms}, paths::Paths, store::Store};
+use db::KnowledgeDb;
+use types::*;
+use vectors::{VectorRow, Vectors};
+
+pub struct Knowledge {
+    pub db: KnowledgeDb,
+    paths: Paths,
+    vectors: Option<Vectors>,
+    parser: Option<(String, mpsc::Receiver<Result<ingest::ParsedDocument>>)>,
+    next_background: Instant,
+    index_dirty: usize,
+    maintenance_dirty: usize,
+    last_maintenance_ms: i64,
+    background_active: bool,
+    pub background_error: Option<String>,
+}
+
+impl Knowledge {
+    pub fn open(paths: &Paths) -> Result<Self> {
+        let db = KnowledgeDb::open(paths)?;
+        let index_dirty = db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key='knowledge_index_dirty'", [], |row| db::unsigned(row, 0)).optional()?.unwrap_or(0) as usize;
+        let last_maintenance_ms = db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key='knowledge_index_maintained_at'", [], |row| row.get(0)).optional()?.unwrap_or_else(now_ms);
+        Ok(Self { db, paths: paths.clone(), vectors: None,
+            parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, background_error: None })
+    }
+
+    fn vectors(&mut self) -> Result<&mut Vectors> {
+        if self.vectors.is_none() {
+            let vectors = Vectors::open(&self.paths.root.join("vectors"))?;
+            if vectors.created {
+                self.db.connection.execute("UPDATE kb_chunks SET indexed=0 WHERE version_id IN (SELECT id FROM kb_versions WHERE state='ready')", [])?;
+            }
+            self.vectors = Some(vectors);
+        }
+        self.vectors.as_mut().ok_or_else(|| Error::Internal("Vector index was not initialized".into()))
+    }
+
+    pub fn retrieve(&mut self, request: &RetrieveRequest, vector: Option<&[f32]>) -> Result<Retrieval> {
+        request.validate()?;
+        let start = Instant::now();
+        let lexical = self.db.lexical(request, 100)?;
+        let mut ranks: HashMap<i64, (f64, Option<f64>)> = HashMap::new();
+        for (index, id) in lexical.into_iter().enumerate() { ranks.insert(id, (1.0 / (61 + index) as f64, None)); }
+        if let Some(vector) = vector {
+            let mut limit = 100;
+            loop {
+                let found = self.vectors()?.search(vector, request, limit)?;
+                let mut valid = 0;
+                for (id, similarity) in &found {
+                    let Some(chunk) = self.db.chunk(*id)? else { continue; };
+                    if !self.db.active(&chunk)? || !request.filter.tags.iter().all(|tag| chunk.tags.contains(tag)) { continue; }
+                    // Unlike the legacy search, independent relevant passages are not
+                    // discarded just because another passage has a higher score.
+                    if *similarity < crate::embedding::threshold(&request.query) && !ranks.contains_key(id) { continue; }
+                    let rank = ranks.entry(*id).or_insert((0.0, None));
+                    rank.0 += 1.0 / (61 + valid) as f64;
+                    rank.1 = Some(*similarity);
+                    valid += 1;
+                    if valid >= 100 { break; }
+                }
+                if valid >= 100 || found.len() < limit || limit >= 3200 { break; }
+                // Clear semantic contributions before retrying with a wider window.
+                ranks.clear();
+                for (index, id) in self.db.lexical(request, 100)?.into_iter().enumerate() { ranks.insert(id, (1.0 / (61 + index) as f64, None)); }
+                limit *= 2;
+            }
+        }
+        let mut ranked: Vec<_> = ranks.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+        let mut hits: Vec<Evidence> = Vec::new();
+        let anchors: Vec<String> = request.query.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.')))
+            .filter(|word| word.contains('_') || word.contains("::")).map(str::to_ascii_lowercase).collect();
+        let mut per_source: HashMap<String, usize> = HashMap::new();
+        for (id, (rank, similarity)) in ranked {
+            let Some(chunk) = self.db.chunk(id)? else { continue; };
+            if !self.db.active(&chunk)? { continue; }
+            if !anchors.is_empty() {
+                let text = format!("{}\n{}", chunk.title, chunk.text).to_ascii_lowercase();
+                if !anchors.iter().all(|anchor| text.contains(anchor)) { continue; }
+            }
+            let count = per_source.entry(chunk.source_id.clone()).or_default();
+            if *count >= 3 { continue; }
+            if hits.iter().any(|hit| hit.source_id == chunk.source_id && hit.location.start <= chunk.location.start && hit.location.end >= chunk.location.end) { continue; }
+            *count += 1;
+            let mut evidence = self.db.evidence(chunk, rank, similarity)?;
+            evidence.citation = hits.len() + 1;
+            hits.push(evidence);
+            if hits.len() >= request.limit { break; }
+        }
+        Ok(Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()?, policy: if request.keyword { "chunk-keyword-v1" } else { "chunk-rrf-v1" }.into() })
+    }
+
+    pub fn refresh_experience(&mut self, id: &str, store: &Store) -> Result<()> {
+        let entry = match store.get(id) {
+            Ok(entry) => entry,
+            Err(Error::NotFound(_)) => {
+                self.db.connection.execute("UPDATE kb_versions SET state='obsolete' WHERE source_id=?1 AND kind='experience'", [id])?;
+                self.db.connection.execute("DELETE FROM kb_changes WHERE source_id=?1 AND revision=0", [id])?;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let version = self.stage_experience(&entry)?;
+        if let Some(version) = version {
+            loop {
+                let chunks = self.db.pending_chunks(&version, 32)?;
+                if chunks.is_empty() { break; }
+                self.index_chunks(chunks)?;
+            }
+            self.publish_experience(&entry, &version)?;
+        }
+        Ok(())
+    }
+
+    fn stage_experience(&mut self, entry: &Experience) -> Result<Option<String>> {
+        let existing: Option<(String, String)> = self.db.connection.query_row("SELECT id,state FROM kb_versions WHERE kind='experience' AND source_id=?1 AND revision=?2 AND state IN ('ready','staging') LIMIT 1", params![entry.id, entry.revision as i64], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+        if let Some((version, state)) = existing {
+            if state == "ready" {
+                self.db.connection.execute("DELETE FROM kb_changes WHERE source_id=?1 AND revision=?2", params![entry.id, entry.revision as i64])?;
+                return Ok(None);
+            }
+            return Ok(Some(version));
+        }
+        let version = uuid::Uuid::now_v7().to_string();
+        let transaction = self.db.connection.transaction()?;
+        transaction.execute("INSERT INTO kb_versions(id,source_id,kind,revision,title,project,tags,body,created_at_ms) VALUES(?1,?2,'experience',?3,?4,?5,?6,?7,?8)", params![version, entry.id, entry.revision as i64, entry.content.title, entry.content.project, serde_json::to_string(&entry.content.tags)?, entry.content.body, now_ms()])?;
+        {
+            let mut statement = transaction.prepare("SELECT c.start_byte,c.end_byte,v.embedding FROM chunks c JOIN vec_chunks v ON v.rowid=c.id WHERE c.entry_id=?1 ORDER BY c.id")?;
+            let rows = statement.query_map([&entry.id], |row| Ok((db::unsigned(row,0)? as usize,db::unsigned(row,1)? as usize,row.get::<_, Vec<u8>>(2)?)))?;
+            for row in rows {
+                let (start, end, vector) = row?;
+                let text = entry.content.body.get(start..end).ok_or_else(|| Error::Internal("Corrupt experience chunk offsets".into()))?;
+                let location = Location { start, end, ..Default::default() };
+                transaction.execute("INSERT INTO kb_chunks(version_id,text,location,vector) VALUES(?1,?2,?3,?4)", params![version, text, serde_json::to_string(&location)?, vector])?;
+            }
+        }
+        transaction.execute("UPDATE kb_versions SET chunk_count=(SELECT count(*) FROM kb_chunks WHERE version_id=?1),text_bytes=?2 WHERE id=?1", params![version,entry.content.body.len() as i64])?;
+        transaction.commit()?;
+        Ok(Some(version))
+    }
+
+    fn publish_experience(&mut self, entry: &Experience, version: &str) -> Result<()> {
+        let transaction = self.db.connection.transaction()?;
+        let current = transaction.query_row("SELECT revision FROM experiences WHERE id=?1", [&entry.id], |row| db::unsigned(row,0)).optional()?;
+        if current != Some(entry.revision) { return Err(Error::Conflict { expected: entry.revision, current: current.unwrap_or(0) }); }
+        transaction.execute("UPDATE kb_versions SET state='obsolete' WHERE source_id=?1 AND kind='experience' AND state='ready'", [&entry.id])?;
+        transaction.execute("UPDATE kb_versions SET state='ready' WHERE id=?1", [version])?;
+        transaction.execute("DELETE FROM kb_changes WHERE source_id=?1 AND revision=?2", params![entry.id, entry.revision as i64])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn index_chunks(&mut self, chunks: Vec<db::Chunk>) -> Result<()> {
+        let mut rows = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            let vector = chunk.vector.clone().ok_or_else(|| Error::Internal("Chunk embedding is missing".into()))?;
+            crate::store::validate_vector(&vector)?;
+            rows.push(VectorRow { id: chunk.id, source_id: chunk.source_id.clone(), kind: chunk.kind.clone(), project: chunk.project.clone(), tags: chunk.tags.clone(), vector });
+        }
+        self.vectors()?.upsert(&rows)?;
+        let transaction = self.db.connection.transaction()?;
+        for chunk in chunks {
+            transaction.execute("INSERT OR REPLACE INTO kb_fts(rowid,title,body) VALUES(?1,?2,?3)", params![chunk.id, crate::store::tokenize(&chunk.title), crate::store::tokenize(&chunk.text)])?;
+            transaction.execute("UPDATE kb_chunks SET indexed=1 WHERE id=?1", [chunk.id])?;
+        }
+        transaction.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_dirty',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [(self.index_dirty + rows.len()).to_string()])?;
+        transaction.commit()?;
+        self.index_dirty += rows.len();
+        Ok(())
+    }
+
+    pub fn needs_model(&self) -> Result<bool> {
+        Ok(self.db.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_jobs WHERE state IN ('queued','parsing','embedding'))", [], |row| row.get(0))?)
+    }
+
+    pub fn background_due(&self) -> bool { Instant::now() >= self.next_background }
+
+    pub fn background_active(&self) -> bool { self.background_active || self.index_dirty > 0 || self.parser.is_some() }
+
+    pub fn has_background_work(&self) -> Result<bool> {
+        if self.index_dirty > 0 || self.db.pending()? > 0 { return Ok(true); }
+        Ok(self.db.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_versions WHERE state='obsolete') OR EXISTS(SELECT 1 FROM kb_jobs WHERE state='cancelled' AND path!='')", [], |row| row.get(0))?)
+    }
+
+    pub fn tick(&mut self, store: &Store, model: Option<&mut Embedder>) {
+        if Instant::now() < self.next_background { return; }
+        match self.tick_inner(store, model) {
+            Ok(()) => {
+                self.background_error = None;
+                self.background_active = self.has_background_work().unwrap_or(true);
+                let delay = if self.background_active { 20 } else { 1000 };
+                self.next_background = Instant::now() + Duration::from_millis(delay);
+            }
+            Err(error) => { self.background_active = true; self.background_error = Some(error.to_string()); self.next_background = Instant::now() + Duration::from_secs(10); }
+        }
+    }
+
+    fn tick_inner(&mut self, store: &Store, model: Option<&mut Embedder>) -> Result<()> {
+        if let Some(vectors) = self.vectors.as_mut() {
+            match vectors.poll_maintenance() {
+                Ok(Some(false)) => return Ok(()),
+                Ok(Some(true)) => {
+                    self.index_dirty = self.index_dirty.saturating_sub(self.maintenance_dirty);
+                    self.db.connection.execute("UPDATE metadata SET value=?1 WHERE key='knowledge_index_dirty'", [self.index_dirty.to_string()])?;
+                    self.last_maintenance_ms = now_ms();
+                    self.db.connection.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_maintained_at',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [self.last_maintenance_ms.to_string()])?;
+                    self.set_maintenance("idle")?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.set_maintenance("failed")?;
+                    self.db.connection.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_error',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [error.to_string()])?;
+                    return Err(error);
+                }
+            }
+        }
+        let maintenance: Option<String> = self.db.connection.query_row("SELECT value FROM metadata WHERE key='knowledge_index_maintenance'", [], |row| row.get(0)).optional()?;
+        let daily = now_ms().saturating_sub(self.last_maintenance_ms) >= 86_400_000 && self.paths.root.join("vectors").exists();
+        if maintenance.as_deref() == Some("queued") || ((self.index_dirty >= 1024 || daily) && maintenance.as_deref() != Some("failed")) {
+            self.vectors()?.start_maintenance();
+            self.maintenance_dirty = self.index_dirty;
+            self.set_maintenance("running")?;
+            return Ok(());
+        }
+        let repair: Option<String> = self.db.connection.query_row("SELECT c.version_id FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.indexed=0 AND v.state='ready' LIMIT 1", [], |row| row.get(0)).optional()?;
+        if let Some(version) = repair { let chunks = self.db.pending_chunks(&version, 32)?; self.index_chunks(chunks)?; return Ok(()); }
+        let change: Option<String> = self.db.connection.query_row("SELECT source_id FROM kb_changes LIMIT 1", [], |row| row.get(0)).optional()?;
+        if let Some(id) = change { self.refresh_experience(&id, store)?; return Ok(()); }
+        if let Some((id, receiver)) = self.parser.as_ref() {
+            match receiver.try_recv() {
+                Ok(parsed) => {
+                    let id = id.clone(); self.parser = None;
+                    let result = parsed.and_then(|parsed| {
+                        let model = model.ok_or_else(|| Error::ModelUnavailable("Prepare the local embedding model before importing".into()))?;
+                        ingest::stage(&mut self.db, &self.paths, &id, parsed, model)
+                    });
+                    if let Err(error) = result { self.db.fail_job(&id, &error.to_string())?; }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let id = id.clone(); self.parser = None; self.db.fail_job(&id, "Document parser stopped unexpectedly")?;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            return Ok(());
+        }
+        let job: Option<(String, String)> = self.db.connection.query_row("SELECT id,version_id FROM kb_jobs WHERE state IN ('embedding','publishing') ORDER BY created_at_ms LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+        if let Some((job, version)) = job {
+            let result = self.advance_job(&job, &version, model);
+            if let Err(error) = result { self.db.fail_job(&job, &error.to_string())?; }
+            return Ok(());
+        }
+        let next: Option<(String, String, String)> = self.db.connection.query_row("SELECT id,path,filename FROM kb_jobs WHERE state='queued' ORDER BY created_at_ms LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
+        if let Some((id, path, filename)) = next {
+            if model.is_none() { self.db.fail_job(&id, "Prepare the local embedding model before importing; then retry this job")?; return Ok(()); }
+            self.db.connection.execute("UPDATE kb_jobs SET state='parsing',updated_at_ms=?2 WHERE id=?1", params![id, now_ms()])?;
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let path = self.paths.root.join(path);
+            std::thread::spawn(move || { let _ = sender.send(ingest::parse(&path, &filename)); });
+            self.parser = Some((id, receiver));
+            return Ok(());
+        }
+        self.cleanup()?;
+        if self.index_dirty > 0 && maintenance.as_deref() != Some("failed") { self.set_maintenance("queued")?; }
+        Ok(())
+    }
+
+    fn advance_job(&mut self, job: &str, version: &str, model: Option<&mut Embedder>) -> Result<()> {
+        let mut chunks = self.db.pending_chunks(version, 4)?;
+        if chunks.is_empty() { ingest::publish(&mut self.db, job, version)?; return Ok(()); }
+        let missing: Vec<_> = chunks.iter().enumerate().filter(|(_, chunk)| chunk.vector.is_none()).map(|(index, _)| index).collect();
+        if !missing.is_empty() {
+            let model = model.ok_or_else(|| Error::ModelUnavailable("Local embedding model unavailable".into()))?;
+            let texts: Vec<_> = missing.iter().map(|index| chunks[*index].text.as_str()).collect();
+            let vectors = model.passages(&chunks[0].title, &texts)?;
+            let transaction = self.db.connection.transaction()?;
+            for (index, vector) in missing.into_iter().zip(vectors) {
+                transaction.execute("UPDATE kb_chunks SET vector=?2 WHERE id=?1", params![chunks[index].id, crate::store::vector_bytes(&vector)])?;
+                chunks[index].vector = Some(vector);
+            }
+            transaction.commit()?;
+        }
+        self.index_chunks(chunks)?;
+        self.db.connection.execute("UPDATE kb_jobs SET completed=(SELECT count(*) FROM kb_chunks WHERE version_id=?2 AND indexed=1),updated_at_ms=?3 WHERE id=?1", params![job, version, now_ms()])?;
+        Ok(())
+    }
+
+    fn cleanup(&mut self) -> Result<()> {
+        let ids: Vec<i64> = {
+            let mut statement = self.db.connection.prepare("SELECT c.id FROM kb_chunks c JOIN kb_versions v ON c.version_id=v.id WHERE v.state='obsolete' LIMIT 128")?;
+            statement.query_map([], |row| row.get(0))?.collect::<std::result::Result<_, _>>()?
+        };
+        if ids.is_empty() {
+            let obsolete: Option<(String, String)> = self.db.connection.query_row("SELECT id,original_path FROM kb_versions WHERE state='obsolete' AND NOT EXISTS(SELECT 1 FROM kb_chunks WHERE version_id=kb_versions.id) LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+            if let Some((id, path)) = obsolete {
+                if !path.is_empty() {
+                    let path = self.paths.root.join(&path);
+                    if path.parent() != Some(self.paths.root.join("sources").as_path()) { return Err(Error::Internal("Source file is outside the managed directory".into())); }
+                    match std::fs::remove_file(&path) { Ok(()) => {}, Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}, Err(error) => return Err(error.into()) }
+                }
+                self.db.connection.execute("DELETE FROM kb_versions WHERE id=?1 AND state='obsolete'", [id])?;
+            } else {
+                let cancelled: Option<(String,String)> = self.db.connection.query_row("SELECT id,path FROM kb_jobs WHERE state='cancelled' AND path!='' LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+                if let Some((id,path)) = cancelled {
+                    let path = self.paths.root.join(path);
+                    if path.parent() != Some(self.paths.root.join("sources").as_path()) { return Err(Error::Internal("Source file is outside the managed directory".into())); }
+                    match std::fs::remove_file(&path) { Ok(()) => {}, Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}, Err(error) => return Err(error.into()) }
+                    self.db.connection.execute("UPDATE kb_jobs SET path='' WHERE id=?1 AND state='cancelled'", [id])?;
+                }
+            }
+            return Ok(());
+        }
+        self.vectors()?.delete(&ids)?;
+        let transaction = self.db.connection.transaction()?;
+        let removed = ids.len();
+        for id in ids {
+            transaction.execute("DELETE FROM kb_fts WHERE rowid=?1", [id])?;
+            transaction.execute("DELETE FROM kb_chunks WHERE id=?1", [id])?;
+        }
+        transaction.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_dirty',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [(self.index_dirty + removed).to_string()])?;
+        transaction.commit()?;
+        self.index_dirty += removed;
+        Ok(())
+    }
+
+    pub fn optimize(&mut self) -> Result<serde_json::Value> {
+        self.db.connection.execute("DELETE FROM metadata WHERE key='knowledge_index_error'", [])?;
+        let current: Option<String> = self.db.connection.query_row("SELECT value FROM metadata WHERE key='knowledge_index_maintenance'", [], |row| row.get(0)).optional()?;
+        if current.as_deref() != Some("running") { self.set_maintenance("queued")?; }
+        Ok(serde_json::json!({"queued":true}))
+    }
+
+    fn set_maintenance(&self, state: &str) -> Result<()> {
+        self.db.connection.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_maintenance',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [state])?;
+        Ok(())
+    }
+
+    pub fn statistics(&self) -> Result<serde_json::Value> {
+        let count = |sql| -> Result<i64> { Ok(self.db.connection.query_row(sql, [], |row| row.get(0))?) };
+        let maintenance: Option<String> = self.db.connection.query_row("SELECT value FROM metadata WHERE key='knowledge_index_maintenance'", [], |row| row.get(0)).optional()?;
+        let maintenance_error: Option<String> = self.db.connection.query_row("SELECT value FROM metadata WHERE key='knowledge_index_error'", [], |row| row.get(0)).optional()?;
+        Ok(serde_json::json!({"documents":count("SELECT documents FROM kb_stats WHERE id=1")?,
+            "indexed_chunks":count("SELECT chunks FROM kb_stats WHERE id=1")?,
+            "pending":self.db.pending()?,"failed_jobs":count("SELECT count(*) FROM kb_jobs WHERE state='failed'")?,
+            "background_error":self.background_error.as_ref().or(maintenance_error.as_ref()),"index_dirty_chunks":self.index_dirty,"index_maintenance":maintenance.unwrap_or_else(|| "idle".into()),"retrieval_policy":"chunk-rrf-v1"}))
+    }
+}

@@ -4,9 +4,23 @@ use crate::{client::socket_name, engine::Engine, error::{Error,Result}, paths::P
 
 pub fn run(paths: Paths, idle_seconds: u64) -> Result<()> {
     if idle_seconds == 0 { return Err(Error::Invalid("idle-seconds must be positive".into())); }
+    run_inner(paths, Some(idle_seconds), None)
+}
+
+#[cfg(feature = "server")]
+pub fn run_service(paths: Paths, ready: mpsc::SyncSender<std::result::Result<(), String>>) -> Result<()> {
+    let result = run_inner(paths, None, Some(ready.clone()));
+    if let Err(error) = &result { let _ = ready.try_send(Err(error.to_string())); }
+    result
+}
+
+fn run_inner(paths: Paths, idle_seconds: Option<u64>, ready: Option<mpsc::SyncSender<std::result::Result<(), String>>>) -> Result<()> {
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(paths.lock())?;
     if let Err(error) = fs2::FileExt::try_lock_exclusive(&lock) {
-        if error.kind() == std::io::ErrorKind::WouldBlock { return Ok(()); }
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            if ready.is_some() { return Err(Error::Unavailable("Another worker owns this data directory; stop it with `zhishu daemon stop` before serving".into())); }
+            return Ok(());
+        }
         return Err(error.into());
     }
     let mut engine = Engine::open(paths.clone())?;
@@ -27,6 +41,7 @@ pub fn run(paths: Paths, idle_seconds: u64) -> Result<()> {
     let (sender,receiver) = mpsc::sync_channel::<(Request,mpsc::SyncSender<Response>)>(32);
     let clients = Arc::new(AtomicUsize::new(0));
     let mut last_request = Instant::now();
+    if let Some(ready) = ready { let _ = ready.send(Ok(())); }
     loop {
         match listener.accept() {
             Ok(connection) => {
@@ -73,7 +88,14 @@ pub fn run(paths: Paths, idle_seconds: u64) -> Result<()> {
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if last_request.elapsed() >= Duration::from_secs(idle_seconds) { break; }
+                #[cfg(feature = "server")]
+                if engine.has_pending_work() { last_request = Instant::now(); }
+                #[cfg(feature = "server")]
+                engine.background();
+                let pending = false;
+                #[cfg(feature = "server")]
+                let pending = pending || engine.has_pending_work();
+                if !pending && idle_seconds.is_some_and(|seconds| last_request.elapsed() >= Duration::from_secs(seconds)) { break; }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
