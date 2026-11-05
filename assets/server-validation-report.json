@@ -1,0 +1,304 @@
+{
+  "created_at_utc": "2026-11-05T07:03:06.886161+00:00",
+  "scope": "Isolated project-local validation using actual CLI, HTTP/TLS, browser, pinned embedding model and real source documents. No mocked model provider or fabricated answer was used.",
+  "build": {
+    "application_version": "0.1.0",
+    "base_commit": "4a777384f6cda609143b44ab5622424a7e743730",
+    "uncommitted_implementation": true,
+    "compiled_source_sha256": "6652f15bf86195e45e21ba9a0a2b4184fa1abbb0d2c45c86223d6c7a2bc565f5",
+    "binary_sha256": "c23dd0cce3a52d4c8ef0d19ed95f2f43ce3b01959a17b66f91e93b46cb1416ac",
+    "binary_bytes": 375678760,
+    "profile": "release, ThinLTO",
+    "features": [
+      "server"
+    ],
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "os": "Linux",
+    "architecture": "x86_64",
+    "minimum_runtime_symbols": {
+      "GLIBC": "2.39",
+      "GLIBCXX": "3.4.31",
+      "CXXABI": "1.3.11"
+    },
+    "command": "cargo xtask build-server --jobs 4"
+  },
+  "corpus": {
+    "documents": 4,
+    "experiences": 1,
+    "published_chunks": 1174,
+    "source_documents": [
+      {
+        "filename": "LICENSE.txt",
+        "project": "zhishu",
+        "revision": 1,
+        "text_bytes": 1076,
+        "chunks": 1,
+        "sha256": "4b41c34ec2eb50d86872df4bb379a31e0f9d63f28e7492753e269990f661abfe"
+      },
+      {
+        "filename": "server.md",
+        "project": "zhishu",
+        "revision": 2,
+        "text_bytes": 7408,
+        "chunks": 8,
+        "sha256": "c545c4590a9408b05ecc9701039dde68a79420251590e81dcd411b11e435bd87"
+      },
+      {
+        "filename": "rust-book.pdf",
+        "project": "rust",
+        "revision": 1,
+        "text_bytes": 1243271,
+        "chunks": 1144,
+        "sha256": "1bb0662a88f522658f52ef5316ad1d1d487a86a19211548e5b3f2b1c63026d27"
+      },
+      {
+        "filename": "README.md",
+        "project": "zhishu",
+        "revision": 1,
+        "text_bytes": 19438,
+        "chunks": 20,
+        "sha256": "4aa6ab740e7f76ef8f30811db05226eb7a4963ebdeb975f23b7f8d75cfc715a0"
+      }
+    ],
+    "pdf_source_url": "https://doc.rust-lang.org/book/print.html",
+    "pdf_export_pages": 724,
+    "pdf_export_sha256": "1bb0662a88f522658f52ef5316ad1d1d487a86a19211548e5b3f2b1c63026d27",
+    "embedding_fingerprint": "multilingual-e5-small:614241f622f53c4eeff9890bdc4f31cfecc418b3:fp32:mean:l2:passage-title-context:448:64:v1"
+  },
+  "checks": {
+    "workspace_all_features": {
+      "passed": 29,
+      "ignored": 2,
+      "ignored_scope": [
+        "Existing model fixture test",
+        "Existing desktop deployment test"
+      ],
+      "log": ".local/tests.log"
+    },
+    "final_process_protocol": {
+      "passed": 6,
+      "log": ".local/process-final.log"
+    },
+    "clippy_all_features_all_targets": "passed",
+    "xtask_clippy": "passed",
+    "frontend_typescript_and_bun_build": "passed",
+    "git_diff_check": "passed"
+  },
+  "final_release_validation": {
+    "migration": {
+      "source_schema": 2,
+      "new_schema": 3,
+      "entry_id": "01a1a966-9ba5-731b-83b3-f0785191b026",
+      "all_original_fields_unchanged": true,
+      "upgrade_backup_created": true,
+      "entrypoint": "final release CLI, copied original CLI-created database snapshot"
+    },
+    "recovery": {
+      "job": {
+        "completed_chunks": 0,
+        "created_at_ms": 1793858160517,
+        "document_id": "01a1a9af-d3f8-72c8-899d-d65d25943185",
+        "error": null,
+        "filename": "rust-book.pdf",
+        "id": "01a1aa47-4764-7129-ba5c-e97160a1a628",
+        "state": "ready",
+        "total_chunks": 0,
+        "updated_at_ms": 1793859695982
+      },
+      "index": {
+        "background_error": null,
+        "documents": 4,
+        "failed_jobs": 0,
+        "index_dirty_chunks": 0,
+        "index_maintenance": "idle",
+        "indexed_chunks": 1174,
+        "pending": 0,
+        "retrieval_policy": "chunk-rrf-v1"
+      }
+    },
+    "relocation": {
+      "original_directory_temporarily_unavailable": true,
+      "download_matches_original_pdf": true,
+      "all_source_paths_relative": true
+    },
+    "model_missing_fallback": {
+      "status": {
+        "exit_code": 0,
+        "status": "ok",
+        "hit_count": 0,
+        "model_files_present": false,
+        "error_code": null
+      },
+      "keyword": {
+        "exit_code": 0,
+        "status": "ok",
+        "hit_count": 3,
+        "model_files_present": null,
+        "error_code": null
+      },
+      "semantic": {
+        "exit_code": 1,
+        "status": "error",
+        "hit_count": 0,
+        "model_files_present": null,
+        "error_code": "model_unavailable"
+      }
+    },
+    "browser": {
+      "rating_row_revision": "3",
+      "rating_detail_revision": "3",
+      "search_disabled_after_typing": false,
+      "no_evidence_chat_visible": true,
+      "mobile_horizontal_overflow": false,
+      "javascript_errors": []
+    },
+    "api_boundaries": {
+      "malformed_request": {
+        "http_status": 400,
+        "content_type": "application/json",
+        "response": {
+          "protocol_version": 1,
+          "request_id": "",
+          "status": "error",
+          "error": {
+            "code": "invalid_input",
+            "message": "Failed to parse the request body as JSON: EOF while parsing an object at line 1 column 1"
+          }
+        }
+      },
+      "same_origin_preserves_key": true,
+      "changed_origin_http_status": 400,
+      "changed_origin_error": "invalid_input",
+      "previous_configuration_preserved": true,
+      "explicit_clear_succeeds": true,
+      "scope": "Prepared opaque marker; real settings persistence and redaction only, no model endpoint calls."
+    },
+    "no_evidence_answer": {
+      "answer": "未找到足够依据。请补充相关资料，或调整问题和筛选条件。",
+      "citations": [],
+      "conversation_id": "01a1aa63-3bbf-728b-9caa-0505d3cbca23",
+      "error": null,
+      "message_id": "01a1aa63-3bbf-728b-9caa-0506849df7c7",
+      "state": "complete"
+    },
+    "unconfigured_provider": {
+      "code": "unavailable",
+      "message": "请先在设置中配置问答模型的 API 地址和模型名称"
+    }
+  },
+  "earlier_real_entrypoint_checks": {
+    "scope": "Development build using the same real CLI/browser implementation paths; key corrected behavior was repeated with the final release. No production user database was changed.",
+    "document_update_and_duplicate_import": {
+      "document_update": {
+        "id": "01a1a9ca-cb98-77a2-a314-8dd196e55f05",
+        "before": 1,
+        "during": 1,
+        "after": 2,
+        "sha256_matches": true
+      },
+      "duplicate_upload": {
+        "first_document_id": "01a1a9f4-6835-70b9-a22d-58168bd0426a",
+        "second_document_id": "01a1a9f4-6835-70b9-a22d-58168bd0426a",
+        "reused": true
+      }
+    },
+    "experience_update_and_conflict": {
+      "id": "01a1a966-9ba5-731b-83b3-f0785191b026",
+      "rating_revision": 2,
+      "updated_revision": 3,
+      "created_at_preserved": true,
+      "body_sha256_matches": true,
+      "conflict_exit": 1,
+      "conflict_error": "revision_conflict",
+      "visible_revisions": [
+        3,
+        3,
+        3
+      ]
+    },
+    "deletion": {
+      "id": "01a1a966-9ba5-731b-83b3-f0785191b026",
+      "stale_delete_exit": 1,
+      "stale_delete_code": "revision_conflict",
+      "delete_exit": 0,
+      "deleted": true,
+      "get_after_delete_exit": 1,
+      "get_after_delete_code": "not_found",
+      "deleted_source_in_search": false
+    },
+    "source_reader": {
+      "source_id": "01a1a9af-d3f8-72c8-899d-d65d25943185",
+      "citation_page": 83,
+      "citation_matches_reader": true,
+      "utf8_windows": 19,
+      "reconstructed_bytes": 1243271,
+      "declared_bytes": 1243271,
+      "original_sha256_matches": true,
+      "original_sha256": "1bb0662a88f522658f52ef5316ad1d1d487a86a19211548e5b3f2b1c63026d27"
+    },
+    "tls_auth": {
+      "https_health": {
+        "app_version": "0.1.0",
+        "status": "ok"
+      },
+      "unauthorized_status": 401,
+      "authorized_status": "ok",
+      "cross_origin_status": 403,
+      "session_cookie": {
+        "secure": true,
+        "http_only": true,
+        "same_site_strict": true
+      },
+      "remote_lifecycle_rejected": 400
+    }
+  },
+  "performance": {
+    "binary": "/home/qingteng/rust-workspace/zhishu/target/release/zhishu",
+    "profile": "release, ThinLTO, server feature only",
+    "concurrency": 2,
+    "queries": 40,
+    "query_texts": [
+      "What is ownership in Rust?",
+      "What are lifetimes in Rust?",
+      "知书如何离线导入模型",
+      "远程 CLI 如何连接知书服务器",
+      "MIT License"
+    ],
+    "cold_process_first_query": {
+      "elapsed_ms": 10081.442758091725,
+      "server_elapsed_ms": 10038,
+      "hits": 3
+    },
+    "p50_ms": 370.64526905305684,
+    "p95_ms": 812.768109026365,
+    "max_ms": 878.0662169447169,
+    "rss": "1146352 kB",
+    "peak_rss": "1504320 kB",
+    "logical_cpu_affinity": [
+      0,
+      1
+    ],
+    "hardware": "Intel(R) Xeon(R) Gold 6230R CPU @ 2.10GHz",
+    "scope": "Real project documentation and 724-page Rust book PDF; warm mixed queries with the production query-vector cache; loopback HTTP through the actual CLI; host RAM is 16 GiB, not constrained to 4 GiB; OS file caches were not cleared."
+  },
+  "idle": {
+    "pid": 965000,
+    "sample_seconds": 10.000164635013789,
+    "cpu_percent_one_core": 0.4999917683848318,
+    "rss": "1146352 kB",
+    "peak_rss": "1504320 kB",
+    "logical_cpu_affinity": [
+      0,
+      1
+    ],
+    "scope": "final release, no browser/CLI/import/model generation requests during sample"
+  },
+  "not_verified": [
+    "Actual user-selected model API generation, follow-up resolution, positive citation validation and cancellation during live model output; endpoint and credentials were not supplied.",
+    "Tens of thousands of real independent long documents or the requested large-corpus capacity target.",
+    "Raw ANN Recall@20 target against a representative real query benchmark.",
+    "Hard memory confinement to 4 GiB; host RAM was 16 GiB and only the server CPU affinity was constrained.",
+    "Native Windows/macOS server execution, complete desktop mouse interactions, and production deployment.",
+    "Reclamation of index versions older than seven days; the actual validation data is new."
+  ]
+}

@@ -1,6 +1,10 @@
 # 知书 · zhishu
 
-用 Rust 编写的本地经验知识库。AI 通过 CLI 写入、检索、纠错、评分和删除；人通过 egui 桌面端使用同一份数据。程序不生成答案，不自动评判知识，不根据使用次数增加评分。
+用 Rust 编写的个人 AI 知识库。服务器版提供网页资料管理、文档与经验统一检索、带原文引用的问答，以及供外部 AI 使用的远程 CLI。SQLite、向量索引和检索模型在一个进程内运行；问答模型 API 由用户配置。原有 CLI 和 egui 经验管理入口继续保留。
+
+服务器版支持 Markdown、TXT 和文本型 PDF。[构建、启动与迁移](docs/server.md) · [HTTP 与 AI 调用契约](docs/api.md) · [关键设计决策](docs/architecture.md)。下面原有 `search`、评分排序和历史验证记录描述兼容的经验检索；新的文档检索使用 `retrieve`，历史性能数字不代表服务器版容量已经验收。
+
+服务器版的本机真实流程、发布产物校验值和验证边界见 [服务器验证记录](assets/server-validation-report.json)。当前样本为 4 份真实文档、1 条经验、1,174 个片段，包含 724 页 Rust 官方书籍 PDF；不代表数万篇长文容量已通过验证。用户实际问答模型 API 尚未接入，真实生成、追问及生成中断仍需联调。
 
 **正确优先：检索结果只是带来源和适用条件的依据，相似度和评分都不是事实正确率。没有合格结果时返回空数组，运行错误则明确报错。**
 
@@ -9,6 +13,9 @@
 需要 Rust 1.92 或更高版本。以下开发命令均在本项目目录执行；数据库和模型也留在项目内。
 
 ```sh
+# 默认构建包含网页服务，先构建内嵌网页；依赖编译需要 protoc。
+bun install --cwd web --frozen-lockfile
+bun --bun run --cwd web build
 cargo build --release --bins
 # 首次下载固定版本的本地模型，约 488 MB；下载完成后运行不需要网络。
 ./target/release/zhishu --data-dir .local/knowledge init
@@ -16,7 +23,7 @@ cargo build --release --bins
 ./target/release/zhishu-desktop --data-dir .local/knowledge
 ```
 
-只构建命令行：`cargo build --release --no-default-features --bin zhishu`。该二进制不依赖桌面显示环境。
+只构建旧版兼容命令行：`cargo build --release --no-default-features --bin zhishu`。构建服务器及远程 CLI：`cargo build --release --no-default-features --features server --bin zhishu`。两者都不依赖桌面显示环境。
 
 离线安装模型：将已初始化的 `model/` 目录完整复制到目标机器，执行 `zhishu init --offline-model /path/to/model`。程序校验每个文件的 SHA-256，不接受不同模型冒充同一向量空间。模型版本与校验值见 [模型清单](assets/model-manifest.json)。
 
@@ -81,7 +88,7 @@ zhishu rate 01900000-0000-7000-8000-000000000001 --if-revision 3 --clear
 zhishu delete 01900000-0000-7000-8000-000000000001 --if-revision 4
 ```
 
-每次成功修改都增加 `revision`。版本冲突返回 `revision_conflict`，应重新读取并判断，不能自动重试覆盖。`update` 是完整替换，未提交的可选字段恢复缺省；省略评分就清空旧评分。纠错不保存历史内容，删除同步移除全部索引，无法在工具中撤销。此处删除不承诺磁盘取证级安全擦除。
+每次成功修改都增加 `revision`。版本冲突返回 `revision_conflict`，应重新读取并判断，不能自动重试覆盖。`update` 是完整替换，未提交的可选字段恢复缺省；省略评分就清空旧评分。经验管理接口不提供修订历史，删除同步移除旧版经验索引，无法在工具中撤销。服务器的统一索引按当前修订立即过滤失效内容，再后台清理；已保存会话中的引用快照仍会保留。删除不承诺磁盘取证级安全擦除。
 
 请求超时或回应丢失时，写入可能已经完成；先按 ID 查询再决定是否重试。模型缺失时，已有数据仍支持获取、浏览、关键词搜索、评分和删除；新增及正文纠错需要可用的原始模型。
 
@@ -141,11 +148,11 @@ Windows 打包需要 NSIS，macOS 打包需要系统 `hdiutil`。macOS 使用本
 
 本机生成的 Linux 包需要 glibc 2.39 或更高版本，打包工具从实际二进制符号中计算最低版本并写入 deb 依赖。Windows 正式构建使用 MSVC；ONNX Runtime 没有该版本的 Windows GNU 预编译发行包。更新程序前先执行 `zhishu daemon stop`，再替换安装文件；知识数据保存在独立目录。
 
-## 技术取舍
+## 兼容经验接口的技术取舍
 
 - **单库事务**：rusqlite 内置 SQLite + sqlite-vec + FTS5；正文、评分、分块和索引同事务提交，WAL + `synchronous=FULL`。选择一致性和本地部署简洁性。
 - **精确检索**：持久化仍为 384 维 float32 BLOB；首次语义查询加载精简的文档元数据和归一化向量，热查询在内存中计算全部符合条件的分块，不量化、不使用 ANN。只读取最终命中文档的完整正文。数据库变更使缓存刷新，本进程评分直接更新缓存；外部连接的提交通过 SQLite `data_version` 检测。每次搜索在同一读事务中读取索引、全文匹配和正文。耗时及缓存内存随分块数增长，十万条长文不等于十万个向量；无需迁移数据库或重新生成向量。
-- **模型复用**：固定 E5-small 模型、tokenizer、校验值、前缀和切块策略；CPU 推理两线程并关闭空闲自旋，最近 128 个查询向量使用有界 LRU 缓存；不缓存搜索结果，评分、纠错和删除立即参与下一次检索。无问答模型、无外部模型服务、无运行时上传。
+- **模型复用**：固定 E5-small 模型、tokenizer、校验值、前缀和切块策略；CPU 推理两线程并关闭空闲自旋，最近 128 个查询向量使用有界 LRU 缓存；不缓存搜索结果，评分、纠错和删除立即参与下一次经验检索。向量化不调用外部模型服务；服务器版问答的模型调用与外发范围见 [服务器文档](docs/server.md)。
 - **共享后台**：Unix 文件 socket / Windows 命名管道，当前用户访问；文件锁保证单实例，CLI 和桌面使用同一协议。数据库文件应放在本机磁盘，不支持通过网络共享目录实现多人并发。
 - **维护语义**：覆盖纠错、无历史；修订号阻止过期覆盖；人工/AI 评分与检索相关性、来源证据分离。
 
