@@ -16,6 +16,11 @@ struct Arguments {
 
 #[derive(Subcommand)]
 enum Task {
+    /// Build the embedded web UI and the standalone Rust server.
+    BuildServer {
+        #[arg(long)] debug: bool,
+        #[arg(long,default_value_t=2)] jobs: usize,
+    },
     /// Package existing target/release binaries for the current operating system.
     Package,
     /// Install Linux launchers, model files and desktop entries, preserving knowledge data.
@@ -35,12 +40,30 @@ enum Task {
 fn main() -> Result<()> {
     let root = project_root();
     let result = match Arguments::parse().command {
+        Task::BuildServer { debug, jobs } => build_server(root, debug, jobs),
         Task::Package => package::run(root),
         Task::DeployLocal { prefix, model_dir } => deploy::run(root, &prefix, &model_dir),
         Task::Smoke { binary, data_dir, model_dir, output } => smoke::run(&binary, &data_dir, &model_dir, &output),
     }?;
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
+}
+
+fn build_server(root: &Path, debug: bool, jobs: usize) -> Result<serde_json::Value> {
+    use std::process::Command;
+    anyhow::ensure!(jobs > 0, "jobs must be positive");
+    let local_bun = root.join(".local/tooling").join(if cfg!(windows) { "bun.exe" } else { "bun" });
+    let bun = if local_bun.is_file() { local_bun } else { PathBuf::from("bun") };
+    common::run(Command::new(&bun).current_dir(root).args(["install", "--cwd", "web", "--frozen-lockfile"]))?;
+    common::run(Command::new(&bun).current_dir(root).args(["--bun", "run", "--cwd", "web", "build"]))?;
+    let mut cargo = Command::new("cargo");
+    cargo.current_dir(root).args(["build", "--locked", "--no-default-features", "--features", "server", "--bin", "zhishu", "-j"]).arg(jobs.to_string());
+    if !debug { cargo.arg("--release"); }
+    let protoc = root.join(".local/tooling/protoc/bin").join(if cfg!(windows) { "protoc.exe" } else { "protoc" });
+    if std::env::var_os("PROTOC").is_none() && protoc.is_file() { cargo.env("PROTOC", protoc); }
+    common::run(&mut cargo)?;
+    let binary = root.join("target").join(if debug { "debug" } else { "release" }).join(format!("zhishu{}", std::env::consts::EXE_SUFFIX));
+    Ok(serde_json::json!({"binary":binary,"sha256":common::hash_file(&binary)?,"profile":if debug { "debug" } else { "release" }}))
 }
 
 fn project_root() -> &'static Path {

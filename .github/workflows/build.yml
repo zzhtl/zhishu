@@ -12,6 +12,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: '36.2'
+      - run: bun install --cwd web --frozen-lockfile
+      - run: bun --bun run --cwd web build
       - name: Linux native dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libgl1-mesa-dev xvfb
@@ -20,7 +28,8 @@ jobs:
         run: choco install nsis -y --no-progress
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --locked --workspace --all-features
-      - run: cargo build --locked --release --bins
+      - run: cargo xtask build-server
+      - run: cargo build --locked --release --no-default-features --features desktop --bin zhishu-desktop
       - uses: actions/cache@v6
         if: runner.os == 'Linux'
         with:

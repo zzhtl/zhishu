@@ -47,7 +47,9 @@ fn payload(root: &Path, destination: &Path) -> Result<()> {
         }
     }
     for name in ["README.md", "LICENSE"] { copy(&root.join(name), &destination.join(name))?; }
-    for name in ["model-manifest.json", "validation-report.json", "search-validation-report.json", "FONT-LICENSE.txt", "FONT-NOTICE.txt"] {
+    fs::create_dir_all(destination.join("docs"))?;
+    for name in ["server.md", "api.md", "architecture.md"] { copy(&root.join("docs").join(name), &destination.join("docs").join(name))?; }
+    for name in ["model-manifest.json", "validation-report.json", "search-validation-report.json", "server-validation-report.json", "FONT-LICENSE.txt", "FONT-NOTICE.txt"] {
         copy(&root.join("assets").join(name), &destination.join("assets").join(name))?;
     }
     Ok(())
