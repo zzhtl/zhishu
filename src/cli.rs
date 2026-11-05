@@ -7,6 +7,12 @@ use crate::{client, daemon, embedding, error::{Error,Result}, model::*, paths::P
 pub struct Cli {
     #[arg(long,global=true,help="Knowledge and model directory; defaults to the OS user data directory")]
     pub data_dir: Option<PathBuf>,
+    #[cfg(feature = "server")]
+    #[arg(long,global=true,help="Remote service URL; also reads ZHISHU_SERVER. Never falls back to local data")]
+    pub server: Option<String>,
+    #[cfg(feature = "server")]
+    #[arg(long,global=true,help="Remote access-token file; alternatively set ZHISHU_TOKEN")]
+    pub token_file: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -41,6 +47,36 @@ pub enum Commands {
     Schema,
     /// Control the automatically started local worker.
     Daemon { #[command(subcommand)] action: DaemonCommand },
+    /// Run the web application and local worker in one process.
+    #[cfg(feature = "server")]
+    Serve(crate::server::ServeArgs),
+    /// Import a Markdown, UTF-8 text or text PDF file. Returns a durable job ID.
+    #[cfg(feature = "server")]
+    Import { path: PathBuf, #[arg(long,default_value="")] title: String, #[arg(long,default_value="")] project: String,
+        #[arg(long="tag")] tags: Vec<String>, #[arg(long)] document_id: Option<String>, #[arg(long)] if_revision: Option<u64> },
+    /// Search document and experience passages, ordered by relevance.
+    #[cfg(feature = "server")]
+    Retrieve { query: String, #[arg(long,default_value_t=10)] limit: usize, #[arg(long)] project: Option<String>,
+        #[arg(long="tag")] tags: Vec<String>, #[arg(long)] kind: Option<String>, #[arg(long)] keyword: bool,
+        #[arg(long,help="Bypass ANN for a bounded-memory exact retrieval comparison")] exact: bool },
+    /// Inspect import jobs, or retry a failed job.
+    #[cfg(feature = "server")]
+    Jobs { id: Option<String>, #[arg(long)] retry: bool },
+    #[cfg(feature = "server")]
+    Documents { #[arg(long)] project: Option<String>, #[arg(long="tag")] tags: Vec<String>,
+        #[arg(long,default_value_t=0)] offset: usize, #[arg(long,default_value_t=20)] limit: usize },
+    #[cfg(feature = "server")]
+    Document { id: String, #[arg(long,default_value_t=0)] offset: usize },
+    #[cfg(feature = "server")]
+    DeleteDocument { id: String, #[arg(long)] if_revision: u64 },
+    /// Ask the configured server. Prints one final JSON response, including citations.
+    #[cfg(feature = "server")]
+    Ask { question: String, #[arg(long)] conversation_id: Option<String>, #[arg(long)] project: Option<String>,
+        #[arg(long="tag")] tags: Vec<String>, #[arg(long)] kind: Option<String> },
+    #[cfg(feature = "server")]
+    IndexStatus,
+    #[cfg(feature = "server")]
+    OptimizeIndex,
 }
 
 #[derive(Subcommand)]
@@ -84,8 +120,16 @@ fn input(path: &str) -> Result<ExperienceInput> {
 }
 
 fn execute(cli: Cli) -> Result<Option<Response>> {
+    #[cfg(feature = "server")]
+    let remote = crate::remote::Remote::from_options(cli.server.as_deref(), cli.token_file.as_deref())?;
+    #[cfg(feature = "server")]
+    if remote.is_some() && (cli.data_dir.is_some() || matches!(cli.command, Commands::Serve(_) | Commands::Daemon { .. } | Commands::Init { .. })) {
+        return Err(Error::Invalid("Remote mode cannot be combined with --data-dir, serve, daemon or init".into()));
+    }
     #[cfg(target_os = "linux")]
     if let Commands::Install { prefix } = cli.command {
+        #[cfg(feature = "server")]
+        if remote.is_some() { return Err(Error::Invalid("install is a local-only command".into())); }
         if cli.data_dir.is_some() { return Err(Error::Invalid("install uses the default user data directory; omit --data-dir".into())); }
         let installed = crate::install::run(prefix).map_err(|error| Error::Internal(format!("{error:#}")))?;
         return Ok(Some(Response::from_result(String::new(),Ok(installed))));
@@ -93,7 +137,6 @@ fn execute(cli: Cli) -> Result<Option<Response>> {
     if matches!(cli.command,Commands::Schema) {
         return Ok(Some(Response::from_result(String::new(),Ok(schema()))));
     }
-    let paths = Paths::new(cli.data_dir)?;
     let operation = match cli.command {
         Commands::Init { offline_model } => Operation::Init { offline_model:embedding::offline_path(offline_model)? },
         Commands::Add { input:path,id } => Operation::Add { input:input(&path)?,id:id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string()) },
@@ -105,16 +148,42 @@ fn execute(cli: Cli) -> Result<Option<Response>> {
         Commands::List { limit,offset,project,tags } => Operation::List { limit,offset,filter:Filter { project,tags } },
         Commands::Status => Operation::Status,
         Commands::Daemon { action:DaemonCommand::Stop } => Operation::Stop,
-        Commands::Daemon { action:DaemonCommand::Run { idle_seconds } } => { daemon::run(paths,idle_seconds)?; return Ok(None); }
+        Commands::Daemon { action:DaemonCommand::Run { idle_seconds } } => { daemon::run(Paths::new(cli.data_dir)?,idle_seconds)?; return Ok(None); }
         Commands::Schema => return Err(Error::Internal("schema dispatch failed".into())),
         #[cfg(target_os = "linux")]
         Commands::Install { .. } => return Err(Error::Internal("install dispatch failed".into())),
+        #[cfg(feature = "server")]
+        Commands::Serve(args) => { crate::server::run(Paths::new(cli.data_dir)?, args)?; return Ok(None); }
+        #[cfg(feature = "server")]
+        Commands::Import { path, title, project, tags, document_id, if_revision } => Operation::Import { path, options: crate::knowledge::types::ImportOptions { title, project, tags, document_id, if_revision } },
+        #[cfg(feature = "server")]
+        Commands::Retrieve { query, limit, project, tags, kind, keyword, exact } => Operation::Retrieve { request: crate::knowledge::types::RetrieveRequest { query, limit, filter: Filter { project, tags }, kind, keyword, exact } },
+        #[cfg(feature = "server")]
+        Commands::Jobs { id, retry } => Operation::Jobs { id, retry },
+        #[cfg(feature = "server")]
+        Commands::Documents { project, tags, offset, limit } => Operation::Documents { filter: Filter { project, tags }, offset, limit },
+        #[cfg(feature = "server")]
+        Commands::Document { id, offset } => Operation::Document { id, offset },
+        #[cfg(feature = "server")]
+        Commands::DeleteDocument { id, if_revision } => Operation::DeleteDocument { id, if_revision },
+        #[cfg(feature = "server")]
+        Commands::Ask { question, conversation_id, project, tags, kind } => {
+            let remote = remote.ok_or_else(|| Error::Invalid("ask requires --server (use your local serve URL for local questions)".into()))?;
+            return Ok(Some(remote.ask(&crate::knowledge::types::AskRequest { question, conversation_id, filter: Filter { project, tags }, kind })?));
+        }
+        #[cfg(feature = "server")]
+        Commands::IndexStatus => Operation::IndexStatus,
+        #[cfg(feature = "server")]
+        Commands::OptimizeIndex => Operation::OptimizeIndex,
     };
+    #[cfg(feature = "server")]
+    if let Some(remote) = remote { return Ok(Some(remote.call(operation)?)); }
+    let paths = Paths::new(cli.data_dir)?;
     Ok(Some(client::call(&paths,operation)?))
 }
 
 pub fn schema() -> serde_json::Value {
-    serde_json::json!({"protocol_version":PROTOCOL_VERSION,"input":{
+    let value = serde_json::json!({"protocol_version":PROTOCOL_VERSION,"input":{
         "title":"required string, nonempty, <=2048 UTF-8 bytes",
         "body":"required string, nonempty, <=1048576 UTF-8 bytes",
         "project":"optional string, <=512 UTF-8 bytes, default empty",
@@ -131,5 +200,19 @@ pub fn schema() -> serde_json::Value {
         "identifiers":"semantic queries containing underscore or namespace identifiers require those literal phrases; unknown identifiers return no matches",
         "timestamps":"UTC Unix milliseconds","offsets":"UTF-8 byte offsets into body",
         "no_match":"status=ok, data.hits=[]; operational failures are status=error and exit 1",
-        "truth":"scores and similarity are not factual verification; inspect sources and applicability"}})
+        "truth":"scores and similarity are not factual verification; inspect sources and applicability"}});
+    #[cfg(feature = "server")]
+    let value = {
+        let mut value = value;
+        value["knowledge"] = serde_json::json!({
+            "recommended_search":"retrieve queries documents and experiences by relevance; search remains the legacy experience-only contract",
+            "retrieve":{"query":"required nonempty string <=16384 UTF-8 bytes; semantic queries must fit the embedding token window", "limit":"1..50, default 10", "kind":"document, experience, or omitted", "filters":"exact project and all requested tags", "keyword":"literal full-text retrieval without a model", "exact":"bypass ANN for a retrieval comparison"},
+            "evidence":"source_id, kind, revision, title, excerpt, location (UTF-8 offsets, optional page/section); relevance is not correctness",
+            "import":"md/markdown/txt/pdf, <=50 MiB file and <=20 MiB extracted text; returns a durable job; wait for state=ready",
+            "document":"read bounded body windows using next_offset; get remains the full experience reader",
+            "ask":"requires --server and an access token; final JSON contains answer, citations and conversation_id",
+            "remote":"--server or ZHISHU_SERVER, --token-file or ZHISHU_TOKEN; remote failures never fall back to a local database"});
+        value
+    };
+    value
 }

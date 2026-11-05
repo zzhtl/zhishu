@@ -12,3 +12,9 @@ pub mod protocol;
 pub mod store;
 #[cfg(feature = "server")]
 pub mod knowledge;
+#[cfg(feature = "server")]
+pub mod server;
+#[cfg(feature = "server")]
+pub mod chat;
+#[cfg(feature = "server")]
+pub mod remote;
