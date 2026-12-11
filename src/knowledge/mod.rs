@@ -76,15 +76,20 @@ impl Knowledge {
         let mut ranked: Vec<_> = ranks.into_iter().collect();
         ranked.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
         let mut hits: Vec<Evidence> = Vec::new();
-        let anchors: Vec<String> = request.query.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.')))
-            .filter(|word| word.contains('_') || word.contains("::")).map(str::to_ascii_lowercase).collect();
+        let anchors = crate::store::identifier_anchors(&request.query);
+        let mut anchored: HashMap<String, bool> = HashMap::new();
         let mut per_source: HashMap<String, usize> = HashMap::new();
         for (id, (rank, similarity)) in ranked {
             let Some(chunk) = self.db.chunk(id)? else { continue; };
             if !self.db.active(&chunk)? { continue; }
             if !anchors.is_empty() {
+                // An identifier may occur anywhere in the source, not only in this passage.
                 let text = format!("{}\n{}", chunk.title, chunk.text).to_ascii_lowercase();
-                if !anchors.iter().all(|anchor| text.contains(anchor)) { continue; }
+                let matched = anchors.iter().all(|anchor| text.contains(anchor.as_str())) || match anchored.get(&chunk.version) {
+                    Some(matched) => *matched,
+                    None => { let matched = self.db.version_contains(&chunk.version, &anchors)?; anchored.insert(chunk.version.clone(), matched); matched }
+                };
+                if !matched { continue; }
             }
             let count = per_source.entry(chunk.source_id.clone()).or_default();
             if *count >= 3 { continue; }

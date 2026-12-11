@@ -70,3 +70,24 @@ fn retrieve_keeps_semantic_hits_for_english_queries_with_curly_quotes() {
         assert_eq!(sources(&fixture.retrieve(query, 5)), vec![id.clone()], "{query}");
     }
 }
+
+#[test]
+fn retrieve_identifier_anchors_ignore_sentence_punctuation() {
+    let mut fixture = Fixture::new();
+    let tuning = fixture.experience("连接上限", &[("调整 max_connections = 200 后重启", 0.95)]);
+    let missing = fixture.experience("配置缺失", &[("ERR_X 表示配置缺失", 0.95)]);
+    assert_eq!(sources(&fixture.retrieve("怎么调整 max_connections.", 5)), vec![tuning]);
+    assert_eq!(sources(&fixture.retrieve("ERR_X: 是什么意思", 5)), vec![missing]);
+}
+
+#[test]
+fn retrieve_identifier_anchor_may_occur_elsewhere_in_the_source() {
+    let mut fixture = Fixture::new();
+    let id = fixture.experience("连接池", &[("参数 pool_size_limit 的背景介绍", 0.3), ("连接耗尽时应提高上限并重启服务", 0.95)]);
+    let retrieval = fixture.retrieve("pool_size_limit 应该调多大", 5);
+    assert_eq!(sources(&retrieval), vec![id.clone(), id]);
+    let starts: Vec<u64> = retrieval["hits"].as_array().unwrap().iter().map(|hit| hit["location"]["start"].as_u64().unwrap()).collect();
+    assert!(starts.iter().any(|start| *start > 0), "the answering passage without the identifier is missing: {retrieval}");
+    // An identifier that occurs nowhere in the source still excludes it.
+    assert!(sources(&fixture.retrieve("pool_size_unknown 应该调多大", 5)).is_empty());
+}

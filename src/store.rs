@@ -274,7 +274,7 @@ impl Store {
         }
         // Keep the index, FTS matches and returned documents in one SQLite read snapshot.
         let tx = self.connection.unchecked_transaction()?;
-        let identifiers = keyword_terms(&request.query).into_iter().filter(|term| term.contains('_') || term.contains("::"))
+        let identifiers = identifier_anchors(&request.query).into_iter()
             .map(|term| format!("\"{term}\"")).collect::<Vec<_>>().join(" AND ");
         let anchors = if hybrid && !identifiers.is_empty() { Some(self.matching_rows(&identifiers)?) } else { None };
         if anchors.as_ref().is_some_and(HashSet::is_empty) { tx.commit()?; return Ok(Vec::new()); }
@@ -436,6 +436,18 @@ fn keyword_terms(text: &str) -> Vec<String> {
     terms.sort_unstable();
     terms.dedup();
     terms
+}
+
+/// Identifiers (containing `_` or `::`) that a result must contain literally. Leading and
+/// trailing `.`, `:` and `-` are sentence punctuation, not part of the identifier. The
+/// legacy search and the unified retrieval share this extraction.
+pub fn identifier_anchors(query: &str) -> Vec<String> {
+    let mut anchors: Vec<String> = query.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.')))
+        .map(|word| word.trim_matches(|c: char| matches!(c, '.' | ':' | '-')))
+        .filter(|word| word.contains('_') || word.contains("::")).map(str::to_ascii_lowercase).collect();
+    anchors.sort_unstable();
+    anchors.dedup();
+    anchors
 }
 
 /// Ratings below this value rank after unrated entries of the same relevance band.

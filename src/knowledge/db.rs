@@ -91,6 +91,13 @@ impl KnowledgeDb {
         self.connection.query_row("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,c.text,c.location,c.vector FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.id=?1 AND v.state='ready'", [id], read_chunk).optional().map_err(Error::from)
     }
 
+    /// Whether the title or complete text of a source version contains every lowercase ASCII anchor.
+    pub fn version_contains(&self, version: &str, anchors: &[String]) -> Result<bool> {
+        // SQLite lower() folds ASCII only, matching the anchors' ASCII case folding.
+        Ok(self.connection.query_row("SELECT NOT EXISTS(SELECT 1 FROM json_each(?2) a WHERE instr(lower(v.title),a.value)=0 AND instr(lower(v.body),a.value)=0) FROM kb_versions v WHERE v.id=?1",
+            params![version, serde_json::to_string(anchors)?], |row| row.get(0)).optional()?.unwrap_or(false))
+    }
+
     pub fn pending_chunks(&self, version: &str, limit: usize) -> Result<Vec<Chunk>> {
         let mut statement = self.connection.prepare("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,c.text,c.location,c.vector FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.version_id=?1 AND c.indexed=0 ORDER BY c.id LIMIT ?2")?;
         Ok(statement.query_map(params![version, limit as i64], read_chunk)?.collect::<std::result::Result<Vec<_>, _>>()?)

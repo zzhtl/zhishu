@@ -1,5 +1,5 @@
 //! Regression tests for retrieval correctness in the legacy experience search.
-use zhishu::{embedding, model::*, store::Store};
+use zhishu::{embedding, model::*, store::{self, Store}};
 
 fn directory() -> tempfile::TempDir {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-data");
@@ -65,6 +65,27 @@ fn legacy_search_keeps_semantic_hits_for_english_queries_with_curly_quotes() {
     for query in ["Why doesn’t the pool recover?", "Why doesn't the pool recover？"] {
         let request = request(query, SearchMode::Hybrid);
         let hits = store.ranked_search(&request, &vector(1.0), embedding::threshold(query)).unwrap();
+        assert_eq!(ids(&hits), vec![id.as_str()], "{query}");
+    }
+}
+
+#[test]
+fn identifier_anchors_ignore_sentence_punctuation() {
+    assert_eq!(store::identifier_anchors("How do I tune max_connections."), vec!["max_connections"]);
+    assert_eq!(store::identifier_anchors("ERR_X: what does it mean?"), vec!["err_x"]);
+    assert_eq!(store::identifier_anchors("call std::io::Read-, then foo_bar..."), vec!["foo_bar", "std::io::read"]);
+    assert_eq!(store::identifier_anchors("::leading and trailing_:"), vec!["trailing_"]);
+    assert!(store::identifier_anchors("plain words only.").is_empty());
+}
+
+#[test]
+fn legacy_identifier_search_matches_identifiers_followed_by_punctuation() {
+    let dir = directory();
+    let mut store = Store::open(&dir.path().join("db")).unwrap();
+    let id = add(&mut store, "连接上限", "调整 max_connections = 200 后重启", None, 0.1);
+    add(&mut store, "无关", "connections max 无关内容", None, 0.1);
+    for query in ["怎么调整 max_connections.", "max_connections:"] {
+        let hits = store.ranked_search(&request(query, SearchMode::Hybrid), &vector(1.0), embedding::threshold(query)).unwrap();
         assert_eq!(ids(&hits), vec![id.as_str()], "{query}");
     }
 }
