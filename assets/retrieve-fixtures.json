@@ -73,7 +73,22 @@
     {"id": "c33", "query": "What is the best time of year to visit Iceland?", "categories": ["negative"], "expected": []},
     {"id": "c34", "query": "err_unknown_734 是什么错误", "categories": ["negative", "identifier"], "expected": []},
     {"id": "c35", "query": "猫咪多大可以打疫苗", "categories": ["negative"], "expected": []},
-    {"id": "c36", "query": "Which planet is the largest in our solar system？", "categories": ["negative", "fullwidth_punct"], "expected": []}
+    {"id": "c36", "query": "Which planet is the largest in our solar system？", "categories": ["negative", "fullwidth_punct"], "expected": []},
+    {"id": "c37", "query": "SQLite 数据库文件怎么加密", "categories": ["negative", "hard_negative"], "expected": []},
+    {"id": "c38", "query": "PostgreSQL 分区表按月份怎么建", "categories": ["negative", "hard_negative"], "expected": []},
+    {"id": "c39", "query": "Rust 的 trait 对象和泛型参数该怎么选", "categories": ["negative", "hard_negative"], "expected": []},
+    {"id": "c40", "query": "容器镜像怎么扫描安全漏洞", "categories": ["negative", "hard_negative"], "expected": []},
+    {"id": "c41", "query": "How do I shard a PostgreSQL table across several servers?", "categories": ["negative", "hard_negative"], "expected": []},
+    {"id": "c42", "query": "How do I enable gzip compression for HTTP responses?", "categories": ["negative", "hard_negative"], "expected": []},
+    {"id": "c43", "query": "What is the difference between a mutex and a semaphore?", "categories": ["negative", "hard_negative"], "expected": []},
+    {"id": "c44", "query": "Kubernetes ConfigMap 更新后怎么让 Pod 自动重新加载", "categories": ["negative", "hard_negative"], "expected": []},
+    {"id": "c45", "query": "E1234 错误码是什么意思", "categories": ["negative", "identifier", "error_code"], "expected": []},
+    {"id": "c46", "query": "What changed in version 2.4.1?", "categories": ["negative", "identifier", "version"], "expected": []},
+    {"id": "c47", "query": "Messages get delivered twice after a consumer restart; how do I make processing idempotent?", "categories": ["cross_type", "cross_lingual"], "expected": [{"source": "mq-duplicate"}, {"source": "doc-mq", "anchor": "实现幂等的常见做法有三种"}]},
+    {"id": "c48", "query": "Store timestamps in UTC when exchanging data across time zones", "categories": ["experience_only", "cross_lingual"], "expected": [{"source": "utc"}]},
+    {"id": "c49", "query": "A create request timed out but the server may already have saved it", "categories": ["cross_type", "cross_lingual"], "expected": [{"source": "uncertain-write"}, {"source": "doc-http", "anchor": "The request may have been executed and only the response was lost"}]},
+    {"id": "c50", "query": "Pressing Enter to confirm an IME candidate also starts a search", "categories": ["experience_only", "cross_lingual"], "expected": [{"source": "ime"}]},
+    {"id": "c51", "query": "Why does the container keep restarting before a slow service finishes starting?", "categories": ["section", "cross_lingual"], "expected": [{"source": "doc-container", "section": "健康检查与重启循环"}]}
   ],
   "evaluation": [
     {"id": "e01", "query": "SQLite 默认多少页触发自动检查点", "categories": ["section"], "expected": [{"source": "doc-sqlite", "section": "WAL 模式与检查点"}]},
