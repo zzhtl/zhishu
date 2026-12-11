@@ -72,6 +72,55 @@ fn retrieve_keeps_semantic_hits_for_english_queries_with_curly_quotes() {
 }
 
 #[test]
+fn vector_window_stops_at_the_threshold_and_keeps_the_same_results() {
+    let mut fixture = Fixture::new();
+    let relevant: Vec<String> = (0..20).map(|i| {
+        let text = format!("relevant passage r{i}");
+        fixture.experience(&format!("relevant {i}"), &[(text.as_str(), 0.95 - 0.001 * i as f32)])
+    }).collect();
+    let mut lexical = String::new();
+    for i in 0..24 {
+        let texts: Vec<String> = (0..10).map(|j| format!("background passage n{i}x{j}")).collect();
+        let mut passages: Vec<(&str, f32)> = texts.iter().enumerate().map(|(j, text)| (text.as_str(), 0.3 + 0.001 * (i * 10 + j) as f32)).collect();
+        // The only full-text match sits far below the threshold, behind 240 other passages.
+        if i == 0 { passages[0] = ("zebrafish background passage", 0.2); }
+        let id = fixture.experience(&format!("background {i}"), &passages);
+        if i == 0 { lexical = id; }
+    }
+    let retrieval = fixture.retrieve("zebrafish", 10);
+    // The full-text match keeps the vector rank a 400-wide window gave it (position 21).
+    let mut expected = vec![lexical];
+    expected.extend(relevant.into_iter().take(9));
+    assert_eq!(sources(&retrieval), expected);
+    let first = &retrieval["hits"][0];
+    assert!((first["relevance"].as_f64().unwrap() - (1.0 / 61.0 + 1.0 / 81.0)).abs() < 1e-12);
+    assert!((first["semantic_similarity"].as_f64().unwrap() - 0.2).abs() < 1e-3);
+    let stats = fixture.knowledge.last_retrieve_stats();
+    assert_eq!(stats.vector_rounds, 1, "{stats:?}");
+    assert_eq!(stats.chunk_queries, 2, "{stats:?}");
+}
+
+#[test]
+fn vector_window_still_widens_past_filtered_passages() {
+    let mut fixture = Fixture::new();
+    let mut stale = Vec::new();
+    for i in 0..10 {
+        let texts: Vec<String> = (0..10).map(|j| format!("outdated passage s{i}x{j}")).collect();
+        let passages: Vec<(&str, f32)> = texts.iter().map(|text| (text.as_str(), 0.99)).collect();
+        stale.push(fixture.experience(&format!("stale {i}"), &passages));
+    }
+    // A newer revision that is not yet indexed makes the 100 most similar passages stale.
+    for id in &stale {
+        let input = ExperienceInput { title: "corrected".into(), body: "corrected text".into(), ..Default::default() };
+        let chunks = vec![EmbeddedChunk { start: 0, end: input.body.len(), vector: vector(0.1) }];
+        fixture.store.put(id, &input, Some(1), &chunks, embedding::FINGERPRINT).unwrap();
+    }
+    let current: Vec<String> = (0..5).map(|i| fixture.experience(&format!("current {i}"), &[("current passage", 0.9 - 0.01 * i as f32)])).collect();
+    assert_eq!(sources(&fixture.retrieve("anything relevant", 10)), current);
+    assert_eq!(fixture.knowledge.last_retrieve_stats().vector_rounds, 2);
+}
+
+#[test]
 fn retrieve_identifier_anchors_ignore_sentence_punctuation() {
     let mut fixture = Fixture::new();
     let tuning = fixture.experience("连接上限", &[("调整 max_connections = 200 后重启", 0.95)]);

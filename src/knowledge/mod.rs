@@ -3,7 +3,7 @@ pub mod ingest;
 pub mod types;
 mod vectors;
 
-use std::{collections::HashMap, sync::mpsc, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, sync::mpsc, time::{Duration, Instant}};
 use rusqlite::{OptionalExtension, params};
 use crate::{embedding::Embedder, error::{Error, Result}, model::{Experience, now_ms}, paths::Paths, store::Store};
 use db::KnowledgeDb;
@@ -21,6 +21,14 @@ pub struct Knowledge {
     last_maintenance_ms: i64,
     background_active: bool,
     pub background_error: Option<String>,
+    last_retrieve: RetrieveStats,
+}
+
+/// Work done by one retrieval: vector-index rounds and SQLite chunk lookups.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetrieveStats {
+    pub vector_rounds: usize,
+    pub chunk_queries: usize,
 }
 
 impl Knowledge {
@@ -29,7 +37,7 @@ impl Knowledge {
         let index_dirty = db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key='knowledge_index_dirty'", [], |row| db::unsigned(row, 0)).optional()?.unwrap_or(0) as usize;
         let last_maintenance_ms = db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key='knowledge_index_maintained_at'", [], |row| row.get(0)).optional()?.unwrap_or_else(now_ms);
         Ok(Self { db, paths: paths.clone(), vectors: None,
-            parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, background_error: None })
+            parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, background_error: None, last_retrieve: RetrieveStats::default() })
     }
 
     fn vectors(&mut self) -> Result<&mut Vectors> {
@@ -43,34 +51,22 @@ impl Knowledge {
         self.vectors.as_mut().ok_or_else(|| Error::Internal("Vector index was not initialized".into()))
     }
 
+    /// Counters from the most recent `retrieve`, for diagnostics and regression tests.
+    pub fn last_retrieve_stats(&self) -> RetrieveStats { self.last_retrieve }
+
+    /// Full-text and vector candidates fused by RRF.
     pub fn retrieve(&mut self, request: &RetrieveRequest, vector: Option<&[f32]>) -> Result<Retrieval> {
         request.validate()?;
         let start = Instant::now();
+        self.last_retrieve = RetrieveStats::default();
         let lexical = self.db.lexical(request, 100)?;
         let mut ranks: HashMap<i64, (f64, Option<f64>)> = HashMap::new();
-        for (index, id) in lexical.into_iter().enumerate() { ranks.insert(id, (1.0 / (61 + index) as f64, None)); }
+        for (index, id) in lexical.iter().enumerate() { ranks.insert(*id, (1.0 / (61 + index) as f64, None)); }
         if let Some(vector) = vector {
-            let mut limit = 100;
-            loop {
-                let found = self.vectors()?.search(vector, request, limit)?;
-                let mut valid = 0;
-                for (id, similarity) in &found {
-                    let Some(chunk) = self.db.chunk(*id)? else { continue; };
-                    if !self.db.active(&chunk)? || !request.filter.tags.iter().all(|tag| chunk.tags.contains(tag)) { continue; }
-                    // Unlike the legacy search, independent relevant passages are not
-                    // discarded just because another passage has a higher score.
-                    if *similarity < crate::embedding::threshold(&request.query) && !ranks.contains_key(id) { continue; }
-                    let rank = ranks.entry(*id).or_insert((0.0, None));
-                    rank.0 += 1.0 / (61 + valid) as f64;
-                    rank.1 = Some(*similarity);
-                    valid += 1;
-                    if valid >= 100 { break; }
-                }
-                if valid >= 100 || found.len() < limit || limit >= 3200 { break; }
-                // Clear semantic contributions before retrying with a wider window.
-                ranks.clear();
-                for (index, id) in self.db.lexical(request, 100)?.into_iter().enumerate() { ranks.insert(id, (1.0 / (61 + index) as f64, None)); }
-                limit *= 2;
+            for (position, (id, similarity)) in self.semantic(request, vector, &lexical)?.into_iter().enumerate() {
+                let rank = ranks.entry(id).or_insert((0.0, None));
+                rank.0 += 1.0 / (61 + position) as f64;
+                rank.1 = Some(similarity);
             }
         }
         let mut ranked: Vec<_> = ranks.into_iter().collect();
@@ -79,9 +75,10 @@ impl Knowledge {
         let anchors = crate::store::identifier_anchors(&request.query);
         let mut anchored: HashMap<String, bool> = HashMap::new();
         let mut per_source: HashMap<String, usize> = HashMap::new();
+        let mut chunks = self.db.chunks(&ranked.iter().map(|(id, _)| *id).collect::<Vec<_>>(), true)?;
+        self.last_retrieve.chunk_queries += 1;
         for (id, (rank, similarity)) in ranked {
-            let Some(chunk) = self.db.chunk(id)? else { continue; };
-            if !self.db.active(&chunk)? { continue; }
+            let Some((chunk, true)) = chunks.remove(&id) else { continue; };
             if !anchors.is_empty() {
                 // An identifier may occur anywhere in the source, not only in this passage.
                 let text = format!("{}\n{}", chunk.title, chunk.text).to_ascii_lowercase();
@@ -100,7 +97,50 @@ impl Knowledge {
             hits.push(evidence);
             if hits.len() >= request.limit { break; }
         }
-        Ok(Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()?, policy: if request.keyword { "chunk-keyword-v1" } else { "chunk-rrf-v1" }.into() })
+        Ok(Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()?,
+            policy: if request.keyword { "chunk-keyword-v1" } else { "chunk-rrf-v1" }.into() })
+    }
+
+    /// Vector candidates in similarity order.
+    fn semantic(&mut self, request: &RetrieveRequest, vector: &[f32], lexical: &[i64]) -> Result<Vec<(i64, f64)>> {
+        let threshold = crate::embedding::threshold(&request.query);
+        let lexical: HashSet<i64> = lexical.iter().copied().collect();
+        let mut limit = 100;
+        loop {
+            self.last_retrieve.vector_rounds += 1;
+            let found = self.vectors()?.search(vector, request, limit)?;
+            let candidates = self.db.chunks(&found.iter().map(|(id, _)| *id).collect::<Vec<_>>(), false)?;
+            self.last_retrieve.chunk_queries += 1;
+            let mut semantic = Vec::new();
+            let mut below_threshold = false;
+            for (id, similarity) in &found {
+                let Some((chunk, true)) = candidates.get(id) else { continue; };
+                if !request.filter.tags.iter().all(|tag| chunk.tags.contains(tag)) { continue; }
+                // Unlike the legacy search, independent relevant passages are not
+                // discarded just because another passage has a higher score.
+                if *similarity < threshold {
+                    below_threshold = true;
+                    if !lexical.contains(id) { continue; }
+                }
+                semantic.push((*id, *similarity));
+                if semantic.len() >= 100 { break; }
+            }
+            let exhausted = found.len() < limit || limit >= 3200;
+            if semantic.len() >= 100 || exhausted { return Ok(semantic); }
+            if below_threshold {
+                // Results are in descending similarity: a wider window cannot add passages
+                // above the threshold. Full-text matches further down still receive their
+                // vector rank, exactly as a wider window would assign it.
+                let seen: HashSet<i64> = found.iter().map(|(id, _)| *id).collect();
+                let missing: Vec<i64> = lexical.iter().copied().filter(|id| !seen.contains(id)).collect();
+                let mut rest = self.vectors()?.similarities(vector, request, &missing)?;
+                rest.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                semantic.extend(rest.into_iter().take(100 - semantic.len()));
+                return Ok(semantic);
+            }
+            // Only filtered passages (stale versions, unmatched tags) left the window short.
+            limit *= 2;
+        }
     }
 
     pub fn refresh_experience(&mut self, id: &str, store: &Store) -> Result<()> {

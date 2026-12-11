@@ -91,6 +91,22 @@ impl KnowledgeDb {
         self.connection.query_row("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,c.text,c.location,c.vector FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.id=?1 AND v.state='ready'", [id], read_chunk).optional().map_err(Error::from)
     }
 
+    /// Loads published chunks with their current-version status in one query. Embeddings are
+    /// not read; chunk text is read only when `text` is set.
+    pub fn chunks(&self, ids: &[i64], text: bool) -> Result<std::collections::HashMap<i64, (Chunk, bool)>> {
+        if ids.is_empty() { return Ok(Default::default()); }
+        let sql = format!("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,{},c.location,NULL,
+            CASE v.kind WHEN 'experience' THEN EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)
+              ELSE EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id) END
+            FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.id IN (SELECT value FROM json_each(?1)) AND v.state='ready'",
+            if text { "c.text" } else { "''" });
+        let mut statement = self.connection.prepare_cached(&sql)?;
+        let rows = statement.query_map([serde_json::to_string(ids)?], |row| Ok((read_chunk(row)?, row.get::<_, bool>(11)?)))?;
+        let mut chunks = std::collections::HashMap::with_capacity(ids.len());
+        for row in rows { let (chunk, active) = row?; chunks.insert(chunk.id, (chunk, active)); }
+        Ok(chunks)
+    }
+
     /// Whether the title or complete text of a source version contains every lowercase ASCII anchor.
     pub fn version_contains(&self, version: &str, anchors: &[String]) -> Result<bool> {
         // SQLite lower() folds ASCII only, matching the anchors' ASCII case folding.
