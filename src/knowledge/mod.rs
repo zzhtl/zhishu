@@ -200,7 +200,7 @@ impl Knowledge {
             if hits.len() >= request.limit { break; }
         }
         let mut retrieval = Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()? + self.db.rebuild_pending()?,
-            policy: if request.keyword { "chunk-keyword-v1" } else { "chunk-rrf-v2" }.into(), degraded: false, degraded_reason: None };
+            policy: if request.keyword { "chunk-keyword-v2" } else { "chunk-rrf-v2" }.into(), degraded: false, degraded_reason: None };
         if let Some(reason) = degraded { retrieval.degrade(reason); }
         Ok(retrieval)
     }

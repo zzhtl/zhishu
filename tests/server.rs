@@ -297,7 +297,7 @@ fn v2_library_migrates_on_start_and_keyword_retrieve_needs_no_model() {
         (Some(rated.as_str()), Some("experience"), Some(2), Some(87)));
     let empty = service.data(json!({"command":"retrieve","request":{"query":"zzqx-no-such-term","keyword":true}}));
     assert_eq!(empty["hits"], json!([]));
-    assert_eq!(empty["policy"], "chunk-keyword-v1");
+    assert_eq!(empty["policy"], "chunk-keyword-v2");
     assert_eq!(empty["degraded"], false);
     // Semantic retrieval without a model degrades to full-text search and says so, instead of
     // failing or passing off a partial result as complete.

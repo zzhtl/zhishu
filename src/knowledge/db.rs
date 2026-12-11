@@ -196,7 +196,9 @@ impl KnowledgeDb {
     /// contains every word.
     pub fn lexical(&self, request: &RetrieveRequest, limit: usize) -> Result<Vec<LexicalCandidate>> {
         let analysis = lexical::analyze(&*self.lexicon()?, &request.query);
-        let (expression, units) = if request.keyword { (analysis.literal_expression(), &analysis.literal_units) } else { (analysis.any_expression(), &analysis.units) };
+        // Keyword mode: every content unit; with only stopwords left, every word.
+        let (expression, units) = if request.keyword { (analysis.all_expression(), if analysis.units.is_empty() { &analysis.literal_units } else { &analysis.units }) }
+            else { (analysis.any_expression(), &analysis.units) };
         if expression.is_empty() { return Ok(Vec::new()); }
         let mut statement = self.connection.prepare("SELECT c.id,kb_fts.title,kb_fts.body FROM kb_fts JOIN kb_chunks c ON c.id=kb_fts.rowid JOIN kb_versions v ON v.id=c.version_id
             WHERE kb_fts MATCH ?1 AND v.state='ready' AND (?2 IS NULL OR v.project=?2) AND (?3 IS NULL OR v.kind=?3)

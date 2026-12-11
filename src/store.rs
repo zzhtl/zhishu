@@ -224,7 +224,8 @@ impl Store {
         request.validate()?;
         let lexicon = self.lexicon()?;
         let analysis = lexical::analyze(&lexicon, &request.query);
-        let expression = analysis.literal_expression();
+        // Every content unit; question words and stopwords only count when nothing else is left.
+        let expression = analysis.all_expression();
         if expression.is_empty() { return Ok(Vec::new()); }
         // Rank every literal match by BM25 before reading full bodies; only the returned
         // entries are loaded. Ratings order entries only within one relevance band.
