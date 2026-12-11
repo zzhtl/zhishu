@@ -261,7 +261,9 @@ fn main() -> Result<()> {
                 // Only present when retrieve degraded, so a degraded run is visible per query.
                 if let Some(reason) = &outcome.degraded_reason { run["degraded_reason"] = json!(reason); }
                 if let Some(stats) = outcome.rerank {
-                    run["rerank_scores"] = json!(outcome.hits.iter().take(5).map(|hit| hit.rerank_score.map(|score| (score * 10000.0).round() / 10000.0)).collect::<Vec<_>>());
+                    run["rerank_scores"] = json!(outcome.hits.iter().map(|hit| hit.rerank_score.map(|score| (score * 10000.0).round() / 10000.0)).collect::<Vec<_>>());
+                    // Logits of every returned hit, so other gates can be replayed offline from an ungated run.
+                    run["rerank_logits"] = json!(outcome.hits.iter().map(|hit| hit.rerank_score.map(|score| ((score / (1.0 - score)).ln() * 1000.0).round() / 1000.0)).collect::<Vec<_>>());
                     run["rerank_dropped"] = json!(stats.dropped);
                 }
                 runs.insert(route.name().into(), run);
