@@ -309,6 +309,32 @@ fn failed_index_maintenance_backs_off_and_recovers() {
     fixture.tick_until(|f| !f.knowledge.background_active());
 }
 
+#[test]
+fn index_status_reports_the_vector_index_and_old_indexes_are_recorded_once() {
+    let mut fixture = Fixture::new();
+    let id = fixture.experience("索引状态", &[("vector index status passage", 0.9), ("second passage", 0.2)]);
+    let status = fixture.knowledge.statistics().unwrap();
+    let index = &status["vector_index"];
+    assert_eq!(index["rows_now"], 2, "{status}");
+    // Below 1024 rows the table is scanned: no build, no recall check, nothing due.
+    for field in ["rows_at_build", "partitions", "nprobes", "last_build_ms", "last_build_reason", "sampled_recall_at_20", "rebuild_pending"] {
+        assert!(index[field].is_null(), "{field}: {status}");
+    }
+    fixture.tick_until(|f| !f.knowledge.background_active());
+
+    // A vector table written before the index state was recorded is maintained once on
+    // start, and the queued maintenance counts as background work until it has run.
+    fixture.knowledge.db.connection.execute("DELETE FROM metadata WHERE key='knowledge_vector_index'", []).unwrap();
+    fixture.knowledge = Knowledge::open(&fixture.paths).unwrap();
+    assert_eq!(fixture.knowledge.statistics().unwrap()["index_maintenance"], "queued");
+    assert!(fixture.knowledge.has_background_work().unwrap());
+    fixture.tick_until(|f| f.knowledge.statistics().unwrap()["index_maintenance"] == "idle");
+    assert_eq!(fixture.sql::<i64>("SELECT count(*) FROM metadata WHERE key='knowledge_vector_index'"), 1);
+    fixture.tick_until(|f| !f.knowledge.background_active());
+    assert!(!fixture.knowledge.has_background_work().unwrap());
+    assert_eq!(sources(&fixture.retrieve("vector index status", 5))[0], id);
+}
+
 fn model_directory() -> std::path::PathBuf {
     std::env::var_os("ZHISHU_MODEL_DIR").map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/validation/model"), Into::into)
 }

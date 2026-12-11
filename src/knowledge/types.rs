@@ -128,6 +128,25 @@ pub struct Evidence {
     pub sources: Vec<String>,
 }
 
+/// `vector_index` in `index_status`. Build parameters are null until the IVF index exists.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VectorIndexStatus {
+    pub rows_at_build: Option<usize>,
+    pub partitions: Option<u32>,
+    pub nprobes: Option<usize>,
+    pub rows_now: usize,
+    /// UTC Unix milliseconds when the index was last built.
+    pub last_build_ms: Option<i64>,
+    /// Why it was last built: missing, unrecorded, growth, shrink or recall.
+    pub last_build_reason: Option<String>,
+    /// Share of the exact 20 nearest neighbours that the index returned for sampled chunks.
+    pub sampled_recall_at_20: Option<f64>,
+    pub build_duration_ms: Option<u64>,
+    pub recall_checked_at_ms: Option<i64>,
+    /// Why the next maintenance rebuilds the index; null when no rebuild is due.
+    pub rebuild_pending: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Retrieval {
     pub hits: Vec<Evidence>,
