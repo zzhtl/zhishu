@@ -40,6 +40,8 @@ struct Fixture {
     #[serde(default)] documents: Vec<FixtureDocument>,
     #[serde(default)] calibration: Vec<LabelledQuery>,
     #[serde(default)] evaluation: Vec<LabelledQuery>,
+    /// Passages with the same content in different sources; see duplicate_slots.
+    #[serde(default)] near_duplicate_groups: Vec<DuplicateGroup>,
     /// Further labelled splits: every top-level array whose key starts with `holdout_`.
     #[serde(flatten)] extra: BTreeMap<String, Value>,
 }
@@ -73,7 +75,12 @@ struct LabelledQuery {
     #[serde(default)] categories: Vec<String>,
     #[serde(default)] filter: Filter,
     #[serde(default)] expected: Vec<Expectation>,
+    /// Anchors in the chunks next to the expected passage that the answer also needs.
+    #[serde(default)] adjacent: Vec<Expectation>,
 }
+
+#[derive(Deserialize)]
+struct DuplicateGroup { members: Vec<Expectation> }
 
 #[derive(Deserialize)]
 struct Expectation {
@@ -92,7 +99,7 @@ impl Target {
     }
 }
 
-struct Case { split: &'static str, id: String, query: String, categories: Vec<String>, filter: Filter, targets: Vec<Target> }
+struct Case { split: &'static str, id: String, query: String, categories: Vec<String>, filter: Filter, targets: Vec<Target>, adjacent: Vec<Target> }
 
 impl Case {
     fn group(&self) -> &'static str {
@@ -106,7 +113,8 @@ impl Case {
     }
 }
 
-struct Hit { source_id: String, kind: String, section: Option<String>, start: usize, excerpt: String }
+/// `context` holds the text of the neighbouring chunks returned with the hit, if any.
+struct Hit { source_id: String, kind: String, section: Option<String>, start: usize, excerpt: String, context: String }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Route { RetrieveDefault, RetrieveKeyword, SearchHybrid, SearchKeyword }
@@ -127,7 +135,8 @@ struct Corpus {
     _directory: tempfile::TempDir,
 }
 
-struct Outcome { hits: Vec<Hit>, total: Duration, embedding: Option<Duration>, policy: String, degraded_reason: Option<String> }
+/// `response_bytes` is the serialized retrieve result (0 for search).
+struct Outcome { hits: Vec<Hit>, total: Duration, embedding: Option<Duration>, policy: String, degraded_reason: Option<String>, response_bytes: usize }
 
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -158,6 +167,7 @@ fn main() -> Result<()> {
     };
     let ingest_seconds = ingest_started.elapsed().as_secs_f64();
     let cases = resolve(&fixture, &holdouts, &keys, &mut corpus)?;
+    let duplicate_groups = resolve_groups(&fixture, &keys, &corpus)?;
     ensure!(!cases.is_empty(), "The fixture contains no calibration or evaluation queries");
     let corpus_report = corpus_statistics(&corpus, documents)?;
 
@@ -176,6 +186,7 @@ fn main() -> Result<()> {
     let mut unstable: BTreeMap<&str, usize> = BTreeMap::new();
     let mut policies: BTreeMap<&str, String> = BTreeMap::new();
     let mut observations = Vec::new();
+    let mut extras = Extras::default();
     for pass in 0..args.repeat {
         for (index, case) in cases.iter().enumerate() {
             let mut runs = serde_json::Map::new();
@@ -197,9 +208,15 @@ fn main() -> Result<()> {
                     continue;
                 }
                 tallies.entry((route, case.split)).or_default().add(case, &targets, &outcome.hits);
+                if route == Route::RetrieveDefault { extras.add(case, 0, &outcome, &duplicate_groups); }
                 let rank = outcome.hits.iter().position(|hit| targets.iter().any(|target| target.matches(hit))).map(|rank| rank + 1);
                 let mut run = json!({"rank":rank,"ms":(millis(outcome.total) * 10.0).round() / 10.0,
                     "top":outcome.hits.iter().take(5).map(|hit| label(&corpus, hit)).collect::<Vec<_>>()});
+                if route == Route::RetrieveDefault {
+                    if !case.adjacent.is_empty() { run["answer_visible"] = json!(VISIBLE_AT.map(|k| answer_visible(case, &outcome.hits, k))); }
+                    let slots = duplicate_slots(&outcome.hits, &duplicate_groups);
+                    if slots > 0 { run["duplicate_slots"] = json!(slots); }
+                }
                 // Only present when retrieve degraded, so a degraded run is visible per query.
                 if let Some(reason) = &outcome.degraded_reason { run["degraded_reason"] = json!(reason); }
                 runs.insert(route.name().into(), run);
@@ -272,10 +289,11 @@ fn main() -> Result<()> {
             "search_scope":"search covers experiences only: it is scored on experience expectations and negative queries",
             "kind_filter":"retrieve with kind=document or kind=experience; positives keep only expectations of that kind"},
         "ingest_seconds":ingest_seconds,"elapsed_seconds":started.elapsed().as_secs_f64(),
-        "retrieve":retrieve,"search":search,"observations":observations,
+        "retrieve":retrieve,"search":search,"context_and_duplicates":extras.report(&splits),"observations":observations,
     });
     if let Some(path) = &args.output { std::fs::write(path, serde_json::to_vec_pretty(&report)?)?; }
     print_summary(&report);
+    print_extras(&report);
     Ok(())
 }
 
@@ -395,7 +413,15 @@ fn resolve(fixture: &Fixture, holdouts: &[(&'static str, Vec<LabelledQuery>)], k
                 validate_target(&corpus.knowledge, &query.id, &source_id, expectation)?;
                 targets.push(Target { source_id, kind, section: expectation.section.clone(), anchor: expectation.anchor.clone() });
             }
-            cases.push(Case { split, id: query.id.clone(), query: query.query.clone(), categories: query.categories.clone(), filter: query.filter.clone(), targets });
+            let mut adjacent = Vec::new();
+            for expectation in &query.adjacent {
+                let source_id = keys.get(&expectation.source).cloned().unwrap_or_else(|| expectation.source.clone());
+                let (kind, _) = corpus.sources.get(&source_id).cloned().with_context(|| format!("Query {}: adjacent source {} is not expected", query.id, expectation.source))?;
+                ensure!(expectation.anchor.is_some(), "Query {}: adjacent labels need an anchor", query.id);
+                validate_target(&corpus.knowledge, &query.id, &source_id, expectation)?;
+                adjacent.push(Target { source_id, kind, section: expectation.section.clone(), anchor: expectation.anchor.clone() });
+            }
+            cases.push(Case { split, id: query.id.clone(), query: query.query.clone(), categories: query.categories.clone(), filter: query.filter.clone(), targets, adjacent });
         }
     }
     Ok(cases)
@@ -439,8 +465,8 @@ fn execute(corpus: &mut Corpus, embedder: &mut Embedder, route: Route, case: &Ca
             (corpus.store.ranked_search(&request, &vector, embedding::threshold(&request.query))?, Some(embedded))
         };
         let total = start.elapsed();
-        let hits = hits.into_iter().map(|hit| Hit { source_id: hit.experience.id, kind: "experience".into(), section: None, start: hit.excerpt_start, excerpt: hit.excerpt }).collect();
-        return Ok(Outcome { hits, total, embedding, policy: embedding::RETRIEVAL_POLICY.into(), degraded_reason: None });
+        let hits = hits.into_iter().map(|hit| Hit { source_id: hit.experience.id, kind: "experience".into(), section: None, start: hit.excerpt_start, excerpt: hit.excerpt, context: String::new() }).collect();
+        return Ok(Outcome { hits, total, embedding, policy: embedding::RETRIEVAL_POLICY.into(), degraded_reason: None, response_bytes: 0 });
     }
     let request = RetrieveRequest { query: case.query.clone(), filter: case.filter.clone(), kind: kind.map(str::to_owned), limit,
         keyword: route == Route::RetrieveKeyword, exact: false };
@@ -455,8 +481,9 @@ fn execute(corpus: &mut Corpus, embedder: &mut Embedder, route: Route, case: &Ca
     let mut result = corpus.knowledge.retrieve(&request, vector.as_deref())?;
     if truncated { result.degrade("query_truncated".into()); }
     let total = start.elapsed();
-    let hits = result.hits.into_iter().map(|hit| Hit { source_id: hit.source_id, kind: hit.kind, section: hit.location.section, start: hit.location.start, excerpt: hit.excerpt }).collect();
-    Ok(Outcome { hits, total, embedding, policy: result.policy, degraded_reason: result.degraded_reason })
+    let response_bytes = serde_json::to_vec(&result)?.len();
+    let hits = result.hits.into_iter().map(|hit| Hit { source_id: hit.source_id, kind: hit.kind, section: hit.location.section, start: hit.location.start, excerpt: hit.excerpt, context: String::new() }).collect();
+    Ok(Outcome { hits, total, embedding, policy: result.policy, degraded_reason: result.degraded_reason, response_bytes })
 }
 
 fn label(corpus: &Corpus, hit: &Hit) -> String {
@@ -574,5 +601,102 @@ fn print_summary(report: &Value) {
             println!("{:<18} {:<20} {:>9} {:>7} {:>7} {:>7} {:>9} {:>8} {:>8}", format!("{path}.{name}"), split, cell(&positives["queries"]), cell(&positives["recall_at_5"]), cell(&positives["recall_at_10"]),
                 cell(&positives["mrr"]), format!("{}/{}", cell(&negatives["empty"]), cell(&negatives["queries"])), cell(&route["latency_ms"]["total"]["p50"]), cell(&route["latency_ms"]["total"]["p95"]));
         }
+    }
+}
+
+fn resolve_groups(fixture: &Fixture, keys: &HashMap<String, String>, corpus: &Corpus) -> Result<Vec<Vec<Target>>> {
+    fixture.near_duplicate_groups.iter().enumerate().map(|(index, group)| group.members.iter().map(|member| {
+        let source_id = keys.get(&member.source).cloned().unwrap_or_else(|| member.source.clone());
+        let kind = match corpus.sources.get(&source_id) { Some((kind, _)) => kind.clone(),
+            None => source_kind(&corpus.knowledge, &source_id)?.with_context(|| format!("near_duplicate_groups[{index}]: unknown source {}", member.source))? };
+        validate_target(&corpus.knowledge, &format!("near_duplicate_groups[{index}]"), &source_id, member)?;
+        Ok(Target { source_id, kind, section: member.section.clone(), anchor: member.anchor.clone() })
+    }).collect()).collect()
+}
+
+/// Cut-offs for answer_visible: the top hit alone, the first three and the first ten.
+const VISIBLE_AT: [usize; 3] = [1, 3, 10];
+
+/// Whether the first `k` hits together show every anchor of the expected passage and of its
+/// neighbours, counting each hit's excerpt and any context returned with it.
+fn answer_visible(case: &Case, hits: &[Hit], k: usize) -> bool {
+    case.targets.iter().chain(&case.adjacent).filter_map(|target| target.anchor.as_ref().map(|anchor| (target, anchor)))
+        .all(|(target, anchor)| hits.iter().take(k).any(|hit| hit.source_id == target.source_id && (hit.excerpt.contains(anchor.as_str()) || hit.context.contains(anchor.as_str()))))
+}
+
+/// Hits in the first ten that repeat a near-duplicate group already shown by an earlier hit.
+fn duplicate_slots(hits: &[Hit], groups: &[Vec<Target>]) -> usize {
+    let mut seen = BTreeSet::new();
+    let mut slots = 0;
+    for hit in hits.iter().take(10) {
+        let matched: BTreeSet<usize> = groups.iter().enumerate()
+            .filter(|(_, members)| members.iter().any(|member| hit.source_id == member.source_id && member.section.as_ref().is_none_or(|section| hit.section.as_ref() == Some(section))))
+            .map(|(index, _)| index).collect();
+        if !matched.is_disjoint(&seen) { slots += 1; }
+        seen.extend(matched);
+    }
+    slots
+}
+
+/// retrieve.default measurements beyond recall, per split and context level.
+#[derive(Default)]
+struct Extras {
+    /// (split, context) -> (context queries, visible counts at VISIBLE_AT)
+    visible: BTreeMap<(&'static str, u8), (usize, [usize; 3])>,
+    /// split -> (queries, duplicate slots, queries with a duplicate slot)
+    duplicates: BTreeMap<&'static str, (usize, usize, usize)>,
+    /// (split, context) -> response sizes
+    bytes: BTreeMap<(&'static str, u8), Vec<f64>>,
+}
+
+impl Extras {
+    fn add(&mut self, case: &Case, context: u8, outcome: &Outcome, groups: &[Vec<Target>]) {
+        self.bytes.entry((case.split, context)).or_default().push(outcome.response_bytes as f64);
+        if !case.adjacent.is_empty() {
+            let entry = self.visible.entry((case.split, context)).or_default();
+            entry.0 += 1;
+            for (count, k) in entry.1.iter_mut().zip(VISIBLE_AT) { *count += usize::from(answer_visible(case, &outcome.hits, k)); }
+        }
+        if context == 0 {
+            let slots = duplicate_slots(&outcome.hits, groups);
+            let entry = self.duplicates.entry(case.split).or_default();
+            entry.0 += 1;
+            entry.1 += slots;
+            entry.2 += usize::from(slots > 0);
+        }
+    }
+
+    fn report(&self, splits: &[&'static str]) -> Value {
+        let mut value = serde_json::Map::new();
+        for &split in splits {
+            let mut visible = serde_json::Map::new();
+            let mut bytes = serde_json::Map::new();
+            for context in 0..=2u8 {
+                if let Some((queries, counts)) = self.visible.get(&(split, context)) {
+                    visible.insert(format!("context_{context}"), json!({"queries":queries,"at_1":round(counts[0] as f64 / *queries as f64),
+                        "at_3":round(counts[1] as f64 / *queries as f64),"at_10":round(counts[2] as f64 / *queries as f64)}));
+                }
+                if let Some(samples) = self.bytes.get(&(split, context)) { bytes.insert(format!("context_{context}"), summary(samples)); }
+            }
+            let (queries, slots, affected) = self.duplicates.get(split).copied().unwrap_or_default();
+            value.insert(split.into(), json!({"answer_visible":visible,"response_bytes":bytes,
+                "duplicate_slots_at_10":{"queries":queries,"slots":slots,"queries_with_duplicates":affected}}));
+        }
+        json!({"route":"retrieve.default","method":{
+            "answer_visible":"queries with adjacent labels; share whose first k hits show every expected and adjacent anchor in an excerpt or in the context returned with a hit",
+            "duplicate_slots_at_10":"hits in the first ten that belong to a near_duplicate_groups entry already shown by an earlier hit",
+            "response_bytes":"size of the serialized retrieve result per query"},"splits":value})
+    }
+}
+
+fn print_extras(report: &Value) {
+    let extras = &report["context_and_duplicates"]["splits"];
+    println!("{:<20} {:>9} {:>22} {:>10} {:>12}", "retrieve.default", "dup slots", "visible@1/3/10 (ctx 0)", "bytes P50", "bytes max");
+    for split in report["fixtures"]["splits"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let value = &extras[split];
+        let visible = &value["answer_visible"]["context_0"];
+        let visible = if visible.is_null() { "-".to_owned() } else { format!("{}/{}/{}", visible["at_1"], visible["at_3"], visible["at_10"]) };
+        println!("{:<20} {:>9} {:>22} {:>10} {:>12}", split, value["duplicate_slots_at_10"]["slots"], visible,
+            value["response_bytes"]["context_0"]["p50"], value["response_bytes"]["context_0"]["max"]);
     }
 }
