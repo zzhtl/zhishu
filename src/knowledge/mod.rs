@@ -44,11 +44,12 @@ pub struct Gate {
     pub experience: [[f64; 2]; 2],
 }
 
-/// Each value lies just above the highest value any calibration negative reaches (see
+/// Each value lies just above the highest value any calibration negative reaches; a cell
+/// without calibration positives takes the stricter value of its script pair (see
 /// docs/architecture.md, ADR-005).
-pub const GATE: Gate = Gate { coverage: 0.64,
-    document: [[0.887, 0.814], [0.783, 0.863]],
-    experience: [[0.904, 0.773], [0.784, 0.791]] };
+pub const GATE: Gate = Gate { coverage: 0.63,
+    document: [[0.890, 0.808], [0.777, 0.863]],
+    experience: [[0.898, 0.808], [0.784, 0.863]] };
 
 impl Gate {
     /// Semantic threshold of a passage kind for a query and passage script. Similarities

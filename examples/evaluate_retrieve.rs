@@ -500,6 +500,7 @@ fn calibrate(corpus: &mut Corpus, embedder: &mut Embedder, cases: &[Case], outpu
         rows.push((case, embedding::latin(&case.query), signals));
     }
     let script = |latin: bool| if latin { "latin" } else { "other" };
+    let hit = |signal: &CandidateSignal| Hit { source_id: signal.source_id.clone(), kind: signal.kind.clone(), section: signal.section.clone(), start: signal.start, excerpt: signal.text.clone() };
     // Semantic thresholds: one per passage kind, query script and passage script.
     let mut similarity_worst: BTreeMap<(String, bool, bool), (f64, String)> = BTreeMap::new();
     for (case, latin, signals) in rows.iter().filter(|(case, _, _)| case.targets.is_empty()) {
@@ -509,7 +510,17 @@ fn calibrate(corpus: &mut Corpus, embedder: &mut Embedder, cases: &[Case], outpu
             if similarity > worst.0 { *worst = (similarity, case.id.clone()); }
         }
     }
-    let threshold = |kind: &str, query: bool, passage: bool| similarity_worst.get(&(kind.to_owned(), query, passage)).map_or(1.0, |(value, _)| above(*value, SIMILARITY_STEP));
+    // Positive queries with a target passage in each cell.
+    let mut positives: BTreeMap<(String, bool, bool), BTreeSet<&str>> = BTreeMap::new();
+    for (case, latin, signals) in rows.iter().filter(|(case, _, _)| !case.targets.is_empty()) {
+        for signal in signals.iter().filter(|signal| signal.similarity.is_some() && case.targets.iter().any(|target| target.matches(&hit(signal)))) {
+            positives.entry((signal.kind.clone(), *latin, embedding::latin(&signal.text))).or_default().insert(case.id.as_str());
+        }
+    }
+    let own = |kind: &str, query: bool, passage: bool| similarity_worst.get(&(kind.to_owned(), query, passage)).map_or(1.0, |(value, _)| above(*value, SIMILARITY_STEP));
+    // A cell without calibration positives cannot be tuned for recall: it takes the stricter value of its script pair.
+    let calibrated = |kind: &str, query: bool, passage: bool| positives.contains_key(&(kind.to_owned(), query, passage));
+    let threshold = |kind: &str, query: bool, passage: bool| if calibrated(kind, query, passage) { own(kind, query, passage) } else { own("document", query, passage).max(own("experience", query, passage)) };
     let table = |kind: &str| [[threshold(kind, false, false), threshold(kind, false, true)], [threshold(kind, true, false), threshold(kind, true, true)]];
     let mut gate = Gate { coverage: 0.0, document: table("document"), experience: table("experience") };
     let supported = |gate: &Gate, signal: &CandidateSignal, latin: bool| signal.similarity.is_some_and(|similarity| similarity >= gate.similarity(&signal.kind, latin, embedding::latin(&signal.text)));
@@ -530,7 +541,6 @@ fn calibrate(corpus: &mut Corpus, embedder: &mut Embedder, cases: &[Case], outpu
     let mut details = Vec::new();
     let (mut lost, mut negatives_open) = (Vec::new(), Vec::new());
     for (case, latin, signals) in &rows {
-        let hit = |signal: &CandidateSignal| Hit { source_id: signal.source_id.clone(), kind: signal.kind.clone(), section: signal.section.clone(), start: signal.start, excerpt: signal.text.clone() };
         let matching: Vec<&CandidateSignal> = signals.iter().filter(|signal| case.targets.iter().any(|target| target.matches(&hit(signal)))).collect();
         let mut by_similarity: Vec<&CandidateSignal> = signals.iter().filter(|signal| signal.similarity.is_some()).collect();
         by_similarity.sort_by(|a, b| b.similarity.unwrap_or(0.0).total_cmp(&a.similarity.unwrap_or(0.0)));
@@ -565,9 +575,16 @@ fn calibrate(corpus: &mut Corpus, embedder: &mut Embedder, cases: &[Case], outpu
         let table = |values: [[f64; 2]; 2]| json!({"other_query":{"other_passage":values[0][0],"latin_passage":values[0][1]},"latin_query":{"other_passage":values[1][0],"latin_passage":values[1][1]}});
         json!({"coverage":gate.coverage,"document":table(gate.document),"experience":table(gate.experience)})
     };
+    let cells: Vec<Value> = ["document", "experience"].into_iter().flat_map(|kind| [false, true].into_iter().flat_map(move |query| [false, true].into_iter().map(move |passage| (kind, query, passage))))
+        .map(|(kind, query, passage)| {
+            let worst = similarity_worst.get(&(kind.to_owned(), query, passage));
+            json!({"kind":kind,"query":script(query),"passage":script(passage),"threshold":threshold(kind, query, passage),
+                "negative":worst.map(|(_, id)| id),"similarity":worst.map(|(value, _)| round(*value)),
+                "positives":positives.get(&(kind.to_owned(), query, passage)).map_or(0, BTreeSet::len),"script_pair_fallback":!calibrated(kind, query, passage)})
+        }).collect();
     let report = json!({
         "calibrated":gate_json(&gate),"compiled":gate_json(&GATE),"matches_compiled":gate == GATE,
-        "determined_by":{"similarity":similarity_worst.iter().map(|((kind, query, passage), (value, id))| json!({"kind":kind,"query":script(*query),"passage":script(*passage),"negative":id,"similarity":round(*value)})).collect::<Vec<_>>(),
+        "determined_by":{"similarity":cells,
             "coverage":{"negative":coverage_worst.1,"coverage":round(coverage_worst.0)}},
         "positives_lost":lost,"negatives_with_admitted_passages":negatives_open,"queries":details,
     });
