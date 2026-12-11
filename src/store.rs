@@ -259,7 +259,7 @@ impl Store {
 
     fn lexical_scores_by<T: rusqlite::types::FromSql + Eq + std::hash::Hash>(&self, request: &SearchRequest, key: &str) -> Result<std::collections::HashMap<T,f64>> {
         request.validate()?;
-        let expression = lexical::analyze(&*self.lexicon()?, &request.query).any_expression();
+        let expression = lexical::analyze(&*self.lexicon()?, &request.query).any_token_expression();
         if expression.is_empty() { return Ok(Default::default()); }
         let filtered = request.filter.project.is_some() || !request.filter.tags.is_empty();
         let join = if filtered || key == "e.id" { "JOIN experiences e ON e.seq=experience_fts.rowid" } else { "" };

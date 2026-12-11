@@ -368,6 +368,16 @@ fn split_keep(text: &str) -> Vec<&str> {
 impl Analysis {
     /// Any content unit: the default full-text candidate query.
     pub fn any_expression(&self) -> String { join(&self.units, " OR ") }
+    /// Any token of a content unit, identifier phrases split into their tokens. BM25 scores
+    /// each phrase once, so a phrase would weigh its tokens together as one term; the legacy
+    /// search's BM25 correction keeps one term per token.
+    pub fn any_token_expression(&self) -> String {
+        let mut tokens: Vec<&str> = Vec::new();
+        for token in self.units.iter().flat_map(|unit| &unit.tokens) {
+            if !tokens.contains(&token.as_str()) { tokens.push(token); }
+        }
+        tokens.iter().map(|token| format!("\"{token}\"")).collect::<Vec<_>>().join(" OR ")
+    }
     /// Every content unit; with only stopwords left, every word. Keyword mode.
     pub fn all_expression(&self) -> String {
         if self.units.is_empty() { join(&self.literal_units, " AND ") } else { join(&self.units, " AND ") }
@@ -503,6 +513,8 @@ mod tests {
         let analysis = analyze(&lexicon, "What changed in 3.10.2 for kube-proxy?");
         let phrases: Vec<String> = analysis.units.iter().map(Unit::phrase).collect();
         assert_eq!(phrases, vec!["\"3 10 2\"", "\"kube proxi\"", "\"chang\""]);
+        // The legacy BM25 correction scores every token of an identifier phrase on its own.
+        assert_eq!(analysis.any_token_expression(), "\"3\" OR \"10\" OR \"2\" OR \"kube\" OR \"proxi\" OR \"chang\"");
         assert_eq!(analyze(&lexicon, "怎么设置 LimitNOFILE").all_expression(), "\"设置\" AND \"limitnofil\"");
         assert!(analyze(&lexicon, "what is it").units.is_empty());
         assert_eq!(analyze(&lexicon, "what is it").all_expression(), "\"what\" AND \"is\" AND \"it\"");
