@@ -159,6 +159,29 @@ impl Embedder {
         if self.token_count(&text)? > 512 {
             return Err(Error::Invalid("Query exceeds the model's 512-token window; shorten the query".into()));
         }
+        self.embed_query(text)
+    }
+
+    /// Embeds at most the model's 512-token window. Returns the vector and the number of
+    /// query bytes it covers, which is smaller than `query.len()` when the query was cut.
+    pub fn query_prefix(&mut self, query: &str) -> Result<(Vec<f32>, usize)> {
+        const PREFIX: &str = "query: ";
+        let text = format!("{PREFIX}{query}");
+        if self.token_count(&text)? <= 512 { return Ok((self.embed_query(text)?, query.len())); }
+        let encoding = self.model.tokenizer.encode(text.as_str(), false).map_err(|e| Error::Internal(e.to_string()))?;
+        let offsets = encoding.get_offsets();
+        // Two positions are reserved for the special tokens the model adds.
+        let mut keep = offsets.len().min(510);
+        loop {
+            let mut end = offsets.get(keep.saturating_sub(1)).map_or(PREFIX.len(), |offset| offset.1).clamp(PREFIX.len(), text.len());
+            while !text.is_char_boundary(end) { end -= 1; }
+            let prefix = &text[..end];
+            if self.token_count(prefix)? <= 512 || keep <= 1 { return Ok((self.embed_query(prefix.to_owned())?, end - PREFIX.len())); }
+            keep -= 8.min(keep - 1);
+        }
+    }
+
+    fn embed_query(&mut self, text: String) -> Result<Vec<f32>> {
         let mut embeddings = self.model.embed(vec![text],Some(1)).map_err(|e| Error::Internal(e.to_string()))?;
         let vector = embeddings.pop().ok_or_else(|| Error::Internal("Model returned no query vector".into()))?;
         validate_vector(&vector)?;

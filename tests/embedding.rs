@@ -21,7 +21,12 @@ fn real_model_preserves_long_utf8_body_and_rejects_oversized_queries() {
         covered = covered.max(chunk.end);
     }
     assert_eq!(covered,body.len());
-    assert!(embedder.query(&"数据库连接池耗尽 ".repeat(1000)).is_err());
+    let long = "数据库连接池耗尽 ".repeat(1000);
+    assert!(embedder.query(&long).is_err());
+    let (vector, covered) = embedder.query_prefix(&long).unwrap();
+    assert_eq!(vector.len(), DIMENSIONS);
+    assert!(covered > 0 && covered < long.len() && long.is_char_boundary(covered));
+    assert_eq!(embedder.query_prefix("短查询").unwrap().1, "短查询".len());
     let vector = embedder.query("缓存键为什么要包含租户标识").unwrap();
     assert_eq!(vector.len(),DIMENSIONS);
 }

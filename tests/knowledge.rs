@@ -1,7 +1,8 @@
 //! Regression tests for the unified retrieval and its background index maintenance.
 #![cfg(feature = "server")]
+use std::time::{Duration, Instant};
 use serde_json::Value;
-use zhishu::{embedding, knowledge::{Knowledge, types::RetrieveRequest}, model::*, paths::Paths, store::Store};
+use zhishu::{embedding, engine::Engine, knowledge::{Knowledge, types::RetrieveRequest}, model::*, paths::Paths, protocol::*, store::Store};
 
 fn directory() -> tempfile::TempDir {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-data");
@@ -139,4 +140,89 @@ fn retrieve_identifier_anchor_may_occur_elsewhere_in_the_source() {
     assert!(starts.iter().any(|start| *start > 0), "the answering passage without the identifier is missing: {retrieval}");
     // An identifier that occurs nowhere in the source still excludes it.
     assert!(sources(&fixture.retrieve("pool_size_unknown 应该调多大", 5)).is_empty());
+}
+
+#[test]
+fn unusable_vector_index_degrades_to_full_text_search() {
+    let mut fixture = Fixture::new();
+    let id = fixture.experience("缓存", &[("cache stampede 时使用互斥锁", 0.9)]);
+    let normal = fixture.retrieve("stampede", 5);
+    assert_eq!(normal["degraded"], false);
+    assert!(normal["degraded_reason"].is_null());
+    let Fixture { _dir, paths, store, knowledge } = fixture;
+    drop(knowledge);
+    std::fs::remove_dir_all(paths.root.join("vectors")).unwrap();
+    std::fs::write(paths.root.join("vectors"), b"not a vector index").unwrap();
+    let mut fixture = Fixture { _dir, knowledge: Knowledge::open(&paths).unwrap(), paths, store };
+    let degraded = fixture.retrieve("stampede", 5);
+    assert_eq!(sources(&degraded), vec![id]);
+    assert_eq!(degraded["degraded"], true);
+    assert!(degraded["degraded_reason"].as_str().unwrap().starts_with("vector_index_unavailable"), "{degraded}");
+}
+
+#[test]
+fn missing_model_degrades_retrieve_to_full_text_search() {
+    let dir = directory();
+    let paths = Paths::new(Some(dir.path().to_owned())).unwrap();
+    let id = put(&mut Store::open(&paths.database()).unwrap(), "缓存", &[("cache stampede 时使用互斥锁", 0.9)]);
+    let mut engine = Engine::open(paths).unwrap();
+    let start = Instant::now();
+    while engine.has_pending_work() {
+        assert!(start.elapsed() < Duration::from_secs(60), "indexing did not finish");
+        engine.background();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let retrieve = |engine: &mut Engine, keyword: bool| {
+        let mut request = request("stampede", 5);
+        request.keyword = keyword;
+        match engine.handle(Request::new(Operation::Retrieve { request })).result {
+            Outcome::Ok { data } => data,
+            Outcome::Error { error } => panic!("retrieve failed: {error}"),
+        }
+    };
+    let keyword = retrieve(&mut engine, true);
+    assert_eq!(sources(&keyword), vec![id.clone()]);
+    assert_eq!(keyword["degraded"], false);
+    let degraded = retrieve(&mut engine, false);
+    assert_eq!(sources(&degraded), vec![id]);
+    assert_eq!(degraded["degraded"], true);
+    assert!(degraded["degraded_reason"].as_str().unwrap().starts_with("model_unavailable"), "{degraded}");
+    // The legacy search keeps its contract: semantic modes report the missing model.
+    let search = Request::new(Operation::Search { request: SearchRequest { query: "stampede".into(), mode: SearchMode::Hybrid, limit: 5, filter: Filter::default() } });
+    assert!(matches!(engine.handle(search).result, Outcome::Error { ref error } if error.code == "model_unavailable"));
+}
+
+fn model_directory() -> std::path::PathBuf {
+    std::env::var_os("ZHISHU_MODEL_DIR").map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/validation/model"), Into::into)
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the pinned model in ZHISHU_MODEL_DIR or .local/validation/model"]
+fn long_queries_search_vectors_with_the_model_window_and_full_text_with_everything() {
+    let dir = directory();
+    let paths = Paths::new(Some(dir.path().to_owned())).unwrap();
+    std::os::unix::fs::symlink(model_directory().canonicalize().unwrap(), paths.model()).unwrap();
+    let mut engine = Engine::open(paths).unwrap();
+    let call = |engine: &mut Engine, operation: Operation| engine.handle(Request::new(operation)).result;
+    let id = uuid::Uuid::now_v7().to_string();
+    let input = ExperienceInput { title: "上游连接被重置".into(), body: "upstream 返回 connection reset by peer 时，检查连接池上限和空闲超时，并为重试设置退避。".into(), ..Default::default() };
+    assert!(matches!(call(&mut engine, Operation::Add { id: id.clone(), input }), Outcome::Ok { .. }));
+    let start = Instant::now();
+    while engine.has_pending_work() {
+        assert!(start.elapsed() < Duration::from_secs(60), "indexing did not finish");
+        engine.background();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // A pasted log far beyond the 512-token window; the decisive words are at its end.
+    let query = format!("{}最后一行：upstream connection reset by peer", "WARN worker heartbeat delayed while waiting for scheduler slot\n".repeat(120));
+    let Outcome::Ok { data } = call(&mut engine, Operation::Retrieve { request: request(&query, 5) }) else { panic!("long query failed") };
+    assert_eq!(sources(&data), vec![id]);
+    assert_eq!(data["degraded"], true);
+    assert!(data["degraded_reason"].as_str().unwrap().starts_with("query_truncated"), "{data}");
+    let Outcome::Ok { data } = call(&mut engine, Operation::Retrieve { request: request("upstream connection reset", 5) }) else { panic!("short query failed") };
+    assert_eq!(data["degraded"], false);
+    // The legacy search keeps rejecting queries beyond the model window.
+    let search = Operation::Search { request: SearchRequest { query, mode: SearchMode::Hybrid, limit: 5, filter: Filter::default() } };
+    assert!(matches!(call(&mut engine, search), Outcome::Error { ref error } if error.code == "invalid_input"));
 }

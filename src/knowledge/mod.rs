@@ -54,7 +54,8 @@ impl Knowledge {
     /// Counters from the most recent `retrieve`, for diagnostics and regression tests.
     pub fn last_retrieve_stats(&self) -> RetrieveStats { self.last_retrieve }
 
-    /// Full-text and vector candidates fused by RRF.
+    /// Full-text and vector candidates fused by RRF. If the vector index cannot be opened or
+    /// queried, the full-text results are returned and the response is marked degraded.
     pub fn retrieve(&mut self, request: &RetrieveRequest, vector: Option<&[f32]>) -> Result<Retrieval> {
         request.validate()?;
         let start = Instant::now();
@@ -62,11 +63,16 @@ impl Knowledge {
         let lexical = self.db.lexical(request, 100)?;
         let mut ranks: HashMap<i64, (f64, Option<f64>)> = HashMap::new();
         for (index, id) in lexical.iter().enumerate() { ranks.insert(*id, (1.0 / (61 + index) as f64, None)); }
+        let mut degraded = None;
         if let Some(vector) = vector {
-            for (position, (id, similarity)) in self.semantic(request, vector, &lexical)?.into_iter().enumerate() {
-                let rank = ranks.entry(id).or_insert((0.0, None));
-                rank.0 += 1.0 / (61 + position) as f64;
-                rank.1 = Some(similarity);
+            match self.semantic(request, vector, &lexical) {
+                Ok(semantic) => for (position, (id, similarity)) in semantic.into_iter().enumerate() {
+                    let rank = ranks.entry(id).or_insert((0.0, None));
+                    rank.0 += 1.0 / (61 + position) as f64;
+                    rank.1 = Some(similarity);
+                },
+                Err(Error::Unavailable(reason)) => degraded = Some(format!("vector_index_unavailable: {reason}; results use full-text search only")),
+                Err(error) => return Err(error),
             }
         }
         let mut ranked: Vec<_> = ranks.into_iter().collect();
@@ -97,11 +103,13 @@ impl Knowledge {
             hits.push(evidence);
             if hits.len() >= request.limit { break; }
         }
-        Ok(Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()?,
-            policy: if request.keyword { "chunk-keyword-v1" } else { "chunk-rrf-v1" }.into() })
+        let mut retrieval = Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()?,
+            policy: if request.keyword { "chunk-keyword-v1" } else { "chunk-rrf-v1" }.into(), degraded: false, degraded_reason: None };
+        if let Some(reason) = degraded { retrieval.degrade(reason); }
+        Ok(retrieval)
     }
 
-    /// Vector candidates in similarity order.
+    /// Vector candidates in similarity order. Lance errors are returned as `Unavailable`.
     fn semantic(&mut self, request: &RetrieveRequest, vector: &[f32], lexical: &[i64]) -> Result<Vec<(i64, f64)>> {
         let threshold = crate::embedding::threshold(&request.query);
         let lexical: HashSet<i64> = lexical.iter().copied().collect();
