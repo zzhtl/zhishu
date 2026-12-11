@@ -229,6 +229,7 @@ fn main() -> Result<()> {
     let (mut rerank_step, mut rerank_increment) = (Vec::new(), Vec::new());
     for pass in 0..args.repeat {
         for (index, case) in cases.iter().enumerate() {
+            if index % 20 == 0 { eprintln!("pass {}/{}: query {}/{} after {:.0} s", pass + 1, args.repeat, index + 1, cases.len(), started.elapsed().as_secs_f64()); }
             let mut runs = serde_json::Map::new();
             let mut default_ms = None;
             for &route in &routes {
@@ -267,7 +268,8 @@ fn main() -> Result<()> {
             }
             if pass == 0 {
                 // Kind filters, measured once: positives keep only targets of that kind.
-                for route in routes.iter().copied().filter(|route| !route.is_search()) {
+                // retrieve.rerank is not repeated per kind: a kind filter only narrows its candidates.
+                for route in [Route::RetrieveDefault, Route::RetrieveKeyword] {
                     for kind in ["document", "experience"] {
                         let targets = targets_for(route, case, Some(kind));
                         if targets.is_empty() && case.group() != "negative" { continue; }
@@ -301,7 +303,7 @@ fn main() -> Result<()> {
         for &split in &splits {
             if let Some(groups) = tallies.get(&(route, split)) { value.insert(split.into(), groups.report(route.is_search())); }
         }
-        if !route.is_search() {
+        if matches!(route, Route::RetrieveDefault | Route::RetrieveKeyword) {
             let mut kinds = serde_json::Map::new();
             for kind in ["document", "experience"] {
                 let mut per_split = serde_json::Map::new();
@@ -338,7 +340,7 @@ fn main() -> Result<()> {
             "top1_other_kind":"positive queries whose first hit is of a kind that no expectation has",
             "negatives":"queries without expectations; empty_rate is the share that returned no hits",
             "search_scope":"search covers experiences only: it is scored on experience expectations and negative queries",
-            "kind_filter":"retrieve with kind=document or kind=experience; positives keep only expectations of that kind",
+            "kind_filter":"retrieve.default and retrieve.keyword with kind=document or kind=experience; positives keep only expectations of that kind",
             "rerank":"retrieve.rerank reranks the fused candidates (rerank_candidates) with the cross-encoder, drops those below the gate and keeps limit; retrieve.default never reranks",
             "rerank_calibration":"calibration split only, gate off: each positive query contributes the highest logit among its matching hits (queries without a matching hit are skipped), each negative query its highest logit; the gate is the midpoint between the lowest positive and the highest negative below it, so no calibration positive loses a matching hit; null when no negative is below the lowest positive"},
         "ingest_seconds":ingest_seconds,"elapsed_seconds":started.elapsed().as_secs_f64(),
