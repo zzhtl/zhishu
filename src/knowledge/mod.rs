@@ -20,9 +20,16 @@ pub struct Knowledge {
     maintenance_dirty: usize,
     last_maintenance_ms: i64,
     background_active: bool,
+    /// Index maintenance failed and waits for its next retry; dirty chunks alone are then
+    /// not background work, so an idle daemon may exit.
+    maintenance_backoff: bool,
     pub background_error: Option<String>,
     last_retrieve: RetrieveStats,
 }
+
+/// First retry delay after a failed index maintenance; doubles per failure up to the maximum.
+pub const MAINTENANCE_RETRY_MS: i64 = 60_000;
+pub const MAINTENANCE_RETRY_MAX_MS: i64 = 3_600_000;
 
 /// Work done by one retrieval: vector-index rounds and SQLite chunk lookups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,7 +44,7 @@ impl Knowledge {
         let index_dirty = db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key='knowledge_index_dirty'", [], |row| db::unsigned(row, 0)).optional()?.unwrap_or(0) as usize;
         let last_maintenance_ms = db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key='knowledge_index_maintained_at'", [], |row| row.get(0)).optional()?.unwrap_or_else(now_ms);
         Ok(Self { db, paths: paths.clone(), vectors: None,
-            parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, background_error: None, last_retrieve: RetrieveStats::default() })
+            parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default() })
     }
 
     fn vectors(&mut self) -> Result<&mut Vectors> {
@@ -236,10 +243,12 @@ impl Knowledge {
 
     pub fn background_due(&self) -> bool { Instant::now() >= self.next_background }
 
-    pub fn background_active(&self) -> bool { self.background_active || self.index_dirty > 0 || self.parser.is_some() }
+    pub fn background_active(&self) -> bool { self.background_active || self.maintenance_due() || self.parser.is_some() }
+
+    fn maintenance_due(&self) -> bool { self.index_dirty > 0 && !self.maintenance_backoff }
 
     pub fn has_background_work(&self) -> Result<bool> {
-        if self.index_dirty > 0 || self.db.pending()? > 0 { return Ok(true); }
+        if self.maintenance_due() || self.db.pending()? > 0 { return Ok(true); }
         Ok(self.db.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_versions WHERE state='obsolete') OR EXISTS(SELECT 1 FROM kb_jobs WHERE state='cancelled' AND path!='')
             OR EXISTS(SELECT 1 FROM kb_versions v JOIN kb_chunks c ON c.version_id=v.id WHERE v.state='failed' AND c.indexed=1)", [], |row| row.get(0))?)
     }
@@ -266,21 +275,35 @@ impl Knowledge {
                     self.db.connection.execute("UPDATE metadata SET value=?1 WHERE key='knowledge_index_dirty'", [self.index_dirty.to_string()])?;
                     self.last_maintenance_ms = now_ms();
                     self.db.connection.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_maintained_at',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [self.last_maintenance_ms.to_string()])?;
+                    self.db.connection.execute("DELETE FROM metadata WHERE key IN ('knowledge_index_error','knowledge_index_failures','knowledge_index_retry_at')", [])?;
                     self.set_maintenance("idle")?;
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    self.set_maintenance("failed")?;
-                    self.db.connection.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_error',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [error.to_string()])?;
-                    return Err(error);
+                    // Retry with exponential backoff instead of staying failed (and busy) forever.
+                    let failures = self.metadata_integer("knowledge_index_failures")?.unwrap_or(0).saturating_add(1).max(1);
+                    let delay = MAINTENANCE_RETRY_MS.saturating_mul(1_i64 << (failures - 1).min(20)).min(MAINTENANCE_RETRY_MAX_MS);
+                    let transaction = self.db.connection.transaction()?;
+                    for (key, value) in [("knowledge_index_error", error.to_string()), ("knowledge_index_failures", failures.to_string()),
+                        ("knowledge_index_retry_at", (now_ms() + delay).to_string()), ("knowledge_index_maintenance", "failed".into())] {
+                        transaction.execute("INSERT INTO metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value])?;
+                    }
+                    transaction.commit()?;
+                    self.maintenance_backoff = true;
+                    return Ok(());
                 }
             }
         }
         let maintenance: Option<String> = self.db.connection.query_row("SELECT value FROM metadata WHERE key='knowledge_index_maintenance'", [], |row| row.get(0)).optional()?;
+        let failed = maintenance.as_deref() == Some("failed");
+        // A failure recorded without a retry time (older versions) is retried immediately.
+        let retry_due = failed && self.metadata_integer("knowledge_index_retry_at")?.is_none_or(|at| now_ms() >= at);
+        self.maintenance_backoff = failed && !retry_due;
         let daily = now_ms().saturating_sub(self.last_maintenance_ms) >= 86_400_000 && self.paths.root.join("vectors").exists();
-        if maintenance.as_deref() == Some("queued") || ((self.index_dirty >= 1024 || daily) && maintenance.as_deref() != Some("failed")) {
+        if maintenance.as_deref() == Some("queued") || retry_due || ((self.index_dirty >= 1024 || daily) && !failed) {
             self.vectors()?.start_maintenance();
             self.maintenance_dirty = self.index_dirty;
+            self.maintenance_backoff = false;
             self.set_maintenance("running")?;
             return Ok(());
         }
@@ -404,8 +427,12 @@ impl Knowledge {
         Ok(())
     }
 
+    fn metadata_integer(&self, key: &str) -> Result<Option<i64>> {
+        Ok(self.db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key=?1", [key], |row| row.get(0)).optional()?)
+    }
+
     pub fn optimize(&mut self) -> Result<serde_json::Value> {
-        self.db.connection.execute("DELETE FROM metadata WHERE key='knowledge_index_error'", [])?;
+        self.db.connection.execute("DELETE FROM metadata WHERE key IN ('knowledge_index_error','knowledge_index_retry_at')", [])?;
         let current: Option<String> = self.db.connection.query_row("SELECT value FROM metadata WHERE key='knowledge_index_maintenance'", [], |row| row.get(0)).optional()?;
         if current.as_deref() != Some("running") { self.set_maintenance("queued")?; }
         Ok(serde_json::json!({"queued":true}))
@@ -420,9 +447,13 @@ impl Knowledge {
         let count = |sql| -> Result<i64> { Ok(self.db.connection.query_row(sql, [], |row| row.get(0))?) };
         let maintenance: Option<String> = self.db.connection.query_row("SELECT value FROM metadata WHERE key='knowledge_index_maintenance'", [], |row| row.get(0)).optional()?;
         let maintenance_error: Option<String> = self.db.connection.query_row("SELECT value FROM metadata WHERE key='knowledge_index_error'", [], |row| row.get(0)).optional()?;
+        let failed = maintenance.as_deref() == Some("failed");
+        let retry_at = if failed { self.metadata_integer("knowledge_index_retry_at")? } else { None };
+        let failures = self.metadata_integer("knowledge_index_failures")?.unwrap_or(0);
         Ok(serde_json::json!({"documents":count("SELECT documents FROM kb_stats WHERE id=1")?,
             "indexed_chunks":count("SELECT chunks FROM kb_stats WHERE id=1")?,
             "pending":self.db.pending()?,"failed_jobs":count("SELECT count(*) FROM kb_jobs WHERE state='failed'")?,
-            "background_error":self.background_error.as_ref().or(maintenance_error.as_ref()),"index_dirty_chunks":self.index_dirty,"index_maintenance":maintenance.unwrap_or_else(|| "idle".into()),"retrieval_policy":"chunk-rrf-v1"}))
+            "background_error":self.background_error.as_ref().or(maintenance_error.as_ref()),"index_dirty_chunks":self.index_dirty,"index_maintenance":maintenance.unwrap_or_else(|| "idle".into()),"retrieval_policy":"chunk-rrf-v1",
+            "index_maintenance_error":maintenance_error,"index_maintenance_failures":failures,"index_maintenance_retry_at_ms":retry_at}))
     }
 }

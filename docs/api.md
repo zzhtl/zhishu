@@ -58,7 +58,7 @@ RPC 请求和响应沿用协议版本 1：
 | `delete_conversation` | `id` | 删除确认；运行中的会话须先停止回答 |
 | `settings` | 无 | 模型配置，密钥仅返回 `has_api_key` |
 | `save_settings` | `settings, clear_api_key` | 更新后的脱敏配置 |
-| `index_status` | 无 | 文档/分块数、待处理工作、后台错误、索引维护状态 |
+| `index_status` | 无 | 文档/分块数、待处理工作、后台错误、索引维护状态及维护失败信息 |
 | `optimize_index` | 无 | `queued=true`；实际完成状态另查 |
 
 `retrieve.kind` 为 `document`、`experience` 或空；limit 为 1–50。每条证据含 `source_id/kind/revision/title/project/tags/excerpt/location`、排名值及可用时的向量相似度和人工评分。`location.start/end` 是标准化完整正文的 UTF-8 字节范围，PDF 另有 1 开始的 `page`，Markdown 可以附带 `section`。引用和排序分数不代表内容已验证。
@@ -70,6 +70,8 @@ RPC 请求和响应沿用协议版本 1：
 - `vector_index_unavailable`：向量索引无法打开或查询，本次只使用全文检索。
 
 降级结果仍经过来源、修订和标识符校验，但缺少语义召回，可能漏掉只在含义上相关的资料；需要完整检索时先按原因修复模型或索引。`keyword=true` 本来就不使用向量，不会因此降级。原有 `search` 不降级：超长查询仍返回 `invalid_input`，模型缺失时语义模式仍返回 `model_unavailable`。
+
+`index_status` 的 `index_maintenance` 为 `idle/queued/running/failed`。维护失败后按指数退避自动重试：首次 1 分钟后，每次失败加倍，最长 1 小时；等待重试期间不算后台工作，按需启动的后台进程可以空闲退出。`index_maintenance_error` 是最近一次维护错误，`index_maintenance_failures` 是连续失败次数，`index_maintenance_retry_at_ms` 是下次重试的 UTC 毫秒时间（未处于失败状态时为 `null`）。`optimize_index` 会立即排队重试。维护成功后错误和重试时间清空，失败次数归零。
 
 `document` 每次读取最多 64 KiB 正文，按实际返回的 `next_offset` 继续读取。无需把长文塞进经验条目的 1 MiB 正文限制。
 

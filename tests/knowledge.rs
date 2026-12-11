@@ -260,6 +260,55 @@ fn failed_import_chunks_leave_the_indexes_and_return_on_retry() {
     assert_eq!(sources(&fixture.retrieve("quokka", 5)), vec![source.clone(), source.clone(), source]);
 }
 
+#[cfg(unix)]
+fn set_writable(path: &std::path::Path, writable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    for entry in std::fs::read_dir(path).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() { set_writable(&entry.path(), writable); }
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(if writable { 0o755 } else { 0o555 })).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_index_maintenance_backs_off_and_recovers() {
+    let mut fixture = Fixture::new();
+    // Separate writes create several fragments, so compaction has to write new files.
+    for i in 0..3 { fixture.experience(&format!("条目 {i}"), &[("maintenance passage", 0.5)]); }
+    let vectors = fixture.paths.root.join("vectors");
+    set_writable(&vectors, false);
+    let status = |fixture: &Fixture| fixture.knowledge.statistics().unwrap();
+    let wait_for_failure = |fixture: &mut Fixture, failures: i64| {
+        fixture.tick_until(|f| f.knowledge.statistics().unwrap()["index_maintenance_failures"] == failures);
+        let now = zhishu::model::now_ms();
+        let value = status(fixture);
+        assert_eq!(value["index_maintenance"], "failed");
+        assert!(value["index_maintenance_error"].as_str().is_some_and(|error| !error.is_empty()), "{value}");
+        // Waiting for a retry is not background work: an idle daemon may exit.
+        assert!(!fixture.knowledge.background_active(), "{value}");
+        assert!(!fixture.knowledge.has_background_work().unwrap());
+        value["index_maintenance_retry_at_ms"].as_i64().unwrap() - now
+    };
+    let delay = wait_for_failure(&mut fixture, 1);
+    assert!((55_000..=60_000).contains(&delay), "first retry in {delay} ms");
+    // No retry happens before the retry time.
+    for _ in 0..5 { std::thread::sleep(Duration::from_millis(25)); fixture.knowledge.tick(&fixture.store, None); }
+    assert_eq!(status(&fixture)["index_maintenance"], "failed");
+    let due = "UPDATE metadata SET value='0' WHERE key='knowledge_index_retry_at'";
+    fixture.knowledge.db.connection.execute(due, []).unwrap();
+    let delay = wait_for_failure(&mut fixture, 2);
+    assert!((115_000..=120_000).contains(&delay), "second retry in {delay} ms");
+    set_writable(&vectors, true);
+    fixture.knowledge.db.connection.execute(due, []).unwrap();
+    fixture.tick_until(|f| f.knowledge.statistics().unwrap()["index_maintenance"] == "idle");
+    let value = status(&fixture);
+    assert_eq!(value["index_maintenance_failures"], 0);
+    assert!(value["index_maintenance_error"].is_null() && value["index_maintenance_retry_at_ms"].is_null(), "{value}");
+    assert_eq!(value["index_dirty_chunks"], 0);
+    fixture.tick_until(|f| !f.knowledge.background_active());
+}
+
 fn model_directory() -> std::path::PathBuf {
     std::env::var_os("ZHISHU_MODEL_DIR").map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/validation/model"), Into::into)
 }
