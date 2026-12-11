@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::{error::{Error, Result}, model::{DIMENSIONS, now_ms}};
 use super::types::RetrieveRequest;
 
-/// The IVF index is built once the table holds this many rows; smaller tables are scanned.
-pub const MIN_INDEX_ROWS: usize = 1024;
+/// The IVF index is built once the table holds this many rows. Smaller tables have no vector
+/// index and every query is an exact scan, which stays fast at this size (ADR-006).
+pub const MIN_INDEX_ROWS: usize = 50_000;
 /// The index is retrained when the table has grown to this multiple of its rows at build time.
 pub const REBUILD_GROWTH: usize = 4;
 /// Queries probe 1/8 (12.5 %) of the partitions, within the 10–15 % target, but at least
@@ -17,8 +18,9 @@ pub const NPROBES_DIVISOR: u32 = 8;
 pub const MIN_NPROBES: usize = 16;
 /// Probes of an index built before its parameters were recorded.
 pub const LEGACY_NPROBES: usize = 32;
-/// Self-check: Recall@RECALL_K of the index against an exact scan, for RECALL_SAMPLES
-/// chunks of the table used as queries. Below RECALL_TARGET the index is rebuilt.
+/// Self-check: Recall@RECALL_K of the index against an exact scan, for up to RECALL_SAMPLES
+/// query-like vectors (sampled chunk titles and heading paths embedded as queries). Below
+/// RECALL_TARGET the index is rebuilt.
 pub const RECALL_K: usize = 20;
 pub const RECALL_SAMPLES: usize = 32;
 pub const RECALL_TARGET: f64 = 0.95;
@@ -74,10 +76,15 @@ impl IndexState {
     /// Probes for queries against the current index.
     pub fn nprobes(&self) -> usize { self.build.as_ref().map_or(LEGACY_NPROBES, |build| build.nprobes) }
 
+    /// How queries search the vectors: `ivf` with the recorded build, otherwise `exact`
+    /// (below the index threshold, and above it until the index has been built).
+    pub fn mode(&self) -> &'static str { if self.build.is_some() { "ivf" } else { "exact" } }
+
     /// Why maintenance has to (re)build the index of a table with `rows` rows, if it has to.
-    /// `indexed` tells whether the table has a vector index at all.
-    pub fn rebuild_reason(&self, rows: usize, indexed: bool) -> Option<String> {
-        if rows < MIN_INDEX_ROWS { return None; }
+    /// `indexed` tells whether the table has a vector index at all; tables below `min_rows`
+    /// have none.
+    pub fn rebuild_reason(&self, rows: usize, indexed: bool, min_rows: usize) -> Option<String> {
+        if rows < min_rows { return None; }
         if !indexed { return Some("missing".into()); }
         let Some(build) = &self.build else { return Some("unrecorded".into()) };
         if let Some(reason) = &self.rebuild { return Some(reason.clone()); }
@@ -109,6 +116,9 @@ pub struct Vectors {
     pub created: bool,
     indexed_columns: HashSet<String>,
     nprobes: usize,
+    /// Queries bypass the vector index: the table has no recorded IVF build.
+    exact: bool,
+    min_index_rows: usize,
 }
 
 fn index_error(error: impl std::fmt::Display) -> Error { Error::Unavailable(format!("Vector index: {error}")) }
@@ -126,7 +136,7 @@ impl Vectors {
             }
         }).map_err(index_error)?;
         let indexed_columns = runtime.block_on(table.list_indices()).map_err(index_error)?.into_iter().flat_map(|index| index.columns).collect();
-        Ok(Self { runtime, table, maintenance: None, created, indexed_columns, nprobes: LEGACY_NPROBES })
+        Ok(Self { runtime, table, maintenance: None, created, indexed_columns, nprobes: LEGACY_NPROBES, exact: true, min_index_rows: MIN_INDEX_ROWS })
     }
 
     pub fn upsert(&mut self, rows: &[VectorRow]) -> Result<()> {
@@ -165,8 +175,15 @@ impl Vectors {
         Ok(())
     }
 
-    /// Partitions probed by approximate queries; set from the recorded index build.
-    pub fn set_nprobes(&mut self, nprobes: usize) { self.nprobes = nprobes.max(1); }
+    /// Queries follow the persisted index state: the probes of its IVF build, or an exact
+    /// scan without one.
+    pub fn follow(&mut self, state: &IndexState) {
+        self.nprobes = state.nprobes().max(1);
+        self.exact = state.build.is_none();
+    }
+
+    /// Rows from which maintenance builds an IVF index; MIN_INDEX_ROWS outside tests.
+    pub fn set_min_index_rows(&mut self, rows: usize) { self.min_index_rows = rows.max(1); }
 
     pub fn search(&self, vector: &[f32], request: &RetrieveRequest, limit: usize) -> Result<Vec<(i64, f64)>> {
         self.nearest(vector, request, limit, None)
@@ -191,7 +208,7 @@ impl Vectors {
             let mut query = self.table.query().nearest_to(vector)?.distance_type(DistanceType::Cosine)
                 .nprobes(self.nprobes).limit(limit).select(Select::columns(&["id", "_distance"]));
             if !filters.is_empty() { query = query.only_if(filters.join(" AND ")); }
-            if request.exact || ids.is_some() { query = query.bypass_vector_index(); }
+            if self.exact || request.exact || ids.is_some() { query = query.bypass_vector_index(); }
             query.execute().await?.try_collect::<Vec<_>>().await
         }).map_err(index_error)?;
         let mut hits = Vec::new();
@@ -218,11 +235,12 @@ impl Vectors {
     }
 
     /// Starts compaction, index (re)building and the recall self-check in the background,
-    /// from the persisted `state`. Returns false while a previous run is still active.
-    pub fn start_maintenance(&mut self, state: IndexState) -> bool {
+    /// from the persisted `state`. `queries` are the query-like vectors of the self-check;
+    /// without them an IVF index is not checked. Returns false while a previous run is active.
+    pub fn start_maintenance(&mut self, state: IndexState, queries: Vec<Vec<f32>>) -> bool {
         if self.maintenance.is_some() { return false; }
         let table = self.table.clone();
-        self.maintenance = Some(self.runtime.spawn(maintain(table, state)));
+        self.maintenance = Some(self.runtime.spawn(maintain(table, state, self.min_index_rows, queries)));
         true
     }
 
@@ -234,19 +252,23 @@ impl Vectors {
         }
         let Some(task) = self.maintenance.take() else { return Ok(None) };
         let state = self.runtime.block_on(task).map_err(index_error)?.map_err(index_error)?;
-        self.set_nprobes(state.nprobes());
+        self.follow(&state);
         Ok(Some(Some(state)))
     }
 }
 
-async fn maintain(table: Table, mut state: IndexState) -> std::result::Result<IndexState, lancedb::Error> {
+async fn maintain(table: Table, mut state: IndexState, min_rows: usize, queries: Vec<Vec<f32>>) -> std::result::Result<IndexState, lancedb::Error> {
     let rows = table.count_rows(None).await?;
     let mut rebuilt = false;
     if rows > 0 {
         table.optimize(OptimizeAction::Compact { options: Default::default(), remap_options: None }).await?;
-        let indexes = table.list_indices().await?;
-        let indexed = indexes.iter().any(|index| index.columns.iter().any(|column| column == "vector"));
-        if let Some(reason) = state.rebuild_reason(rows, indexed) {
+        let index = vector_index_name(&table).await?;
+        if rows < min_rows {
+            // Small tables are scanned exactly. An index left from a larger table or built by an
+            // older version is dropped; queries already bypass it without a recorded build.
+            if let Some(name) = &index { table.drop_index(name).await?; }
+            state = IndexState::default();
+        } else if let Some(reason) = state.rebuild_reason(rows, index.is_some(), min_rows) {
             let started = Instant::now();
             // Replaces the previous index in one commit; queries use the old one until then.
             table.create_index(&["vector"], Index::IvfFlat(IvfFlatIndexBuilder::default().distance_type(DistanceType::Cosine)
@@ -266,17 +288,15 @@ async fn maintain(table: Table, mut state: IndexState) -> std::result::Result<In
             build.nprobes = build.nprobes.max(nprobes_for(partitions)).min(partitions as usize);
             state.check = None;
         }
-        let now = now_ms();
-        let due = (indexed || rebuilt) && state.check_due(rows, now);
-        if let Some(build) = state.build.as_mut() && due {
-            let seed = (now as u64) ^ (rows as u64).rotate_left(32);
-            let mut measured = sampled_recall(&table, build.nprobes, seed).await?;
+        let due = state.check_due(rows, now_ms());
+        if let Some(build) = state.build.as_mut() && due && !queries.is_empty() {
+            let mut measured = sampled_recall(&table, &queries, build.nprobes).await?;
             if rebuilt {
                 // A new index that misses the target probes more partitions rather than being
                 // rebuilt again; probing every partition is an exact search.
                 while measured.is_some_and(|(recall, _)| recall < RECALL_TARGET) && build.nprobes < build.partitions as usize {
                     build.nprobes = (build.nprobes * 2).min(build.partitions as usize);
-                    measured = sampled_recall(&table, build.nprobes, seed).await?;
+                    measured = sampled_recall(&table, &queries, build.nprobes).await?;
                 }
             }
             if let Some((recall, samples)) = measured {
@@ -289,55 +309,32 @@ async fn maintain(table: Table, mut state: IndexState) -> std::result::Result<In
     Ok(state)
 }
 
-/// Recall@RECALL_K of approximate search with `nprobes` against an exact scan, using up to
-/// RECALL_SAMPLES rows of the table as queries (each query's own row is not counted).
-/// None when the table is too small to measure.
-async fn sampled_recall(table: &Table, nprobes: usize, seed: u64) -> std::result::Result<Option<(f64, usize)>, lancedb::Error> {
-    let ids = column_ids(table.query().select(Select::columns(&["id"])).execute().await?.try_collect::<Vec<_>>().await?)?;
-    if ids.len() <= RECALL_K { return Ok(None); }
-    let mut sample = Vec::with_capacity(RECALL_SAMPLES);
-    let mut state = seed;
-    while sample.len() < RECALL_SAMPLES.min(ids.len()) {
-        // splitmix64: a deterministic sample for a given seed, without a random crate.
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut value = state;
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        let id = ids[((value ^ (value >> 31)) % ids.len() as u64) as usize];
-        if !sample.contains(&id) { sample.push(id); }
-    }
-    let filter = format!("id IN ({})", sample.iter().map(ToString::to_string).collect::<Vec<_>>().join(","));
-    let batches = table.query().only_if(filter).select(Select::columns(&["id", "vector"])).execute().await?.try_collect::<Vec<_>>().await?;
-    let mut queries = Vec::new();
-    for batch in &batches {
-        let ids = batch.column_by_name("id").and_then(|column| column.as_any().downcast_ref::<Int64Array>());
-        let vectors = batch.column_by_name("vector").and_then(|column| column.as_any().downcast_ref::<FixedSizeListArray>());
-        let (Some(ids), Some(vectors)) = (ids, vectors) else { return Err(lancedb::Error::Runtime { message: "Vector table lacks id or vector columns".into() }) };
-        for row in 0..batch.num_rows() {
-            if ids.is_null(row) || vectors.is_null(row) { continue; }
-            let values = vectors.value(row);
-            let Some(values) = values.as_any().downcast_ref::<Float32Array>() else { continue };
-            queries.push((ids.value(row), values.values().to_vec()));
-        }
-    }
+/// Recall@RECALL_K of approximate search with `nprobes` against an exact scan, for each of the
+/// query vectors. Self-similar chunk vectors would overstate it: a chunk lies inside its own
+/// partition, while questions fall between topics. None when nothing could be measured.
+async fn sampled_recall(table: &Table, queries: &[Vec<f32>], nprobes: usize) -> std::result::Result<Option<(f64, usize)>, lancedb::Error> {
     let (mut found, mut expected) = (0, 0);
-    for (id, vector) in &queries {
+    for vector in queries {
         let neighbours = |exact: bool| {
             let table = table.clone();
-            let vector = vector.clone();
             async move {
                 let mut query = table.query().nearest_to(vector.as_slice())?.distance_type(DistanceType::Cosine).nprobes(nprobes)
-                    .limit(RECALL_K + 1).select(Select::columns(&["id"]));
+                    .limit(RECALL_K).select(Select::columns(&["id"]));
                 if exact { query = query.bypass_vector_index(); }
                 column_ids(query.execute().await?.try_collect::<Vec<_>>().await?)
             }
         };
-        let exact: Vec<i64> = neighbours(true).await?.into_iter().filter(|other| other != id).take(RECALL_K).collect();
-        let approximate: HashSet<i64> = neighbours(false).await?.into_iter().filter(|other| other != id).take(RECALL_K).collect();
+        let exact = neighbours(true).await?;
+        let approximate: HashSet<i64> = neighbours(false).await?.into_iter().collect();
         expected += exact.len();
-        found += exact.iter().filter(|other| approximate.contains(other)).count();
+        found += exact.iter().filter(|id| approximate.contains(id)).count();
     }
     Ok((expected > 0).then(|| (found as f64 / expected as f64, queries.len())))
+}
+
+/// Name of the table's vector index, if it has one.
+async fn vector_index_name(table: &Table) -> std::result::Result<Option<String>, lancedb::Error> {
+    Ok(table.list_indices().await?.into_iter().find(|index| index.columns.iter().any(|column| column == "vector")).map(|index| index.name))
 }
 
 /// Partitions of the vector index, from Lance's index statistics; None without an index.
@@ -399,26 +396,45 @@ mod tests {
     /// Rows `ids` of a synthetic corpus: with `clusters`, each vector is one of that many
     /// topic centres plus noise (like embeddings of related passages); with 0 the vectors are
     /// uniformly random, the hardest case for an IVF index.
-    fn rows(ids: std::ops::Range<i64>, clusters: u64) -> Vec<VectorRow> {
-        let mut centres = 7u64;
-        let centres: Vec<Vec<f32>> = (0..clusters).map(|_| normalized(random_vector(&mut centres))).collect();
+    fn rows(ids: std::ops::Range<i64>, clusters: u64) -> Vec<VectorRow> { rows_with(ids, clusters, 0.04) }
+
+    fn centres(clusters: u64) -> Vec<Vec<f32>> {
+        let mut state = 7u64;
+        (0..clusters).map(|_| normalized(random_vector(&mut state))).collect()
+    }
+
+    /// Like `rows`, with `noise` times a uniform vector added to the centre.
+    fn rows_with(ids: std::ops::Range<i64>, clusters: u64, noise: f32) -> Vec<VectorRow> {
+        let centres = centres(clusters);
         ids.map(|id| {
             let mut state = id as u64 ^ 0x5eed;
-            let noise = random_vector(&mut state);
+            let offset = random_vector(&mut state);
             let vector = match centres.get((splitmix(&mut state) % clusters.max(1)) as usize) {
-                Some(centre) => centre.iter().zip(&noise).map(|(centre, noise)| centre + 0.04 * noise).collect(),
-                None => noise,
+                Some(centre) => centre.iter().zip(&offset).map(|(centre, offset)| centre + noise * offset).collect(),
+                None => offset,
             };
             VectorRow { id, source_id: format!("s{id}"), kind: "document".into(), project: String::new(), tags: Vec::new(), vector: normalized(vector) }
         }).collect()
     }
 
-    fn run(vectors: &mut Vectors, state: IndexState) -> IndexState {
-        assert!(vectors.start_maintenance(state));
+    /// Query vectors that resemble passages of the corpus: rows that are not in the table.
+    fn passage_queries(clusters: u64) -> Vec<Vec<f32>> { rows(1_000_000..1_000_032, clusters).into_iter().map(|row| row.vector).collect() }
+
+    /// Questions lie far from every passage: their nearest passages are only a little closer
+    /// than the rest, so the passages' own variation rather than their topic decides them, and
+    /// they are spread over many partitions. Random directions have that property.
+    fn question_queries() -> Vec<Vec<f32>> {
+        let mut state = 99u64;
+        (0..32).map(|_| normalized(random_vector(&mut state))).collect()
+    }
+
+    fn run(vectors: &mut Vectors, state: IndexState, queries: &[Vec<f32>]) -> IndexState {
+        assert!(vectors.start_maintenance(state, queries.to_vec()));
         let start = Instant::now();
         loop {
             if let Some(Some(state)) = vectors.poll_maintenance().unwrap() {
                 assert_eq!(vectors.nprobes, state.nprobes(), "queries probe what the build recorded");
+                assert_eq!(vectors.exact, state.mode() == "exact");
                 return state;
             }
             assert!(start.elapsed() < Duration::from_secs(600), "maintenance did not finish");
@@ -432,8 +448,21 @@ mod tests {
         tempfile::tempdir_in(root).unwrap()
     }
 
+    /// Vectors that build their IVF index from 1024 rows, so tests stay small.
+    fn open(dir: &Path) -> Vectors {
+        let mut vectors = Vectors::open(dir).unwrap();
+        vectors.set_min_index_rows(1024);
+        vectors
+    }
+
+    fn indexed(vectors: &Vectors) -> bool { vectors.runtime.block_on(vector_index_name(&vectors.table)).unwrap().is_some() }
+
     fn build(rows: usize, partitions: u32) -> IndexBuild {
         IndexBuild { reason: "growth".into(), rows, partitions, nprobes: nprobes_for(partitions), built_at_ms: 0, duration_ms: 0 }
+    }
+
+    fn request(exact: bool) -> RetrieveRequest {
+        RetrieveRequest { query: String::new(), filter: Default::default(), kind: None, limit: 5, keyword: false, exact, context: 0, rerank: None }
     }
 
     #[test]
@@ -451,29 +480,101 @@ mod tests {
     #[test]
     fn rebuild_reasons() {
         let recorded = IndexState { build: Some(build(2048, 46)), check: None, rebuild: None };
-        assert_eq!(IndexState::default().rebuild_reason(MIN_INDEX_ROWS - 1, false), None, "small tables are scanned");
-        assert_eq!(IndexState::default().rebuild_reason(MIN_INDEX_ROWS, false).as_deref(), Some("missing"));
-        assert_eq!(IndexState::default().rebuild_reason(5000, true).as_deref(), Some("unrecorded"));
-        assert_eq!(recorded.rebuild_reason(2048 * 4 - 1, true), None);
-        assert_eq!(recorded.rebuild_reason(2048 * 4, true).as_deref(), Some("growth"));
-        assert_eq!(recorded.rebuild_reason(2048, false).as_deref(), Some("missing"), "a deleted index is rebuilt");
+        assert_eq!((IndexState::default().mode(), recorded.mode()), ("exact", "ivf"));
+        assert_eq!(IndexState::default().rebuild_reason(MIN_INDEX_ROWS - 1, false, MIN_INDEX_ROWS), None, "small tables are scanned");
+        assert_eq!(IndexState::default().rebuild_reason(8069, true, MIN_INDEX_ROWS), None, "an old index of a small table is not rebuilt");
+        assert_eq!(IndexState::default().rebuild_reason(MIN_INDEX_ROWS, false, MIN_INDEX_ROWS).as_deref(), Some("missing"));
+        assert_eq!(IndexState::default().rebuild_reason(1024, false, 1024).as_deref(), Some("missing"));
+        assert_eq!(IndexState::default().rebuild_reason(5000, true, 1024).as_deref(), Some("unrecorded"));
+        assert_eq!(recorded.rebuild_reason(2048 * 4 - 1, true, 1024), None);
+        assert_eq!(recorded.rebuild_reason(2048 * 4, true, 1024).as_deref(), Some("growth"));
+        assert_eq!(recorded.rebuild_reason(2048, false, 1024).as_deref(), Some("missing"), "a deleted index is rebuilt");
         let flagged = IndexState { rebuild: Some("recall".into()), ..recorded.clone() };
-        assert_eq!(flagged.rebuild_reason(2048, true).as_deref(), Some("recall"));
+        assert_eq!(flagged.rebuild_reason(2048, true, 1024).as_deref(), Some("recall"));
         // 100 000 rows had 317 partitions; 20 000 rows need 142, so most partitions are sparse.
         let shrunk = IndexState { build: Some(build(100_000, 317)), ..Default::default() };
-        assert_eq!(shrunk.rebuild_reason(20_000, true).as_deref(), Some("shrink"));
-        assert_eq!(shrunk.rebuild_reason(30_000, true), None);
-        assert_eq!(shrunk.rebuild_reason(1000, true), None, "below the index threshold again");
+        assert_eq!(shrunk.rebuild_reason(20_000, true, 1024).as_deref(), Some("shrink"));
+        assert_eq!(shrunk.rebuild_reason(30_000, true, 1024), None);
+        assert_eq!(shrunk.rebuild_reason(30_000, true, MIN_INDEX_ROWS), None, "below the index threshold again");
     }
 
     fn reason(state: &IndexState) -> &str { state.build.as_ref().map_or("", |build| build.reason.as_str()) }
 
     #[test]
-    fn index_is_retrained_when_the_table_grows_fourfold() {
+    fn small_tables_are_scanned_exactly_and_get_an_index_at_the_threshold() {
         let dir = directory();
         let mut vectors = Vectors::open(dir.path()).unwrap();
+        vectors.set_min_index_rows(2048);
+        vectors.upsert(&rows(0..1500, 32)).unwrap();
+        // An index built by an older version (or for a larger table) is dropped below the
+        // threshold, and queries scan every row: the same results as an exact request.
+        vectors.runtime.block_on(vectors.table.create_index(&["vector"], Index::IvfFlat(IvfFlatIndexBuilder::default()
+            .distance_type(DistanceType::Cosine).num_partitions(8))).execute()).unwrap();
+        let small = run(&mut vectors, IndexState::default(), &passage_queries(32));
+        assert_eq!((small.clone(), small.mode()), (IndexState::default(), "exact"));
+        assert!(!indexed(&vectors));
+        let probe = rows(17..18, 32).remove(0).vector;
+        let found = vectors.search(&probe, &request(false), 1500).unwrap();
+        assert_eq!(found.len(), 1500, "every row is reached");
+        assert_eq!(found, vectors.search(&probe, &request(true), 1500).unwrap());
+
+        // At the threshold maintenance builds the index and checks it with the query vectors.
+        vectors.upsert(&rows(1500..2048, 32)).unwrap();
+        let large = run(&mut vectors, small, &passage_queries(32));
+        let built = large.build.clone().unwrap();
+        assert_eq!((large.mode(), built.reason.as_str(), built.rows), ("ivf", "missing", 2048));
+        assert!(indexed(&vectors));
+        let check = large.check.clone().unwrap();
+        assert_eq!((check.samples, check.rows), (32, 2048));
+        assert!(vectors.search(&probe, &request(false), 2048).unwrap().len() < 2048, "probes reach part of the rows");
+
+        // Deletions below the threshold drop the index again.
+        vectors.delete(&(1000..2048).collect::<Vec<_>>()).unwrap();
+        let shrunk = run(&mut vectors, large, &passage_queries(32));
+        assert_eq!((shrunk.clone(), shrunk.mode()), (IndexState::default(), "exact"));
+        assert!(!indexed(&vectors));
+        assert_eq!(vectors.search(&probe, &request(false), 2048).unwrap().len(), 1000);
+    }
+
+    #[test]
+    fn the_recall_check_measures_question_like_queries() {
+        // Loose topics: a passage's nearest passages share its topic, and so its partition,
+        // while a question about several topics has neighbours in many partitions.
+        let dir = directory();
+        let mut vectors = open(dir.path());
+        vectors.upsert(&rows_with(0..2048, 32, 0.15)).unwrap();
+        let passages = run(&mut vectors, IndexState::default(), &passage_queries(32));
+        let build = passages.build.clone().unwrap();
+        let check = passages.check.clone().unwrap();
+        assert!(check.recall_at_20 >= RECALL_TARGET && check.nprobes == nprobes_for(build.partitions), "{passages:?}");
+
+        // The same corpus checked with questions: the default probes miss the target, so the
+        // rebuilt index probes more partitions until it is reached.
+        let questions = question_queries();
+        let narrow = sampled_recall_now(&vectors, &questions, check.nprobes);
+        assert!(narrow < RECALL_TARGET, "questions at {} probes: {narrow}", check.nprobes);
+        let flagged = IndexState { rebuild: Some("recall".into()), ..passages };
+        let rebuilt = run(&mut vectors, flagged, &questions);
+        let (build, check) = (rebuilt.build.clone().unwrap(), rebuilt.check.clone().unwrap());
+        assert_eq!((build.reason.as_str(), check.samples), ("recall", 32));
+        assert!(check.recall_at_20 >= RECALL_TARGET && check.nprobes > nprobes_for(build.partitions) && check.nprobes == build.nprobes, "{rebuilt:?}");
+
+        // Without query vectors (no model) the index is built but not checked.
+        let unchecked = run(&mut vectors, IndexState { rebuild: Some("recall".into()), ..rebuilt }, &[]);
+        assert!(unchecked.build.is_some() && unchecked.check.is_none(), "{unchecked:?}");
+    }
+
+    fn sampled_recall_now(vectors: &Vectors, queries: &[Vec<f32>], nprobes: usize) -> f64 {
+        vectors.runtime.block_on(sampled_recall(&vectors.table, queries, nprobes)).unwrap().unwrap().0
+    }
+
+    #[test]
+    fn index_is_retrained_when_the_table_grows_fourfold() {
+        let dir = directory();
+        let mut vectors = open(dir.path());
+        let queries = passage_queries(32);
         vectors.upsert(&rows(0..1024, 32)).unwrap();
-        let first = run(&mut vectors, IndexState::default());
+        let first = run(&mut vectors, IndexState::default(), &queries);
         let built = first.build.clone().unwrap();
         assert_eq!((built.reason.as_str(), built.rows, built.nprobes), ("missing", 1024, 16));
         // Lance may join a few sparse partitions of the 32 it trained, never most of them.
@@ -486,7 +587,7 @@ mod tests {
         // outgrow the target), and the self-check, due because the table grew by more than a
         // tenth, still passes without retraining.
         vectors.upsert(&rows(1024..3072, 32)).unwrap();
-        let grown = run(&mut vectors, first.clone());
+        let grown = run(&mut vectors, first.clone(), &queries);
         let (before, after) = (first.build.as_ref().unwrap(), grown.build.as_ref().unwrap());
         assert_eq!((after.reason.as_str(), after.rows, after.built_at_ms), ("missing", 1024, before.built_at_ms), "not rebuilt");
         assert!(after.partitions >= before.partitions && after.nprobes >= nprobes_for(after.partitions), "{after:?}");
@@ -496,7 +597,7 @@ mod tests {
         assert_eq!(grown.rebuild, None);
 
         vectors.upsert(&rows(3072..4096, 32)).unwrap();
-        let retrained = run(&mut vectors, grown.clone());
+        let retrained = run(&mut vectors, grown.clone(), &queries);
         let built = retrained.build.clone().unwrap();
         assert_eq!((built.reason.as_str(), built.rows), ("growth", 4096));
         assert!((48..=64).contains(&built.partitions), "{built:?}");
@@ -504,21 +605,21 @@ mod tests {
         assert!(retrained.check.as_ref().unwrap().recall_at_20 >= RECALL_TARGET);
 
         // Nothing changed: no rebuild and no new check.
-        assert_eq!(run(&mut vectors, retrained.clone()), retrained);
-        let request = RetrieveRequest { query: String::new(), filter: Default::default(), kind: None, limit: 5, keyword: false, exact: false, context: 0, rerank: None };
+        assert_eq!(run(&mut vectors, retrained.clone(), &queries), retrained);
         let probe = rows(17..18, 32).remove(0).vector;
-        assert_eq!(vectors.search(&probe, &request, 1).unwrap()[0].0, 17);
+        assert_eq!(vectors.search(&probe, &request(false), 1).unwrap()[0].0, 17);
         // The probes cover a fraction of the partitions, so a query reads a fraction of the rows.
-        let reached = vectors.search(&probe, &request, 4096).unwrap().len();
+        let reached = vectors.search(&probe, &request(false), 4096).unwrap().len();
         assert!(reached < 4096 / 2, "{reached} rows reached with {} of {} partitions", built.nprobes, built.partitions);
     }
 
     #[test]
     fn low_recall_flags_a_rebuild_that_probes_more_partitions() {
         let dir = directory();
-        let mut vectors = Vectors::open(dir.path()).unwrap();
+        let mut vectors = open(dir.path());
+        let queries = passage_queries(0);
         vectors.upsert(&rows(0..2048, 0)).unwrap();
-        let first = run(&mut vectors, IndexState::default());
+        let first = run(&mut vectors, IndexState::default(), &queries);
         assert_eq!(reason(&first), "missing");
         assert!(first.check.as_ref().unwrap().recall_at_20 >= RECALL_TARGET, "{first:?}");
 
@@ -527,14 +628,14 @@ mod tests {
         let mut narrow = first.clone();
         narrow.build.as_mut().unwrap().nprobes = 1;
         narrow.check = None;
-        let checked = run(&mut vectors, narrow.clone());
+        let checked = run(&mut vectors, narrow.clone(), &queries);
         assert_eq!(checked.build, narrow.build, "not rebuilt");
         let check = checked.check.clone().unwrap();
         assert!(check.recall_at_20 < RECALL_TARGET && check.nprobes == 1, "{check:?}");
         assert_eq!(checked.rebuild.as_deref(), Some("recall"));
 
         // The next run rebuilds and probes enough partitions to reach the target again.
-        let rebuilt = run(&mut vectors, checked);
+        let rebuilt = run(&mut vectors, checked, &queries);
         assert_eq!((reason(&rebuilt), rebuilt.rebuild.as_deref()), ("recall", None));
         let build = rebuilt.build.unwrap();
         let check = rebuilt.check.unwrap();
@@ -544,14 +645,14 @@ mod tests {
     #[test]
     fn an_index_built_without_records_is_rebuilt_once() {
         let dir = directory();
-        let mut vectors = Vectors::open(dir.path()).unwrap();
+        let mut vectors = open(dir.path());
         vectors.upsert(&rows(0..1100, 16)).unwrap();
         vectors.runtime.block_on(vectors.table.create_index(&["vector"], Index::IvfFlat(IvfFlatIndexBuilder::default()
             .distance_type(DistanceType::Cosine).num_partitions(8))).execute()).unwrap();
-        let first = run(&mut vectors, IndexState::default());
+        let first = run(&mut vectors, IndexState::default(), &passage_queries(16));
         assert_eq!(reason(&first), "unrecorded");
         let partitions = first.build.as_ref().unwrap().partitions;
         assert!((24..=34).contains(&partitions), "{first:?}");
-        assert_eq!(run(&mut vectors, first.clone()).build, first.build);
+        assert_eq!(run(&mut vectors, first.clone(), &passage_queries(16)).build, first.build);
     }
 }

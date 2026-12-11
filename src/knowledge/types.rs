@@ -201,6 +201,11 @@ pub struct ContextPage {
 /// `vector_index` in `index_status`. Build parameters are null until the IVF index exists.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VectorIndexStatus {
+    /// How queries search the vectors: `exact` (a scan of every row, below `index_min_rows`
+    /// and until the index is built) or `ivf` (the index with `nprobes` probes).
+    pub mode: String,
+    /// Rows from which the IVF index is built.
+    pub index_min_rows: usize,
     pub rows_at_build: Option<usize>,
     pub partitions: Option<u32>,
     pub nprobes: Option<usize>,
@@ -209,7 +214,8 @@ pub struct VectorIndexStatus {
     pub last_build_ms: Option<i64>,
     /// Why it was last built: missing, unrecorded, growth, shrink or recall.
     pub last_build_reason: Option<String>,
-    /// Share of the exact 20 nearest neighbours that the index returned for sampled chunks.
+    /// Share of the exact 20 nearest neighbours that the index returned for query-like
+    /// vectors (sampled heading paths and titles embedded as queries).
     pub sampled_recall_at_20: Option<f64>,
     pub build_duration_ms: Option<u64>,
     pub recall_checked_at_ms: Option<i64>,

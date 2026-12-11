@@ -70,6 +70,10 @@ required-features = ["desktop"]
 name = "evaluate_retrieve"
 required-features = ["server"]
 
+[[example]]
+name = "vector_scan"
+required-features = ["server"]
+
 [profile.release]
 lto = "thin"
 strip = "debuginfo"

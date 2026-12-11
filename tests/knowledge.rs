@@ -444,7 +444,8 @@ fn index_status_reports_the_vector_index_and_old_indexes_are_recorded_once() {
     let status = fixture.knowledge.statistics().unwrap();
     let index = &status["vector_index"];
     assert_eq!(index["rows_now"], 2, "{status}");
-    // Below 1024 rows the table is scanned: no build, no recall check, nothing due.
+    // Below 50 000 rows the table is scanned: no build, no recall check, nothing due.
+    assert_eq!((index["mode"].as_str(), index["index_min_rows"].as_u64()), (Some("exact"), Some(50_000)), "{status}");
     for field in ["rows_at_build", "partitions", "nprobes", "last_build_ms", "last_build_reason", "sampled_recall_at_20", "rebuild_pending"] {
         assert!(index[field].is_null(), "{field}: {status}");
     }
@@ -461,6 +462,29 @@ fn index_status_reports_the_vector_index_and_old_indexes_are_recorded_once() {
     fixture.tick_until(|f| !f.knowledge.background_active());
     assert!(!fixture.knowledge.has_background_work().unwrap());
     assert_eq!(sources(&fixture.retrieve("vector index status", 5))[0], id);
+}
+
+#[test]
+fn queries_scan_exactly_until_the_table_reaches_the_index_threshold() {
+    let mut fixture = Fixture::new();
+    fixture.knowledge.set_min_index_rows(256);
+    let target = fixture.experience("阈值", &[("threshold target passage", 0.9)]);
+    for i in 0..26 {
+        let texts: Vec<String> = (0..10).map(|j| format!("filler passage f{i}x{j}")).collect();
+        let passages: Vec<(&str, f32)> = texts.iter().map(|text| (text.as_str(), 0.3)).collect();
+        fixture.experience(&format!("filler {i}"), &passages);
+    }
+    let mode = |fixture: &Fixture| fixture.knowledge.statistics().unwrap()["vector_index"]["mode"].as_str().unwrap().to_owned();
+    assert_eq!(mode(&fixture), "exact");
+    assert_eq!(sources(&fixture.retrieve("threshold target", 5))[0], target);
+    // Maintenance builds the index once the table has 256 rows. Without the embedding model
+    // there are no question-like vectors, so the build has no recall check yet.
+    fixture.tick_until(|f| mode(f) == "ivf" && f.knowledge.statistics().unwrap()["index_maintenance"] == "idle");
+    let status = fixture.knowledge.statistics().unwrap();
+    let index = &status["vector_index"];
+    assert_eq!((index["rows_at_build"].as_u64(), index["last_build_reason"].as_str()), (Some(261), Some("missing")), "{status}");
+    assert!(index["sampled_recall_at_20"].is_null() && index["rebuild_pending"].is_null(), "{status}");
+    assert_eq!(sources(&fixture.retrieve("threshold target", 5))[0], target);
 }
 
 fn model_directory() -> std::path::PathBuf {

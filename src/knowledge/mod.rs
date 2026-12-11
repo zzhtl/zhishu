@@ -9,7 +9,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::{embedding::Embedder, error::{Error, Result}, model::{Experience, now_ms}, paths::Paths, store::Store};
 use db::KnowledgeDb;
 use types::*;
-use vectors::{IndexState, VectorRow, Vectors};
+use vectors::{IndexState, MIN_INDEX_ROWS, RECALL_SAMPLES, VectorRow, Vectors};
 
 pub struct Knowledge {
     pub db: KnowledgeDb,
@@ -30,6 +30,11 @@ pub struct Knowledge {
     /// Embeddings wait for the next prefix policy but the last background step ran without
     /// the model; the rebuild then does not keep the daemon busy.
     vector_waiting: bool,
+    /// Rows from which the vectors get an IVF index; MIN_INDEX_ROWS outside tests.
+    min_index_rows: usize,
+    /// Maintenance of an IVF-sized table waits one tick for the model, which embeds the
+    /// query-like vectors of its recall self-check.
+    recall_waiting: bool,
 }
 
 /// Admission rules of `retrieve`. Every value is reproduced from the calibration split of
@@ -110,7 +115,8 @@ impl Knowledge {
             db.connection.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_maintenance','queued') ON CONFLICT(key) DO UPDATE SET value='queued' WHERE value NOT IN ('running','failed')", [])?;
         }
         Ok(Self { db, paths: paths.clone(), vectors: None,
-            parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default(), gate: GATE, vector_waiting: false })
+            parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default(), gate: GATE, vector_waiting: false,
+            min_index_rows: MIN_INDEX_ROWS, recall_waiting: false })
     }
 
     fn vectors(&mut self) -> Result<&mut Vectors> {
@@ -120,7 +126,8 @@ impl Knowledge {
                 self.db.connection.execute("UPDATE kb_chunks SET indexed=0 WHERE version_id IN (SELECT id FROM kb_versions WHERE state='ready')", [])?;
                 self.save_index_state(&IndexState::default())?;
             }
-            vectors.set_nprobes(self.index_state()?.nprobes());
+            vectors.follow(&self.index_state()?);
+            vectors.set_min_index_rows(self.min_index_rows);
             self.vectors = Some(vectors);
         }
         self.vectors.as_mut().ok_or_else(|| Error::Internal("Vector index was not initialized".into()))
@@ -138,6 +145,13 @@ impl Knowledge {
 
     /// Counters from the most recent `retrieve`, for diagnostics and regression tests.
     pub fn last_retrieve_stats(&self) -> RetrieveStats { self.last_retrieve }
+
+    /// Rows from which the vectors get an IVF index instead of exact scans; tests lower it.
+    #[doc(hidden)]
+    pub fn set_min_index_rows(&mut self, rows: usize) {
+        self.min_index_rows = rows.max(1);
+        if let Some(vectors) = self.vectors.as_mut() { vectors.set_min_index_rows(self.min_index_rows); }
+    }
 
     /// Replaces the admission rules; only calibration runs use other rules than `GATE`.
     #[doc(hidden)]
@@ -411,7 +425,7 @@ impl Knowledge {
     /// policy ask for it only when the model is installed; otherwise they wait.
     pub fn needs_model(&self) -> Result<bool> {
         Ok(self.db.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_jobs WHERE state IN ('queued','parsing','embedding'))", [], |row| row.get(0))?
-            || (self.db.vector_rebuild_pending()? > 0 && crate::embedding::model_present(&self.paths.model())))
+            || ((self.recall_waiting || self.db.vector_rebuild_pending()? > 0) && crate::embedding::model_present(&self.paths.model())))
     }
 
     pub fn background_due(&self) -> bool { Instant::now() >= self.next_background }
@@ -478,7 +492,13 @@ impl Knowledge {
         let daily = now_ms().saturating_sub(self.last_maintenance_ms) >= 86_400_000 && self.paths.root.join("vectors").exists();
         if maintenance.as_deref() == Some("queued") || retry_due || ((self.index_dirty >= 1024 || daily) && !failed) {
             let state = self.index_state()?;
-            self.vectors()?.start_maintenance(state);
+            // An IVF index is checked with questions embedded by the model; the engine loads it
+            // for the next tick when it is installed but not loaded yet.
+            let queries = if self.indexed_rows()? < self.min_index_rows { Vec::new() }
+                else if let Some(model) = model { self.recall_waiting = false; self.recall_queries(model)? }
+                else if !self.recall_waiting && crate::embedding::model_present(&self.paths.model()) { self.recall_waiting = true; return Ok(()); }
+                else { self.recall_waiting = false; Vec::new() };
+            self.vectors()?.start_maintenance(state, queries);
             self.maintenance_dirty = self.index_dirty;
             self.maintenance_backoff = false;
             self.set_maintenance("running")?;
@@ -684,16 +704,45 @@ impl Knowledge {
             "vector_index":self.vector_index_status()?}))
     }
 
+    /// Rows of the vector table: every indexed chunk is one.
+    fn indexed_rows(&self) -> Result<usize> {
+        Ok(self.db.connection.query_row("SELECT count(*) FROM kb_chunks WHERE indexed=1", [], |row| db::unsigned(row, 0))? as usize)
+    }
+
+    /// Query-like vectors for the recall self-check of an IVF index: the heading paths (or
+    /// titles) of sampled current chunks, embedded with the query prefix as questions are.
+    /// Chunk vectors would overstate recall, because a chunk lies inside its own partition.
+    fn recall_queries(&self, model: &mut Embedder) -> Result<Vec<Vec<f32>>> {
+        let ids: Vec<i64> = self.db.connection.prepare("SELECT id FROM kb_chunks WHERE indexed=1 ORDER BY random() LIMIT ?1")?
+            .query_map([(RECALL_SAMPLES * 4) as i64], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let chunks = self.db.chunks(&ids, false)?;
+        let mut texts: Vec<String> = Vec::new();
+        for (chunk, _) in ids.iter().filter_map(|id| chunks.get(id)).filter(|(_, current)| *current) {
+            let text = recall_query_text(chunk);
+            if !text.is_empty() && !texts.contains(&text) { texts.push(text); }
+            if texts.len() >= RECALL_SAMPLES { break; }
+        }
+        texts.iter().map(|text| model.query_prefix(text).map(|(vector, _)| vector)).collect()
+    }
+
     fn vector_index_status(&self) -> Result<VectorIndexStatus> {
         let state = self.index_state()?;
-        // Every indexed chunk is a row of the vector table.
-        let rows_now = self.db.connection.query_row("SELECT count(*) FROM kb_chunks WHERE indexed=1", [], |row| db::unsigned(row, 0))? as usize;
-        let rebuild_pending = state.rebuild_reason(rows_now, state.build.is_some());
+        let rows_now = self.indexed_rows()?;
+        let rebuild_pending = state.rebuild_reason(rows_now, state.build.is_some(), self.min_index_rows);
         let build = state.build.as_ref();
-        Ok(VectorIndexStatus { rows_at_build: build.map(|build| build.rows), partitions: build.map(|build| build.partitions), nprobes: build.map(|build| build.nprobes),
+        Ok(VectorIndexStatus { mode: state.mode().into(), index_min_rows: self.min_index_rows, rows_at_build: build.map(|build| build.rows), partitions: build.map(|build| build.partitions), nprobes: build.map(|build| build.nprobes),
             rows_now, last_build_ms: build.map(|build| build.built_at_ms), last_build_reason: build.map(|build| build.reason.clone()), sampled_recall_at_20: state.check.as_ref().map(|check| check.recall_at_20),
             build_duration_ms: build.map(|build| build.duration_ms), recall_checked_at_ms: state.check.as_ref().map(|check| check.checked_at_ms), rebuild_pending })
     }
+}
+
+/// Query text of a chunk for the recall self-check: its innermost two headings, which read
+/// like a short question about the passage, or the source title without headings.
+fn recall_query_text(chunk: &db::Chunk) -> String {
+    match chunk.section_path.as_deref() {
+        Some(path) if !path.is_empty() => path[path.len().saturating_sub(2)..].join(" "),
+        _ => chunk.title.clone(),
+    }.trim().to_string()
 }
 
 /// Model input of a chunk with the current passage prefix, and whether that prefix differs
