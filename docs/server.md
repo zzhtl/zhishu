@@ -31,6 +31,29 @@ cargo xtask build-server
 
 证书必须被客户端信任，且与访问主机名匹配。`/health` 返回 `status=ok` 表示 HTTP 服务已运行；模型、索引和任务状态在登录后的设置及导入任务中查看。Ctrl+C 正常停止服务；同一数据目录只允许一个后台拥有写入权。
 
+### 反向代理
+
+也可以只在本机监听 HTTP，由外部 nginx、Caddy 等反向代理终止 TLS。这时浏览器的来源是 `https://域名`，而知书收到的是本机 HTTP 请求；需要加 `--trusted-proxy`，否则登录和所有写请求都会因来源校验失败返回 403：
+
+```sh
+./target/release/zhishu --data-dir /绝对路径/knowledge serve --bind 127.0.0.1:7331 --trusted-proxy
+```
+
+开启后，知书按代理传来的 `X-Forwarded-Proto` 和 `X-Forwarded-Host`（缺省时用 `Host`）校验 `Origin`；协议为 `https` 时会话 Cookie 带 `Secure`；登录限速按 `X-Forwarded-For` 最右侧一项，即代理自己追加的客户端地址计数。默认不开启，此时忽略这些头，行为与以前相同。
+
+只有所有请求都经过这个代理时才能开启：服务应只监听本机或内网地址，代理必须覆盖（而不是透传）客户端发来的 `X-Forwarded-Proto` 和 `X-Forwarded-Host`，并向 `X-Forwarded-For` 追加真实客户端地址。nginx 示例：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:7331;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host $http_host;  # 含非默认端口，须与浏览器的 Origin 一致
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;  # 问答使用 SSE 流式返回
+}
+```
+
 ## 日常使用
 
 - **资料**：上传 Markdown、UTF-8 TXT 或文本型 PDF；批量上传逐个提交。单文件最多 50 MiB，提取的正文最多 20 MiB。加密 PDF、扫描件和非 UTF-8 文本会明确报错。

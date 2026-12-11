@@ -30,18 +30,18 @@ impl Drop for Service {
 }
 
 impl Service {
-    fn start(dir: tempfile::TempDir) -> Self {
+    fn start(dir: tempfile::TempDir, trusted_proxy: bool) -> Self {
         let paths = Paths::new(Some(dir.path().to_owned())).unwrap();
         let token = paths.root.join("test-access-token");
         if !token.exists() { std::fs::write(&token, TOKEN).unwrap(); }
         let server = server::start(paths.clone(), ServeArgs { bind: "127.0.0.1:0".parse().unwrap(), tls_cert: None, tls_key: None,
-            access_token_file: Some(token) }).unwrap();
+            access_token_file: Some(token), trusted_proxy }).unwrap();
         let base = format!("http://{}", server.address);
         let http = Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(120)).build().unwrap();
         Self { server: Some(server), paths, origin: base.clone(), base, http, _dir: dir }
     }
 
-    fn new() -> Self { Self::start(directory()) }
+    fn new() -> Self { Self::start(directory(), false) }
 
     fn post(&self, path: &str) -> RequestBuilder { self.http.post(format!("{}{path}", self.base)) }
 
@@ -138,6 +138,41 @@ fn bearer_tokens_sessions_and_cross_origin_writes_are_enforced() {
 }
 
 #[test]
+fn trusted_proxy_accepts_forwarded_https_origin_only_when_enabled() {
+    let forwarded = [("origin", "https://kb.example"), ("x-forwarded-proto", "https"), ("x-forwarded-host", "kb.example")];
+    let direct = Service::new();
+    // Default behaviour is unchanged: forwarded headers are not trusted.
+    assert_eq!(direct.login(&forwarded).status(), StatusCode::FORBIDDEN);
+
+    let proxied = Service::start(directory(), true);
+    let login = proxied.login(&forwarded);
+    assert_eq!(login.status(), StatusCode::OK);
+    let set_cookie = cookie(&login);
+    assert!(set_cookie.contains("; Secure"), "{set_cookie}");
+    let session = session_pair(&set_cookie);
+    let mut write = proxied.post("/api/v1/rpc").header(header::COOKIE, &session);
+    for (name, value) in forwarded { write = write.header(name, value); }
+    assert_eq!(proxied.rpc_with(write, json!({"command":"status"})).0, StatusCode::OK);
+    let foreign = proxied.post("/api/v1/rpc").header(header::COOKIE, &session).header("origin", "https://evil.example")
+        .header("x-forwarded-proto", "https").header("x-forwarded-host", "kb.example");
+    assert_eq!(proxied.rpc_with(foreign, json!({"command":"status"})).0, StatusCode::FORBIDDEN);
+    let downgraded = proxied.post("/api/v1/rpc").header(header::COOKIE, &session).header("origin", "http://kb.example")
+        .header("x-forwarded-proto", "https").header("x-forwarded-host", "kb.example");
+    assert_eq!(proxied.rpc_with(downgraded, json!({"command":"status"})).0, StatusCode::FORBIDDEN);
+    let logout = proxied.http.delete(format!("{}/api/v1/session", proxied.base)).header(header::COOKIE, &session)
+        .header("origin", "https://kb.example").header("x-forwarded-proto", "https").header("x-forwarded-host", "kb.example").send().unwrap();
+    assert_eq!(logout.status(), StatusCode::OK);
+    assert!(cookie(&logout).contains("; Secure"));
+
+    // Login throttling follows the client address appended by the proxy.
+    let attempt = |client: &str, token: &str| proxied.post("/api/v1/session").json(&json!({"token":token}))
+        .header("x-forwarded-for", format!("198.51.100.250, {client}")).send().unwrap().status();
+    for _ in 0..10 { assert_eq!(attempt("203.0.113.7", "wrong-token-0123456789abcdef0123456789"), StatusCode::UNAUTHORIZED); }
+    assert_eq!(attempt("203.0.113.7", TOKEN), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(attempt("203.0.113.8", TOKEN), StatusCode::OK);
+}
+
+#[test]
 fn rpc_allows_only_remote_commands() {
     let service = Service::new();
     for operation in [json!({"command":"stop"}), json!({"command":"init","offline_model":null}),
@@ -179,7 +214,7 @@ fn v2_library_migrates_on_start_and_keyword_retrieve_needs_no_model() {
         let connection = rusqlite::Connection::open(paths.database()).unwrap();
         assert_eq!(connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 2);
     }
-    let service = Service::start(dir);
+    let service = Service::start(dir, false);
 
     let entry = service.data(json!({"command":"get","id":rated}));
     assert_eq!((entry["id"].as_str(), entry["revision"].as_u64(), entry["score"].as_u64()), (Some(rated.as_str()), Some(2), Some(87)));
@@ -255,7 +290,7 @@ fn model_service() -> Service {
     std::os::unix::fs::symlink(&source, dir.path().join("model")).unwrap();
     #[cfg(not(unix))]
     embedding::install_model(&dir.path().join("model"), Some(&source)).unwrap();
-    Service::start(dir)
+    Service::start(dir, false)
 }
 
 #[test]

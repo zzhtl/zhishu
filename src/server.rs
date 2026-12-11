@@ -16,6 +16,9 @@ pub struct ServeArgs {
     #[arg(long)] pub tls_cert: Option<PathBuf>,
     #[arg(long)] pub tls_key: Option<PathBuf>,
     #[arg(long)] pub access_token_file: Option<PathBuf>,
+    /// Trust X-Forwarded-Proto, X-Forwarded-Host and X-Forwarded-For from a reverse proxy.
+    /// Enable only when every request reaches this service through that proxy.
+    #[arg(long)] pub trusted_proxy: bool,
 }
 
 #[derive(Clone)]
@@ -27,6 +30,7 @@ pub struct AppState {
     pub cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub generation_slots: Arc<tokio::sync::Semaphore>,
     secure: bool,
+    trusted_proxy: bool,
 }
 
 pub struct ApiFailure(pub Error);
@@ -85,7 +89,7 @@ fn launch(paths: Paths, args: ServeArgs, signals: bool) -> Result<RunningServer>
     }
     let token = std::fs::read_to_string(&token_path)?;
     if token.trim().len() < 32 { return Err(Error::Invalid("Access token must contain at least 32 characters".into())); }
-    let state = AppState { paths: paths.clone(), token_hash: digest(token.trim()), sessions: Default::default(), login_attempts: Default::default(), cancellations: Default::default(), generation_slots: Arc::new(tokio::sync::Semaphore::new(2)), secure: args.tls_cert.is_some() };
+    let state = AppState { paths: paths.clone(), token_hash: digest(token.trim()), sessions: Default::default(), login_attempts: Default::default(), cancellations: Default::default(), generation_slots: Arc::new(tokio::sync::Semaphore::new(2)), secure: args.tls_cert.is_some(), trusted_proxy: args.trusted_proxy };
     let listener = std::net::TcpListener::bind(args.bind)?;
     listener.set_nonblocking(true)?;
     let address = listener.local_addr()?;
@@ -95,7 +99,8 @@ fn launch(paths: Paths, args: ServeArgs, signals: bool) -> Result<RunningServer>
     let worker = std::thread::spawn(move || { let result = crate::daemon::run_service(worker_paths, ready_tx); let _ = finished_tx.send(result); });
     ready_rx.recv_timeout(Duration::from_secs(60)).map_err(|error| Error::Unavailable(format!("Worker startup failed: {error}")))?
         .map_err(Error::Unavailable)?;
-    eprintln!("知书服务：http{}://{}；登录令牌文件：{}", if state.secure { "s" } else { "" }, address, token_path.display());
+    eprintln!("知书服务：http{}://{}{}；登录令牌文件：{}", if state.secure { "s" } else { "" }, address,
+        if state.trusted_proxy { "（信任反向代理的 X-Forwarded-* 头）" } else { "" }, token_path.display());
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let thread = std::thread::spawn(move || {
@@ -234,13 +239,13 @@ struct Login { token: String }
 
 async fn login(State(state): State<AppState>, ConnectInfo(address): ConnectInfo<SocketAddr>, headers: HeaderMap, payload: std::result::Result<Json<Login>, JsonRejection>) -> HttpResponse {
     let input = match payload { Ok(Json(input)) => input, Err(error) => return json_rejection(error) };
-    if !same_origin(&headers, state.secure) { return denied(StatusCode::FORBIDDEN); }
+    if !same_origin(&headers, &state) { return denied(StatusCode::FORBIDDEN); }
     if input.token.len() > 4096 { return denied(StatusCode::UNAUTHORIZED); }
     {
         let Ok(mut attempts) = state.login_attempts.lock() else { return denied(StatusCode::SERVICE_UNAVAILABLE); };
         attempts.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(60));
         if attempts.len() >= 2048 { return denied(StatusCode::TOO_MANY_REQUESTS); }
-        let entry = attempts.entry(address.ip()).or_insert((Instant::now(), 0));
+        let entry = attempts.entry(client_ip(&state, &headers, address)).or_insert((Instant::now(), 0));
         entry.1 += 1;
         if entry.1 > 10 { return denied(StatusCode::TOO_MANY_REQUESTS); }
     }
@@ -252,7 +257,7 @@ async fn login(State(state): State<AppState>, ConnectInfo(address): ConnectInfo<
     sessions.retain(|_, expires| *expires > Instant::now());
     if sessions.len() >= 64 { return denied(StatusCode::TOO_MANY_REQUESTS); }
     sessions.insert(digest(&token), Instant::now() + Duration::from_secs(12 * 3600));
-    let cookie = format!("zhishu_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200{}", if state.secure { "; Secure" } else { "" });
+    let cookie = format!("zhishu_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200{}", if scheme(&state, &headers) == "https" { "; Secure" } else { "" });
     ([(header::SET_COOKIE, cookie)], Json(json!({"authenticated":true}))).into_response()
 }
 
@@ -262,15 +267,16 @@ async fn session(State(state): State<AppState>, headers: HeaderMap) -> HttpRespo
 }
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> HttpResponse {
-    if !same_origin(&headers, state.secure) { return denied(StatusCode::FORBIDDEN); }
+    if !same_origin(&headers, &state) { return denied(StatusCode::FORBIDDEN); }
     if let Some(token) = session_token(&headers) && let Ok(mut sessions) = state.sessions.lock() { sessions.remove(&digest(token)); }
-    ([(header::SET_COOKIE, "zhishu_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")], Json(json!({"authenticated":false}))).into_response()
+    let cookie = format!("zhishu_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}", if scheme(&state, &headers) == "https" { "; Secure" } else { "" });
+    ([(header::SET_COOKIE, cookie)], Json(json!({"authenticated":false}))).into_response()
 }
 
 async fn authenticate(State(state): State<AppState>, request: HttpRequest<Body>, next: Next) -> HttpResponse {
     if !authorized(&state, request.headers()) { return denied(StatusCode::UNAUTHORIZED); }
     if !matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD)
-        && !same_origin(request.headers(), state.secure) { return denied(StatusCode::FORBIDDEN); }
+        && !same_origin(request.headers(), &state) { return denied(StatusCode::FORBIDDEN); }
     next.run(request).await
 }
 
@@ -287,10 +293,35 @@ fn session_token(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::COOKIE)?.to_str().ok()?.split(';').find_map(|cookie| cookie.trim().strip_prefix("zhishu_session="))
 }
 
-fn same_origin(headers: &HeaderMap, secure: bool) -> bool {
+/// First value of a proxy header, only when the proxy is trusted.
+fn forwarded<'a>(state: &AppState, headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    if !state.trusted_proxy { return None; }
+    headers.get(name)?.to_str().ok()?.split(',').next().map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// The scheme the browser used: the TLS listener, or a trusted proxy's X-Forwarded-Proto.
+fn scheme(state: &AppState, headers: &HeaderMap) -> &'static str {
+    match forwarded(state, headers, "x-forwarded-proto") {
+        Some(proto) if proto.eq_ignore_ascii_case("https") => "https",
+        Some(proto) if proto.eq_ignore_ascii_case("http") => "http",
+        _ => if state.secure { "https" } else { "http" },
+    }
+}
+
+fn same_origin(headers: &HeaderMap, state: &AppState) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else { return true; };
-    let Some(host) = headers.get(header::HOST).and_then(|value| value.to_str().ok()) else { return false; };
-    origin.to_str().ok() == Some(format!("{}://{host}", if secure { "https" } else { "http" }).as_str())
+    let host = forwarded(state, headers, "x-forwarded-host").or_else(|| headers.get(header::HOST).and_then(|value| value.to_str().ok()));
+    let Some(host) = host else { return false; };
+    origin.to_str().ok() == Some(format!("{}://{host}", scheme(state, headers)).as_str())
+}
+
+/// Client address for login throttling. Behind a trusted proxy this is the rightmost
+/// X-Forwarded-For entry, the one the proxy itself appended; earlier entries are client-supplied.
+fn client_ip(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
+    if !state.trusted_proxy { return peer.ip(); }
+    let Some(entry) = headers.get_all("x-forwarded-for").iter().filter_map(|value| value.to_str().ok()).flat_map(|value| value.split(',')).last() else { return peer.ip(); };
+    let entry = entry.trim();
+    entry.parse::<IpAddr>().ok().or_else(|| entry.parse::<SocketAddr>().ok().map(|address| address.ip())).unwrap_or(peer.ip())
 }
 
 fn denied(status: StatusCode) -> HttpResponse {
