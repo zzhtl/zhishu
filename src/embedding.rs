@@ -12,8 +12,55 @@ pub const LEXICAL_BONUS: f64 = 0.05;
 pub const CANDIDATE_WINDOW: f64 = 0.01;
 pub const RETRIEVAL_POLICY: &str = "e5-hybrid-exact-v2";
 
+/// Share of non-Latin text units at or above which the stricter threshold applies.
+pub const NON_LATIN_SHARE: f64 = 0.3;
+
+/// Chooses the semantic gate from the query's script mix, not from whether every byte is
+/// ASCII: one curly apostrophe, full-width question mark or dash must not move an English
+/// question onto the stricter gate calibrated for Chinese text.
 pub fn threshold(query: &str) -> f64 {
-    if query.is_ascii() { ASCII_THRESHOLD } else { THRESHOLD }
+    let normalized = normalize_punctuation(query);
+    let (latin, other) = script_units(&normalized);
+    if latin + other == 0 { return if normalized.is_ascii() { ASCII_THRESHOLD } else { THRESHOLD }; }
+    if other as f64 / (latin + other) as f64 >= NON_LATIN_SHARE { THRESHOLD } else { ASCII_THRESHOLD }
+}
+
+/// Maps full-width ASCII forms, curly quotes, dashes and common CJK punctuation to ASCII.
+pub fn normalize_punctuation(text: &str) -> String {
+    text.chars().map(|character| match character {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(character as u32 - 0xFEE0).unwrap_or(character),
+        '\u{3000}' => ' ',
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2032}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{2033}' | '\u{300C}' | '\u{300D}' | '\u{300E}' | '\u{300F}' => '"',
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{3002}' => '.',
+        '\u{3001}' => ',',
+        '\u{2026}' => '.',
+        other => other,
+    }).collect()
+}
+
+/// Counts Latin words and non-Latin units. A Han, kana or Hangul character carries about
+/// as much meaning as a Latin word, so each is one unit; other scripts count per word.
+fn script_units(text: &str) -> (usize, usize) {
+    #[derive(PartialEq)]
+    enum Run { None, Latin, Other }
+    let (mut latin, mut other, mut run) = (0, 0, Run::None);
+    for character in text.chars() {
+        let syllabic = matches!(character, '\u{1100}'..='\u{11FF}' | '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{2FFFF}');
+        let next = if syllabic { other += 1; Run::None }
+            else if character.is_ascii_alphanumeric() || (character.is_alphabetic()
+                && matches!(character, '\u{00C0}'..='\u{024F}' | '\u{1E00}'..='\u{1EFF}')) {
+                if run != Run::Latin { latin += 1; }
+                Run::Latin
+            } else if character.is_alphanumeric() {
+                if run != Run::Other { other += 1; }
+                Run::Other
+            } else { Run::None };
+        run = next;
+    }
+    (latin, other)
 }
 
 pub struct ModelFile { pub path: &'static str, pub sha256: &'static str }
@@ -112,6 +159,29 @@ impl Embedder {
         if self.token_count(&text)? > 512 {
             return Err(Error::Invalid("Query exceeds the model's 512-token window; shorten the query".into()));
         }
+        self.embed_query(text)
+    }
+
+    /// Embeds at most the model's 512-token window. Returns the vector and the number of
+    /// query bytes it covers, which is smaller than `query.len()` when the query was cut.
+    pub fn query_prefix(&mut self, query: &str) -> Result<(Vec<f32>, usize)> {
+        const PREFIX: &str = "query: ";
+        let text = format!("{PREFIX}{query}");
+        if self.token_count(&text)? <= 512 { return Ok((self.embed_query(text)?, query.len())); }
+        let encoding = self.model.tokenizer.encode(text.as_str(), false).map_err(|e| Error::Internal(e.to_string()))?;
+        let offsets = encoding.get_offsets();
+        // Two positions are reserved for the special tokens the model adds.
+        let mut keep = offsets.len().min(510);
+        loop {
+            let mut end = offsets.get(keep.saturating_sub(1)).map_or(PREFIX.len(), |offset| offset.1).clamp(PREFIX.len(), text.len());
+            while !text.is_char_boundary(end) { end -= 1; }
+            let prefix = &text[..end];
+            if self.token_count(prefix)? <= 512 || keep <= 1 { return Ok((self.embed_query(prefix.to_owned())?, end - PREFIX.len())); }
+            keep -= 8.min(keep - 1);
+        }
+    }
+
+    fn embed_query(&mut self, text: String) -> Result<Vec<f32>> {
         let mut embeddings = self.model.embed(vec![text],Some(1)).map_err(|e| Error::Internal(e.to_string()))?;
         let vector = embeddings.pop().ok_or_else(|| Error::Internal("Model returned no query vector".into()))?;
         validate_vector(&vector)?;

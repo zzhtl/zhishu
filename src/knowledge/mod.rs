@@ -3,7 +3,7 @@ pub mod ingest;
 pub mod types;
 mod vectors;
 
-use std::{collections::HashMap, sync::mpsc, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, sync::mpsc, time::{Duration, Instant}};
 use rusqlite::{OptionalExtension, params};
 use crate::{embedding::Embedder, error::{Error, Result}, model::{Experience, now_ms}, paths::Paths, store::Store};
 use db::KnowledgeDb;
@@ -20,7 +20,22 @@ pub struct Knowledge {
     maintenance_dirty: usize,
     last_maintenance_ms: i64,
     background_active: bool,
+    /// Index maintenance failed and waits for its next retry; dirty chunks alone are then
+    /// not background work, so an idle daemon may exit.
+    maintenance_backoff: bool,
     pub background_error: Option<String>,
+    last_retrieve: RetrieveStats,
+}
+
+/// First retry delay after a failed index maintenance; doubles per failure up to the maximum.
+pub const MAINTENANCE_RETRY_MS: i64 = 60_000;
+pub const MAINTENANCE_RETRY_MAX_MS: i64 = 3_600_000;
+
+/// Work done by one retrieval: vector-index rounds and SQLite chunk lookups.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetrieveStats {
+    pub vector_rounds: usize,
+    pub chunk_queries: usize,
 }
 
 impl Knowledge {
@@ -29,7 +44,7 @@ impl Knowledge {
         let index_dirty = db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key='knowledge_index_dirty'", [], |row| db::unsigned(row, 0)).optional()?.unwrap_or(0) as usize;
         let last_maintenance_ms = db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key='knowledge_index_maintained_at'", [], |row| row.get(0)).optional()?.unwrap_or_else(now_ms);
         Ok(Self { db, paths: paths.clone(), vectors: None,
-            parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, background_error: None })
+            parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default() })
     }
 
     fn vectors(&mut self) -> Result<&mut Vectors> {
@@ -43,48 +58,48 @@ impl Knowledge {
         self.vectors.as_mut().ok_or_else(|| Error::Internal("Vector index was not initialized".into()))
     }
 
+    /// Counters from the most recent `retrieve`, for diagnostics and regression tests.
+    pub fn last_retrieve_stats(&self) -> RetrieveStats { self.last_retrieve }
+
+    /// Full-text and vector candidates fused by RRF. If the vector index cannot be opened or
+    /// queried, the full-text results are returned and the response is marked degraded.
     pub fn retrieve(&mut self, request: &RetrieveRequest, vector: Option<&[f32]>) -> Result<Retrieval> {
         request.validate()?;
         let start = Instant::now();
+        self.last_retrieve = RetrieveStats::default();
         let lexical = self.db.lexical(request, 100)?;
         let mut ranks: HashMap<i64, (f64, Option<f64>)> = HashMap::new();
-        for (index, id) in lexical.into_iter().enumerate() { ranks.insert(id, (1.0 / (61 + index) as f64, None)); }
+        for (index, id) in lexical.iter().enumerate() { ranks.insert(*id, (1.0 / (61 + index) as f64, None)); }
+        let mut degraded = None;
         if let Some(vector) = vector {
-            let mut limit = 100;
-            loop {
-                let found = self.vectors()?.search(vector, request, limit)?;
-                let mut valid = 0;
-                for (id, similarity) in &found {
-                    let Some(chunk) = self.db.chunk(*id)? else { continue; };
-                    if !self.db.active(&chunk)? || !request.filter.tags.iter().all(|tag| chunk.tags.contains(tag)) { continue; }
-                    // Unlike the legacy search, independent relevant passages are not
-                    // discarded just because another passage has a higher score.
-                    if *similarity < crate::embedding::threshold(&request.query) && !ranks.contains_key(id) { continue; }
-                    let rank = ranks.entry(*id).or_insert((0.0, None));
-                    rank.0 += 1.0 / (61 + valid) as f64;
-                    rank.1 = Some(*similarity);
-                    valid += 1;
-                    if valid >= 100 { break; }
-                }
-                if valid >= 100 || found.len() < limit || limit >= 3200 { break; }
-                // Clear semantic contributions before retrying with a wider window.
-                ranks.clear();
-                for (index, id) in self.db.lexical(request, 100)?.into_iter().enumerate() { ranks.insert(id, (1.0 / (61 + index) as f64, None)); }
-                limit *= 2;
+            match self.semantic(request, vector, &lexical) {
+                Ok(semantic) => for (position, (id, similarity)) in semantic.into_iter().enumerate() {
+                    let rank = ranks.entry(id).or_insert((0.0, None));
+                    rank.0 += 1.0 / (61 + position) as f64;
+                    rank.1 = Some(similarity);
+                },
+                Err(Error::Unavailable(reason)) => degraded = Some(format!("vector_index_unavailable: {reason}; results use full-text search only")),
+                Err(error) => return Err(error),
             }
         }
         let mut ranked: Vec<_> = ranks.into_iter().collect();
         ranked.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
         let mut hits: Vec<Evidence> = Vec::new();
-        let anchors: Vec<String> = request.query.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.')))
-            .filter(|word| word.contains('_') || word.contains("::")).map(str::to_ascii_lowercase).collect();
+        let anchors = crate::store::identifier_anchors(&request.query);
+        let mut anchored: HashMap<String, bool> = HashMap::new();
         let mut per_source: HashMap<String, usize> = HashMap::new();
+        let mut chunks = self.db.chunks(&ranked.iter().map(|(id, _)| *id).collect::<Vec<_>>(), true)?;
+        self.last_retrieve.chunk_queries += 1;
         for (id, (rank, similarity)) in ranked {
-            let Some(chunk) = self.db.chunk(id)? else { continue; };
-            if !self.db.active(&chunk)? { continue; }
+            let Some((chunk, true)) = chunks.remove(&id) else { continue; };
             if !anchors.is_empty() {
+                // An identifier may occur anywhere in the source, not only in this passage.
                 let text = format!("{}\n{}", chunk.title, chunk.text).to_ascii_lowercase();
-                if !anchors.iter().all(|anchor| text.contains(anchor)) { continue; }
+                let matched = anchors.iter().all(|anchor| text.contains(anchor.as_str())) || match anchored.get(&chunk.version) {
+                    Some(matched) => *matched,
+                    None => { let matched = self.db.version_contains(&chunk.version, &anchors)?; anchored.insert(chunk.version.clone(), matched); matched }
+                };
+                if !matched { continue; }
             }
             let count = per_source.entry(chunk.source_id.clone()).or_default();
             if *count >= 3 { continue; }
@@ -95,7 +110,52 @@ impl Knowledge {
             hits.push(evidence);
             if hits.len() >= request.limit { break; }
         }
-        Ok(Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()?, policy: if request.keyword { "chunk-keyword-v1" } else { "chunk-rrf-v1" }.into() })
+        let mut retrieval = Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()?,
+            policy: if request.keyword { "chunk-keyword-v1" } else { "chunk-rrf-v1" }.into(), degraded: false, degraded_reason: None };
+        if let Some(reason) = degraded { retrieval.degrade(reason); }
+        Ok(retrieval)
+    }
+
+    /// Vector candidates in similarity order. Lance errors are returned as `Unavailable`.
+    fn semantic(&mut self, request: &RetrieveRequest, vector: &[f32], lexical: &[i64]) -> Result<Vec<(i64, f64)>> {
+        let threshold = crate::embedding::threshold(&request.query);
+        let lexical: HashSet<i64> = lexical.iter().copied().collect();
+        let mut limit = 100;
+        loop {
+            self.last_retrieve.vector_rounds += 1;
+            let found = self.vectors()?.search(vector, request, limit)?;
+            let candidates = self.db.chunks(&found.iter().map(|(id, _)| *id).collect::<Vec<_>>(), false)?;
+            self.last_retrieve.chunk_queries += 1;
+            let mut semantic = Vec::new();
+            let mut below_threshold = false;
+            for (id, similarity) in &found {
+                let Some((chunk, true)) = candidates.get(id) else { continue; };
+                if !request.filter.tags.iter().all(|tag| chunk.tags.contains(tag)) { continue; }
+                // Unlike the legacy search, independent relevant passages are not
+                // discarded just because another passage has a higher score.
+                if *similarity < threshold {
+                    below_threshold = true;
+                    if !lexical.contains(id) { continue; }
+                }
+                semantic.push((*id, *similarity));
+                if semantic.len() >= 100 { break; }
+            }
+            let exhausted = found.len() < limit || limit >= 3200;
+            if semantic.len() >= 100 || exhausted { return Ok(semantic); }
+            if below_threshold {
+                // Results are in descending similarity: a wider window cannot add passages
+                // above the threshold. Full-text matches further down still receive their
+                // vector rank, exactly as a wider window would assign it.
+                let seen: HashSet<i64> = found.iter().map(|(id, _)| *id).collect();
+                let missing: Vec<i64> = lexical.iter().copied().filter(|id| !seen.contains(id)).collect();
+                let mut rest = self.vectors()?.similarities(vector, request, &missing)?;
+                rest.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                semantic.extend(rest.into_iter().take(100 - semantic.len()));
+                return Ok(semantic);
+            }
+            // Only filtered passages (stale versions, unmatched tags) left the window short.
+            limit *= 2;
+        }
     }
 
     pub fn refresh_experience(&mut self, id: &str, store: &Store) -> Result<()> {
@@ -183,11 +243,14 @@ impl Knowledge {
 
     pub fn background_due(&self) -> bool { Instant::now() >= self.next_background }
 
-    pub fn background_active(&self) -> bool { self.background_active || self.index_dirty > 0 || self.parser.is_some() }
+    pub fn background_active(&self) -> bool { self.background_active || self.maintenance_due() || self.parser.is_some() }
+
+    fn maintenance_due(&self) -> bool { self.index_dirty > 0 && !self.maintenance_backoff }
 
     pub fn has_background_work(&self) -> Result<bool> {
-        if self.index_dirty > 0 || self.db.pending()? > 0 { return Ok(true); }
-        Ok(self.db.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_versions WHERE state='obsolete') OR EXISTS(SELECT 1 FROM kb_jobs WHERE state='cancelled' AND path!='')", [], |row| row.get(0))?)
+        if self.maintenance_due() || self.db.pending()? > 0 { return Ok(true); }
+        Ok(self.db.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_versions WHERE state='obsolete') OR EXISTS(SELECT 1 FROM kb_jobs WHERE state='cancelled' AND path!='')
+            OR EXISTS(SELECT 1 FROM kb_versions v JOIN kb_chunks c ON c.version_id=v.id WHERE v.state='failed' AND c.indexed=1)", [], |row| row.get(0))?)
     }
 
     pub fn tick(&mut self, store: &Store, model: Option<&mut Embedder>) {
@@ -212,21 +275,35 @@ impl Knowledge {
                     self.db.connection.execute("UPDATE metadata SET value=?1 WHERE key='knowledge_index_dirty'", [self.index_dirty.to_string()])?;
                     self.last_maintenance_ms = now_ms();
                     self.db.connection.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_maintained_at',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [self.last_maintenance_ms.to_string()])?;
+                    self.db.connection.execute("DELETE FROM metadata WHERE key IN ('knowledge_index_error','knowledge_index_failures','knowledge_index_retry_at')", [])?;
                     self.set_maintenance("idle")?;
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    self.set_maintenance("failed")?;
-                    self.db.connection.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_error',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [error.to_string()])?;
-                    return Err(error);
+                    // Retry with exponential backoff instead of staying failed (and busy) forever.
+                    let failures = self.metadata_integer("knowledge_index_failures")?.unwrap_or(0).saturating_add(1).max(1);
+                    let delay = MAINTENANCE_RETRY_MS.saturating_mul(1_i64 << (failures - 1).min(20)).min(MAINTENANCE_RETRY_MAX_MS);
+                    let transaction = self.db.connection.transaction()?;
+                    for (key, value) in [("knowledge_index_error", error.to_string()), ("knowledge_index_failures", failures.to_string()),
+                        ("knowledge_index_retry_at", (now_ms() + delay).to_string()), ("knowledge_index_maintenance", "failed".into())] {
+                        transaction.execute("INSERT INTO metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value])?;
+                    }
+                    transaction.commit()?;
+                    self.maintenance_backoff = true;
+                    return Ok(());
                 }
             }
         }
         let maintenance: Option<String> = self.db.connection.query_row("SELECT value FROM metadata WHERE key='knowledge_index_maintenance'", [], |row| row.get(0)).optional()?;
+        let failed = maintenance.as_deref() == Some("failed");
+        // A failure recorded without a retry time (older versions) is retried immediately.
+        let retry_due = failed && self.metadata_integer("knowledge_index_retry_at")?.is_none_or(|at| now_ms() >= at);
+        self.maintenance_backoff = failed && !retry_due;
         let daily = now_ms().saturating_sub(self.last_maintenance_ms) >= 86_400_000 && self.paths.root.join("vectors").exists();
-        if maintenance.as_deref() == Some("queued") || ((self.index_dirty >= 1024 || daily) && maintenance.as_deref() != Some("failed")) {
+        if maintenance.as_deref() == Some("queued") || retry_due || ((self.index_dirty >= 1024 || daily) && !failed) {
             self.vectors()?.start_maintenance();
             self.maintenance_dirty = self.index_dirty;
+            self.maintenance_backoff = false;
             self.set_maintenance("running")?;
             return Ok(());
         }
@@ -293,11 +370,31 @@ impl Knowledge {
     }
 
     fn cleanup(&mut self) -> Result<()> {
+        // An unpublished version of a cancelled job is never needed again.
+        self.db.connection.execute("UPDATE kb_versions SET state='obsolete' WHERE state IN ('staging','failed') AND id IN (SELECT version_id FROM kb_jobs WHERE state='cancelled' AND version_id IS NOT NULL)", [])?;
         let ids: Vec<i64> = {
             let mut statement = self.db.connection.prepare("SELECT c.id FROM kb_chunks c JOIN kb_versions v ON c.version_id=v.id WHERE v.state='obsolete' LIMIT 128")?;
             statement.query_map([], |row| row.get(0))?.collect::<std::result::Result<_, _>>()?
         };
         if ids.is_empty() {
+            // A failed job keeps its chunk text and embeddings for a retry, but its indexed
+            // chunks must not occupy vector-search candidates.
+            let failed: Vec<i64> = {
+                let mut statement = self.db.connection.prepare("SELECT c.id FROM kb_chunks c JOIN kb_versions v ON c.version_id=v.id WHERE v.state='failed' AND c.indexed=1 LIMIT 128")?;
+                statement.query_map([], |row| row.get(0))?.collect::<std::result::Result<_, _>>()?
+            };
+            if !failed.is_empty() {
+                self.vectors()?.delete(&failed)?;
+                let transaction = self.db.connection.transaction()?;
+                for id in &failed {
+                    transaction.execute("DELETE FROM kb_fts WHERE rowid=?1", [id])?;
+                    transaction.execute("UPDATE kb_chunks SET indexed=0 WHERE id=?1", [id])?;
+                }
+                transaction.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_dirty',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [(self.index_dirty + failed.len()).to_string()])?;
+                transaction.commit()?;
+                self.index_dirty += failed.len();
+                return Ok(());
+            }
             let obsolete: Option<(String, String)> = self.db.connection.query_row("SELECT id,original_path FROM kb_versions WHERE state='obsolete' AND NOT EXISTS(SELECT 1 FROM kb_chunks WHERE version_id=kb_versions.id) LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
             if let Some((id, path)) = obsolete {
                 if !path.is_empty() {
@@ -330,8 +427,12 @@ impl Knowledge {
         Ok(())
     }
 
+    fn metadata_integer(&self, key: &str) -> Result<Option<i64>> {
+        Ok(self.db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key=?1", [key], |row| row.get(0)).optional()?)
+    }
+
     pub fn optimize(&mut self) -> Result<serde_json::Value> {
-        self.db.connection.execute("DELETE FROM metadata WHERE key='knowledge_index_error'", [])?;
+        self.db.connection.execute("DELETE FROM metadata WHERE key IN ('knowledge_index_error','knowledge_index_retry_at')", [])?;
         let current: Option<String> = self.db.connection.query_row("SELECT value FROM metadata WHERE key='knowledge_index_maintenance'", [], |row| row.get(0)).optional()?;
         if current.as_deref() != Some("running") { self.set_maintenance("queued")?; }
         Ok(serde_json::json!({"queued":true}))
@@ -346,9 +447,13 @@ impl Knowledge {
         let count = |sql| -> Result<i64> { Ok(self.db.connection.query_row(sql, [], |row| row.get(0))?) };
         let maintenance: Option<String> = self.db.connection.query_row("SELECT value FROM metadata WHERE key='knowledge_index_maintenance'", [], |row| row.get(0)).optional()?;
         let maintenance_error: Option<String> = self.db.connection.query_row("SELECT value FROM metadata WHERE key='knowledge_index_error'", [], |row| row.get(0)).optional()?;
+        let failed = maintenance.as_deref() == Some("failed");
+        let retry_at = if failed { self.metadata_integer("knowledge_index_retry_at")? } else { None };
+        let failures = self.metadata_integer("knowledge_index_failures")?.unwrap_or(0);
         Ok(serde_json::json!({"documents":count("SELECT documents FROM kb_stats WHERE id=1")?,
             "indexed_chunks":count("SELECT chunks FROM kb_stats WHERE id=1")?,
             "pending":self.db.pending()?,"failed_jobs":count("SELECT count(*) FROM kb_jobs WHERE state='failed'")?,
-            "background_error":self.background_error.as_ref().or(maintenance_error.as_ref()),"index_dirty_chunks":self.index_dirty,"index_maintenance":maintenance.unwrap_or_else(|| "idle".into()),"retrieval_policy":"chunk-rrf-v1"}))
+            "background_error":self.background_error.as_ref().or(maintenance_error.as_ref()),"index_dirty_chunks":self.index_dirty,"index_maintenance":maintenance.unwrap_or_else(|| "idle".into()),"retrieval_policy":"chunk-rrf-v1",
+            "index_maintenance_error":maintenance_error,"index_maintenance_failures":failures,"index_maintenance_retry_at_ms":retry_at}))
     }
 }

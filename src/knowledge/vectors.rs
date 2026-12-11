@@ -78,7 +78,18 @@ impl Vectors {
     }
 
     pub fn search(&self, vector: &[f32], request: &RetrieveRequest, limit: usize) -> Result<Vec<(i64, f64)>> {
+        self.nearest(vector, request, limit, None)
+    }
+
+    /// Exact similarities of the given chunks that also satisfy the request filters.
+    pub fn similarities(&self, vector: &[f32], request: &RetrieveRequest, ids: &[i64]) -> Result<Vec<(i64, f64)>> {
+        if ids.is_empty() { return Ok(Vec::new()); }
+        self.nearest(vector, request, ids.len(), Some(ids))
+    }
+
+    fn nearest(&self, vector: &[f32], request: &RetrieveRequest, limit: usize, ids: Option<&[i64]>) -> Result<Vec<(i64, f64)>> {
         let mut filters = Vec::new();
+        if let Some(ids) = ids { filters.push(format!("id IN ({})", ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(","))); }
         if let Some(project) = &request.filter.project { filters.push(format!("project = '{}'", project.replace('\'', "''"))); }
         if let Some(kind) = &request.kind { filters.push(format!("kind = '{}'", kind.replace('\'', "''"))); }
         if !request.filter.tags.is_empty() {
@@ -89,7 +100,7 @@ impl Vectors {
             let mut query = self.table.query().nearest_to(vector)?.distance_type(DistanceType::Cosine)
                 .nprobes(32).limit(limit).select(Select::columns(&["id", "_distance"]));
             if !filters.is_empty() { query = query.only_if(filters.join(" AND ")); }
-            if request.exact { query = query.bypass_vector_index(); }
+            if request.exact || ids.is_some() { query = query.bypass_vector_index(); }
             query.execute().await?.try_collect::<Vec<_>>().await
         }).map_err(index_error)?;
         let mut hits = Vec::new();

@@ -134,6 +134,17 @@ pub struct Retrieval {
     pub elapsed_ms: u64,
     pub indexing_pending: usize,
     pub policy: String,
+    /// True when part of the requested retrieval could not run and the hits come from what
+    /// remained (for example full-text search only). Absent in older responses.
+    #[serde(default)] pub degraded: bool,
+    #[serde(default)] pub degraded_reason: Option<String>,
+}
+
+impl Retrieval {
+    pub fn degrade(&mut self, reason: String) {
+        self.degraded = true;
+        self.degraded_reason = Some(match self.degraded_reason.take() { Some(previous) => format!("{previous}; {reason}"), None => reason });
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

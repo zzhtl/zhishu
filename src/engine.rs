@@ -6,7 +6,8 @@ pub struct Engine {
     pub store: Store,
     paths: Paths,
     embedder: Option<Embedder>,
-    query_vectors: std::collections::VecDeque<(String,Vec<f32>)>,
+    /// Recent query vectors; the flag marks vectors of queries cut to the model window.
+    query_vectors: std::collections::VecDeque<(String,Vec<f32>,bool)>,
     #[cfg(feature = "server")]
     knowledge: crate::knowledge::Knowledge,
 }
@@ -26,19 +27,53 @@ impl Engine {
         self.embedder.as_mut().ok_or_else(|| Error::Internal("Model initialization failed".into()))
     }
 
+    /// The legacy search keeps rejecting queries longer than the model window.
     fn query_vector(&mut self, query: &str) -> Result<Vec<f32>> {
+        let (vector,truncated) = self.query_prefix_vector(query)?;
+        if truncated { return Err(Error::Invalid("Query exceeds the model's 512-token window; shorten the query".into())); }
+        Ok(vector)
+    }
+
+    /// Embeds the query, cut to the model window when longer; the flag reports a cut.
+    fn query_prefix_vector(&mut self, query: &str) -> Result<(Vec<f32>,bool)> {
         self.store.check_model(embedding::FINGERPRINT)?;
         let query = query.trim();
-        if let Some(position) = self.query_vectors.iter().position(|(key,_)| key == query)
+        if let Some(position) = self.query_vectors.iter().position(|(key,_,_)| key == query)
             && let Some(cached) = self.query_vectors.remove(position) {
-                let vector = cached.1.clone();
+                let result = (cached.1.clone(),cached.2);
                 self.query_vectors.push_back(cached);
-                return Ok(vector);
+                return Ok(result);
         }
-        let vector = self.model()?.query(query)?;
+        let (vector,covered) = self.model()?.query_prefix(query)?;
+        let truncated = covered < query.len();
         if self.query_vectors.len() >= 128 { self.query_vectors.pop_front(); }
-        self.query_vectors.push_back((query.to_owned(),vector.clone()));
-        Ok(vector)
+        self.query_vectors.push_back((query.to_owned(),vector.clone(),truncated));
+        Ok((vector,truncated))
+    }
+
+    /// Unified retrieval that degrades instead of failing: an over-long query is embedded up
+    /// to the model window while full-text search uses the complete query, and without a
+    /// usable model only full-text search runs. Both cases mark the response degraded.
+    #[cfg(feature = "server")]
+    fn retrieve(&mut self, request: &crate::knowledge::types::RetrieveRequest) -> Result<crate::knowledge::types::Retrieval> {
+        request.validate()?;
+        let start = std::time::Instant::now();
+        let mut reasons = Vec::new();
+        let vector = if request.keyword { None } else {
+            match self.query_prefix_vector(&request.query) {
+                Ok((vector,truncated)) => {
+                    if truncated { reasons.push("query_truncated: the query exceeds the model's 512-token window; vector search used its beginning and full-text search the complete query".to_owned()); }
+                    Some(vector)
+                }
+                Err(error) => { reasons.push(format!("model_unavailable: {error}; results use full-text search only")); None }
+            }
+        };
+        let mut result = self.knowledge.retrieve(request, vector.as_deref())?;
+        if let Some(reason) = result.degraded_reason.take() { reasons.push(reason); }
+        result.degraded = false;
+        for reason in reasons { result.degrade(reason); }
+        result.elapsed_ms = start.elapsed().as_millis() as u64;
+        Ok(result)
     }
 
     pub fn handle(&mut self, request: Request) -> Response {
@@ -110,14 +145,7 @@ impl Engine {
                 Ok(json!({"stopping":true}))
             }
             #[cfg(feature = "server")]
-            Operation::Retrieve { request } => {
-                request.validate()?;
-                let start = std::time::Instant::now();
-                let vector = if request.keyword { None } else { Some(self.query_vector(&request.query)?) };
-                let mut result = self.knowledge.retrieve(&request, vector.as_deref())?;
-                result.elapsed_ms = start.elapsed().as_millis() as u64;
-                Ok(serde_json::to_value(result)?)
-            }
+            Operation::Retrieve { request } => Ok(serde_json::to_value(self.retrieve(&request)?)?),
             #[cfg(feature = "server")]
             Operation::Import { path, options } => Ok(serde_json::to_value(crate::knowledge::ingest::enqueue(&self.knowledge.db, &self.paths, &path, &options)?)?),
             #[cfg(feature = "server")]
@@ -144,11 +172,7 @@ impl Engine {
             #[cfg(feature = "server")]
             Operation::PrepareAsk { request, retrieval_query } => {
                 let retrieval_request = crate::knowledge::types::RetrieveRequest { query: retrieval_query.unwrap_or_else(|| request.question.clone()), filter: request.filter.clone(), kind: request.kind.clone(), limit: 10, keyword: false, exact: false };
-                retrieval_request.validate()?;
-                let start = std::time::Instant::now();
-                let vector = self.query_vector(&retrieval_request.query)?;
-                let mut retrieval = self.knowledge.retrieve(&retrieval_request, Some(&vector))?;
-                retrieval.elapsed_ms = start.elapsed().as_millis() as u64;
+                let retrieval = self.retrieve(&retrieval_request)?;
                 let (conversation_id, message_id, history) = self.knowledge.db.prepare_messages(&request)?;
                 Ok(serde_json::to_value(crate::knowledge::types::AskContext { conversation_id, message_id, history, retrieval_query: retrieval_request.query, retrieval })?)
             }
