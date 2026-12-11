@@ -44,8 +44,8 @@ pub struct Gate {
 /// Each value lies just above the highest value any calibration negative reaches (see
 /// docs/architecture.md, ADR-005).
 pub const GATE: Gate = Gate { coverage: 0.64,
-    document: [[0.887, 0.818], [0.783, 0.863]],
-    experience: [[0.904, 0.785], [0.784, 0.791]] };
+    document: [[0.887, 0.814], [0.783, 0.863]],
+    experience: [[0.904, 0.773], [0.784, 0.791]] };
 
 impl Gate {
     /// Semantic threshold of a passage kind for a query and passage script. Similarities
