@@ -60,19 +60,21 @@ RPC 请求和响应沿用协议版本 1：
 | `delete_conversation` | `id` | 删除确认；运行中的会话须先停止回答 |
 | `settings` | 无 | 模型配置，密钥仅返回 `has_api_key` |
 | `save_settings` | `settings, clear_api_key` | 更新后的脱敏配置 |
-| `index_status` | 无 | 文档/分块数、待处理工作、后台错误、索引维护状态及维护失败信息 |
+| `index_status` | 无 | 文档/分块数、待处理工作、全文与向量重建进度、后台错误、索引维护状态及维护失败信息 |
 | `optimize_index` | 无 | `queued=true`；实际完成状态另查 |
 | `query_log` | `request.before/limit/zero_hits/command`（均可省略） | `settings, total, entries, next_before`；只读 |
 
-`retrieve.kind` 为 `document`、`experience` 或空；limit 为 1–50。每条证据含 `source_id/kind/revision/title/project/tags/excerpt/location`、排名值及可用时的向量相似度和人工评分。`location.start/end` 是标准化完整正文的 UTF-8 字节范围，PDF 另有 1 开始的 `page`，Markdown 可以附带 `section`。引用和排序分数不代表内容已验证。
+`retrieve.kind` 为 `document`、`experience` 或空；limit 为 1–50。每条证据含 `source_id/kind/revision/title/project/tags/excerpt/location`、排名值及可用时的向量相似度和人工评分。`location.start/end` 是标准化完整正文的 UTF-8 字节范围，PDF 另有 1 开始的 `page`，Markdown 可以附带 `section`。以下字段为新增的可选字段，旧版服务的响应和已保存的问答引用中没有，应按 `null` 处理：`applicability`（经验的适用条件，文档或为空时为 `null`）、`score_reason`（经验评分理由，同上）、`updated_at_ms`（经验当前修订或文档当前版本的更新时间，UTC 毫秒）、`section_path`（Markdown 片段从最外层到所在小节的标题列表，没有标题时为 `null`）。引用和排序分数不代表内容已验证。
 
 `retrieve` 在部分检索无法执行时降级而不是失败，并返回 `degraded=true` 和说明原因的 `degraded_reason`（正常时分别为 `false` 和 `null`；旧版服务的响应没有这两个字段，应按未降级处理）。原因以下列代码开头，多个原因用 `; ` 连接：
 
-- `query_truncated`：查询超过向量模型 512 token 的窗口。向量检索只使用查询开头能放入窗口的部分，全文检索仍使用完整查询。AI 粘贴的日志、堆栈也能得到结果，但后半段内容只参与全文匹配。
+- `query_truncated`：查询超过向量模型 512 token 的窗口。向量检索只使用查询开头能放入窗口的部分，全文检索仍使用完整查询。AI 粘贴的日志、堆栈也能得到结果，但后半段内容只参与全文匹配；此时全文候选不受覆盖率准入的限制，只要命中任一内容词就参与排序。
 - `model_unavailable`：本地向量模型缺失、校验失败或无法加载，本次只使用全文检索。
 - `vector_index_unavailable`：向量索引无法打开或查询，本次只使用全文检索。
 
-降级结果仍经过来源、修订和标识符校验，但缺少语义召回，可能漏掉只在含义上相关的资料；需要完整检索时先按原因修复模型或索引。`keyword=true` 本来就不使用向量，不会因此降级。原有 `search` 不降级：超长查询仍返回 `invalid_input`，模型缺失时语义模式仍返回 `model_unavailable`。
+降级结果仍经过来源、修订和标识符校验，但缺少语义召回，可能漏掉只在含义上相关的资料；需要完整检索时先按原因修复模型或索引。`keyword=true` 本来就不使用向量，不会因此降级。`keyword=true` 只做全文检索：去掉疑问词和停用词后，片段（含标题）必须包含查询的全部内容词，标识符按整体词组匹配；查询只剩停用词时必须包含全部词。原有 `search` 不降级：超长查询仍返回 `invalid_input`，模型缺失时语义模式仍返回 `model_unavailable`。
+
+`retrieve` 的 `indexing_pending` 统计尚未反映到检索结果的工作：导入任务、未同步的经验修改、未进入索引的已发布片段、排队或进行中的索引维护，以及按旧策略写入、等待后台重写的全文行和向量。`index_status` 分别给出 `index_rebuild_pending`（等待按当前分词与索引字段重写的全文行，词典更新未应用时另加 1）、`vector_rebuild_pending`（按旧前缀计算、等待重新向量化的已发布片段）和 `vector_rebuild_waiting_for_model`（上一轮后台处理没有可用模型，重新向量化暂停；模型安装后自动继续，暂停期间不算后台工作）。重写完成前，这些片段仍按原有全文行和向量参与检索。
 
 `index_status` 的 `index_maintenance` 为 `idle/queued/running/failed`。维护失败后按指数退避自动重试：首次 1 分钟后，每次失败加倍，最长 1 小时；等待重试期间不算后台工作，按需启动的后台进程可以空闲退出。`index_maintenance_error` 是最近一次维护错误，`index_maintenance_failures` 是连续失败次数，`index_maintenance_retry_at_ms` 是下次重试的 UTC 毫秒时间（未处于失败状态时为 `null`）。`optimize_index` 会立即排队重试。维护成功后错误和重试时间清空，失败次数归零。
 
@@ -106,7 +108,7 @@ RPC 不接受服务生命周期、任意服务器路径导入、原文件路径�
 | `command`, `mode` | `search`：`hybrid/semantic/keyword`；`retrieve`：`default/keyword/exact`，问答检索记为 `retrieve` + `ask` |
 | `query`, `filter`, `kind`, `limit` | 请求原文与参数；`search` 只查经验，`kind` 为空 |
 | `hits`, `hit_count` | 返回顺序的 `source_id/kind/revision/chunk_id/start/end`；`search` 没有片段 ID，位置是摘要的字节范围 |
-| `elapsed_ms`, `policy` | 与响应相同的耗时；`search` 记录 `e5-hybrid-exact-v2`，`retrieve` 记录响应中的策略 |
+| `elapsed_ms`, `policy` | 与响应相同的耗时；`search` 记录 `e5-hybrid-exact-v3`，`retrieve` 记录响应中的策略 |
 | `degraded`, `degraded_reason` | 与 `retrieve` 响应中的同名字段相同：是否因模型不可用、向量索引不可用或查询超过模型窗口而降级，以及原因（见上文 `retrieve` 的降级说明）；未降级时为 `false` 和 `null`。`search` 不降级，始终为 `false` |
 | `index_stale` | 仅 `retrieve`：查询时有已提交的经验修改或已发布片段尚未进入统一索引，结果可能缺少当前内容；导入排队和索引维护不算。与 `degraded` 相互独立，用于解释零命中或缺少新内容的查询 |
 

@@ -126,6 +126,16 @@ pub struct Evidence {
     pub semantic_similarity: Option<f64>,
     pub score: Option<u8>,
     pub sources: Vec<String>,
+    /// Experience applicability; null for documents and empty applicability. Absent in older responses.
+    #[serde(default)] pub applicability: Option<String>,
+    /// Reason given with the experience score; null for documents and empty reasons.
+    #[serde(default)] pub score_reason: Option<String>,
+    /// When the cited source last changed: the experience revision or the document's
+    /// current version, in UTC Unix milliseconds.
+    #[serde(default)] pub updated_at_ms: Option<i64>,
+    /// Markdown headings from the outermost to the passage's own section; null when the
+    /// source has no headings (text, PDF, experiences).
+    #[serde(default)] pub section_path: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

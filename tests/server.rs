@@ -297,14 +297,14 @@ fn v2_library_migrates_on_start_and_keyword_retrieve_needs_no_model() {
         (Some(rated.as_str()), Some("experience"), Some(2), Some(87)));
     let empty = service.data(json!({"command":"retrieve","request":{"query":"zzqx-no-such-term","keyword":true}}));
     assert_eq!(empty["hits"], json!([]));
-    assert_eq!(empty["policy"], "chunk-keyword-v1");
+    assert_eq!(empty["policy"], "chunk-keyword-v2");
     assert_eq!(empty["degraded"], false);
     // Semantic retrieval without a model degrades to full-text search and says so, instead of
     // failing or passing off a partial result as complete.
     let degraded = service.data(json!({"command":"retrieve","request":{"query":"zhishuprobe42"}}));
     assert_eq!(degraded["hits"].as_array().unwrap().len(), 1, "{degraded}");
     assert_eq!(degraded["hits"][0]["source_id"].as_str(), Some(rated.as_str()));
-    assert_eq!(degraded["policy"], "chunk-rrf-v1");
+    assert_eq!(degraded["policy"], "chunk-rrf-v2");
     assert_eq!(degraded["degraded"], true, "{degraded}");
     assert!(degraded["degraded_reason"].as_str().is_some_and(|reason| reason.starts_with("model_unavailable")), "{degraded}");
     // The legacy search keeps its contract: semantic modes report the missing model.
@@ -384,7 +384,9 @@ fn real_model_markdown_import_reaches_ready_and_serves_windows_retrieval_and_con
     let hits = service.data(json!({"command":"retrieve","request":{"query":"zhishuimportprobe","keyword":true,"kind":"document"}}))["hits"].clone();
     assert!(!hits.as_array().unwrap().is_empty());
     assert!(hits.as_array().unwrap().iter().all(|hit| hit["source_id"] == document_id.as_str() && hit["kind"] == "document"));
-    let hits = service.data(json!({"command":"retrieve","request":{"query":"how do I roll back a release"}}))["hits"].clone();
+    // "how do I roll back a release" (similarity 0.835) stays below the calibrated 0.863 for
+    // English queries on English documents, and "roll back" does not match "rollback".
+    let hits = service.data(json!({"command":"retrieve","request":{"query":"how do I restore the previous release"}}))["hits"].clone();
     assert_eq!(hits[0]["source_id"], document_id.as_str());
 
     let (code, body) = service.rpc(json!({"command":"delete_document","id":document_id,"if_revision":2}));

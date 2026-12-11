@@ -93,7 +93,7 @@ fn search_and_retrieve_are_logged_with_hits_index_staleness_and_zero_hit_filter(
     assert!(indexed.id > pending.id && pending.id > missing.id && missing.id > legacy.id);
 
     assert_eq!((indexed.command.as_str(), indexed.mode.as_str(), indexed.kind.as_deref(), indexed.limit), ("retrieve", "keyword", Some("experience"), 3));
-    assert_eq!((indexed.hit_count, indexed.degraded, indexed.index_stale, indexed.policy.as_str()), (1, false, false, "chunk-keyword-v1"));
+    assert_eq!((indexed.hit_count, indexed.degraded, indexed.index_stale, indexed.policy.as_str()), (1, false, false, "chunk-keyword-v2"));
     assert_eq!(indexed.degraded_reason, None);
     assert_eq!(indexed.filter.project.as_deref(), Some(""));
     let hit = &indexed.hits[0];
@@ -148,7 +148,7 @@ fn degraded_retrievals_are_logged_with_the_reason_from_the_response() {
 
     let page = log(&mut engine, QueryLogRequest::default());
     let [keyword_entry, degraded] = &page.entries[..] else { panic!("expected two entries") };
-    assert_eq!((degraded.mode.as_str(), degraded.policy.as_str(), degraded.hit_count), ("default", "chunk-rrf-v1", 1));
+    assert_eq!((degraded.mode.as_str(), degraded.policy.as_str(), degraded.hit_count), ("default", "chunk-rrf-v2", 1));
     assert_eq!((degraded.degraded, degraded.degraded_reason.as_deref(), degraded.index_stale), (true, Some(reason), false));
     assert_eq!((keyword_entry.mode.as_str(), keyword_entry.degraded, keyword_entry.degraded_reason.as_deref()), ("keyword", false, None));
 }
