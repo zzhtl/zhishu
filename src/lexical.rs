@@ -226,10 +226,12 @@ pub fn query_tokens(lexicon: &Lexicon, text: &str) -> Vec<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identifier { pub literal: String, pub hard: bool }
 
-/// Identifiers in a query, lowercase, deduplicated. Hard: names with `_` or `::`. Soft:
-/// versions (3.10.2), error codes (E0499, GW-1002), hyphenated or dotted words whose parts
-/// have at least two characters (kube-proxy, nginx.conf), letter-digit mixtures (x509) and
-/// decimals. Leading and trailing `.`, `:` and `-` are sentence punctuation.
+/// Identifiers in a query, lowercase, deduplicated. Hard: names with `_` or `::`, versions
+/// and addresses with at least three numeric parts (3.10.2, 127.0.0.1), and error codes made
+/// of up to eight letters followed by at least four digits (E0499) or by a hyphen and at
+/// least three digits (GW-1002). Soft: other hyphenated or dotted words whose parts have at
+/// least two characters (kube-proxy, nginx.conf), letter-digit mixtures (x509, UTF-8, ERR-42)
+/// and decimals. Leading and trailing `.`, `:` and `-` are sentence punctuation.
 pub fn identifiers(query: &str) -> Vec<Identifier> {
     let normalized = crate::embedding::normalize_punctuation(query);
     let mut found: Vec<Identifier> = Vec::new();
@@ -257,12 +259,22 @@ fn classify(word: &str) -> Option<bool> {
     let code = (parts.len() == 1 && {
         let split = word.find(|c: char| c.is_ascii_digit()).unwrap_or(word.len());
         (1..=8).contains(&split) && letters(&word[..split]) && word.len() - split >= 4 && digits(&word[split..])
-    }) || (word.contains('-') && !word.contains('.') && parts.len() >= 2 && letters(parts[0]) && parts[0].len() <= 8 && parts[1..].iter().all(|part| digits(part)));
-    if version || code { return Some(false); }
+    }) || (word.contains('-') && !word.contains('.') && parts.len() >= 2 && letters(parts[0]) && parts[0].len() <= 8 && parts[1..].iter().all(|part| digits(part))
+        && parts.last().is_some_and(|part| part.len() >= 3));
+    if version || code { return Some(true); }
     let mixed = word.bytes().any(|byte| byte.is_ascii_digit()) && word.bytes().any(|byte| byte.is_ascii_alphabetic());
     let joined = parts.len() >= 2 && parts.iter().all(|part| part.len() >= 2) && word.bytes().any(|byte| byte.is_ascii_alphabetic());
     let decimal = parts.len() == 2 && word.contains('.') && parts.iter().all(|part| digits(part));
     (mixed || joined || decimal).then_some(false)
+}
+
+/// Whether lowercase `text` contains the identifier `literal` as a whole word: no ASCII
+/// letter, digit or `_` directly before or after it, so 3.10.2 does not match 13.10.25.
+/// Han text may touch it: 错误码gw-1002 names gw-1002.
+pub fn contains_identifier(text: &str, literal: &str) -> bool {
+    if literal.is_empty() { return false; }
+    let joined = |character: Option<char>| character.is_some_and(|character| character.is_ascii_alphanumeric() || character == '_');
+    text.match_indices(literal).any(|(start, _)| !joined(text[..start].chars().next_back()) && !joined(text[start + literal.len()..].chars().next()))
 }
 
 /// Lowercase literals of the hard identifiers a result's source must contain.
@@ -451,13 +463,22 @@ mod tests {
     #[test]
     fn identifiers_are_classified_by_shape() {
         let found = |query: &str| identifiers(query).into_iter().map(|identifier| (identifier.literal, identifier.hard)).collect::<Vec<_>>();
-        assert_eq!(found("GW-1002 是什么原因"), vec![("gw-1002".into(), false)]);
-        assert_eq!(found("What changed in 3.10.2?"), vec![("3.10.2".into(), false)]);
-        assert_eq!(found("E0499 和 x509 的区别"), vec![("e0499".into(), false), ("x509".into(), false)]);
+        assert_eq!(found("GW-1002 是什么原因"), vec![("gw-1002".into(), true)]);
+        assert_eq!(found("What changed in 3.10.2?"), vec![("3.10.2".into(), true)]);
+        assert_eq!(found("E0499 和 x509 的区别"), vec![("e0499".into(), true), ("x509".into(), false)]);
+        assert_eq!(found("UTF-8 和 127.0.0.1"), vec![("127.0.0.1".into(), true), ("utf-8".into(), false)]);
         assert_eq!(found("kube-proxy and nginx.conf, e.g. foo"), vec![("kube-proxy".into(), false), ("nginx.conf".into(), false)]);
         assert_eq!(found("ERR-42: max_connections."), vec![("err-42".into(), false), ("max_connections".into(), true)]);
         assert_eq!(found("error 137 at 0.5 percent"), vec![("0.5".into(), false)]);
         assert!(found("plain words, P99 is soft").iter().all(|(literal, hard)| literal == "p99" && !hard));
+    }
+
+    #[test]
+    fn identifiers_match_whole_words_only() {
+        assert!(contains_identifier("see 3.10.2.", "3.10.2"));
+        assert!(!contains_identifier("see 13.10.25", "3.10.2"));
+        assert!(contains_identifier("错误码gw-1002出现", "gw-1002"));
+        assert!(!contains_identifier("e05021", "e0502"));
     }
 
     #[test]

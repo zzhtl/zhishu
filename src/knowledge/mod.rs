@@ -118,7 +118,8 @@ impl Knowledge {
     pub fn set_gate(&mut self, gate: Gate) { self.gate = gate; }
 
     /// Every full-text candidate and the `limit` nearest passages of a query with their raw
-    /// signals, before thresholds, the coverage gate, anchors and fusion.
+    /// signals, before thresholds, the coverage gate and fusion. Passages whose source lacks
+    /// a hard identifier of the query are left out, as retrieve leaves them out.
     #[doc(hidden)]
     pub fn candidate_signals(&mut self, request: &RetrieveRequest, vector: &[f32], limit: usize) -> Result<Vec<CandidateSignal>> {
         request.validate()?;
@@ -130,10 +131,14 @@ impl Knowledge {
         ids.extend(lexical.iter().map(|candidate| candidate.id));
         ids.sort_unstable(); ids.dedup();
         let mut chunks = self.db.chunks(&ids, true)?;
+        let anchors = crate::store::identifier_anchors(&request.query);
         let mut signals = Vec::new();
         for id in ids {
             let Some((chunk, true)) = chunks.remove(&id) else { continue; };
             if !request.filter.tags.iter().all(|tag| chunk.tags.contains(tag)) { continue; }
+            // Passages that retrieve drops for a missing hard identifier never reach the gate.
+            let text = format!("{}\n{}", chunk.title, chunk.text).to_ascii_lowercase();
+            if !anchors.iter().all(|anchor| text.contains(anchor.as_str())) && !self.db.version_contains(&chunk.version, &anchors)? { continue; }
             signals.push(CandidateSignal { chunk_id: id, source_id: chunk.source_id, kind: chunk.kind, section: chunk.location.section, start: chunk.location.start,
                 text: chunk.text, lexical: lexical.iter().position(|candidate| candidate.id == id).map(|position| (position, lexical[position].coverage)),
                 anchored: lexical.iter().any(|candidate| candidate.id == id && candidate.anchored),
@@ -179,6 +184,16 @@ impl Knowledge {
         let mut per_source: HashMap<String, usize> = HashMap::new();
         let mut chunks = self.db.chunks(&ranked.iter().map(|(id, _)| *id).collect::<Vec<_>>(), true)?;
         self.last_retrieve.chunk_queries += 1;
+        let identifiers = crate::lexical::identifiers(&request.query);
+        if !identifiers.is_empty() {
+            // Passages that themselves contain every identifier of the query (hard or soft)
+            // rank before the rest; the order inside each tier is unchanged.
+            let complete: HashSet<i64> = ranked.iter().map(|(id, _)| *id).filter(|id| chunks.get(id).is_some_and(|(chunk, _)| {
+                let text = format!("{}\n{}", chunk.title, chunk.text).to_ascii_lowercase();
+                identifiers.iter().all(|identifier| crate::lexical::contains_identifier(&text, &identifier.literal))
+            })).collect();
+            ranked.sort_by_key(|(id, _)| !complete.contains(id));
+        }
         for (id, (rank, similarity)) in ranked {
             let Some((chunk, true)) = chunks.remove(&id) else { continue; };
             if !anchors.is_empty() {

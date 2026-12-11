@@ -431,8 +431,8 @@ fn excerpt_end(text: &str, characters: usize) -> usize {
     text.char_indices().nth(characters).map_or(text.len(), |(i,_)| i)
 }
 
-/// Hard identifiers a result must contain literally (names with `_` or `::`). The legacy
-/// search and the unified retrieval share this extraction.
+/// Hard identifiers a result must contain literally (names with `_` or `::`, versions,
+/// addresses and error codes). The legacy search and the unified retrieval share this extraction.
 pub fn identifier_anchors(query: &str) -> Vec<String> { lexical::identifier_anchors(query) }
 
 /// Analysed text of the legacy body column: body, project, applicability and tags.

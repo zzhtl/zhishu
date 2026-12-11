@@ -157,6 +157,23 @@ fn retrieve_identifier_anchor_may_occur_elsewhere_in_the_source() {
 }
 
 #[test]
+fn passages_containing_every_identifier_rank_first() {
+    // c19 of assets/retrieve-fixtures.json: the passage that names only one of the two
+    // identifiers is more similar, the answering passage names both.
+    let mut fixture = Fixture::new();
+    let id = fixture.experience("运行时", &[("current_thread 运行时只有一个工作线程，适合测试", 0.95), ("current_thread 运行时里调用 block_in_place 会 panic，改用 spawn_blocking", 0.9)]);
+    let retrieval = fixture.retrieve("block_in_place 能在 current_thread 运行时里用吗", 5);
+    assert_eq!(sources(&retrieval), vec![id.clone(), id]);
+    assert!(retrieval["hits"][0]["excerpt"].as_str().unwrap().contains("block_in_place"), "{retrieval}");
+    // Versions and error codes are hard identifiers: one the source lacks excludes it.
+    let gateway = fixture.experience("网关", &[("GW-1002 表示上游连接被重置，3.10.2 起会自动重试", 0.95)]);
+    assert_eq!(sources(&fixture.retrieve("GW-1002 是什么原因", 5)), vec![gateway.clone()]);
+    assert_eq!(sources(&fixture.retrieve("3.10.2 修复了什么", 5)), vec![gateway]);
+    assert!(sources(&fixture.retrieve("GW-9999 是什么原因", 5)).is_empty());
+    assert!(sources(&fixture.retrieve("3.11.0 修复了什么", 5)).is_empty());
+}
+
+#[test]
 fn unusable_vector_index_degrades_to_full_text_search() {
     let mut fixture = Fixture::new();
     let id = fixture.experience("缓存", &[("cache stampede 时使用互斥锁", 0.9)]);

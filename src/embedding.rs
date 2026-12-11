@@ -10,7 +10,7 @@ pub const THRESHOLD: f64 = 0.88;
 pub const ASCII_THRESHOLD: f64 = 0.747;
 pub const LEXICAL_BONUS: f64 = 0.05;
 pub const CANDIDATE_WINDOW: f64 = 0.01;
-pub const RETRIEVAL_POLICY: &str = "e5-hybrid-exact-v2";
+pub const RETRIEVAL_POLICY: &str = "e5-hybrid-exact-v3";
 
 /// Share of non-Latin text units at or above which the stricter threshold applies.
 pub const NON_LATIN_SHARE: f64 = 0.3;
