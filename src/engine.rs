@@ -68,7 +68,7 @@ impl Engine {
                 Err(error) => { reasons.push(format!("model_unavailable: {error}; results use full-text search only")); None }
             }
         };
-        let mut result = self.knowledge.retrieve(request, vector.as_deref())?;
+        let mut result = self.knowledge.retrieve_with(request, vector.as_deref(), reasons.iter().any(|reason| reason.starts_with("query_truncated")))?;
         if let Some(reason) = result.degraded_reason.take() { reasons.push(reason); }
         result.degraded = false;
         for reason in reasons { result.degrade(reason); }

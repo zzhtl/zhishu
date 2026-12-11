@@ -116,6 +116,18 @@ fn vector_window_stops_at_the_threshold_and_keeps_the_same_results() {
 }
 
 #[test]
+fn truncated_queries_admit_full_text_candidates_without_the_coverage_requirement() {
+    let mut fixture = Fixture::new();
+    let id = fixture.experience("pasted log", &[("upstream connection reset by peer", 0.2)]);
+    // Most words of the query occur in no passage, so the only match covers little of it.
+    let request = request("worker heartbeat delayed scheduler slot upstream connection reset", 5);
+    let complete = fixture.knowledge.retrieve(&request, Some(&vector(1.0))).unwrap();
+    assert!(complete.hits.is_empty());
+    let truncated = fixture.knowledge.retrieve_with(&request, Some(&vector(1.0)), true).unwrap();
+    assert_eq!(sources(&serde_json::to_value(truncated).unwrap()), vec![id]);
+}
+
+#[test]
 fn vector_window_still_widens_past_filtered_passages() {
     let mut fixture = Fixture::new();
     let mut stale = Vec::new();
@@ -130,7 +142,8 @@ fn vector_window_still_widens_past_filtered_passages() {
         let chunks = vec![EmbeddedChunk { start: 0, end: input.body.len(), vector: vector(0.1) }];
         fixture.store.put(id, &input, Some(1), &chunks, embedding::FINGERPRINT).unwrap();
     }
-    let current: Vec<String> = (0..5).map(|i| fixture.experience(&format!("current {i}"), &[("current passage", 0.9 - 0.01 * i as f32)])).collect();
+    // Above every semantic threshold of the gate, below the stale passages.
+    let current: Vec<String> = (0..5).map(|i| fixture.experience(&format!("current {i}"), &[("current passage", 0.95 - 0.01 * i as f32)])).collect();
     assert_eq!(sources(&fixture.retrieve("anything relevant", 10)), current);
     assert_eq!(fixture.knowledge.last_retrieve_stats().vector_rounds, 2);
 }

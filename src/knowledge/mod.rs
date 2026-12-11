@@ -154,6 +154,13 @@ impl Knowledge {
     /// Full-text and vector candidates fused by RRF. If the vector index cannot be opened or
     /// queried, the full-text results are returned and the response is marked degraded.
     pub fn retrieve(&mut self, request: &RetrieveRequest, vector: Option<&[f32]>) -> Result<Retrieval> {
+        self.retrieve_with(request, vector, false)
+    }
+
+    /// Like `retrieve`; `truncated` says the vector covers only the beginning of the query.
+    /// The rest of such a query is judged by full-text search alone, so its candidates skip
+    /// the coverage requirement, which was calibrated on questions within the model window.
+    pub fn retrieve_with(&mut self, request: &RetrieveRequest, vector: Option<&[f32]>, truncated: bool) -> Result<Retrieval> {
         request.validate()?;
         let start = Instant::now();
         self.last_retrieve = RetrieveStats::default();
@@ -169,7 +176,7 @@ impl Knowledge {
         }
         // A full-text candidate without semantic support must contain enough of the query.
         let supported: HashSet<i64> = semantic.iter().filter(|(_, _, above)| *above).map(|(id, _, _)| *id).collect();
-        let admitted: Vec<i64> = lexical.iter().filter(|candidate| candidate.coverage >= self.gate.coverage || candidate.anchored || supported.contains(&candidate.id))
+        let admitted: Vec<i64> = lexical.iter().filter(|candidate| truncated || candidate.coverage >= self.gate.coverage || candidate.anchored || supported.contains(&candidate.id))
             .map(|candidate| candidate.id).collect();
         let mut ranks: HashMap<i64, (f64, Option<f64>)> = HashMap::new();
         for (index, id) in admitted.iter().enumerate() { ranks.insert(*id, (1.0 / (61 + index) as f64, None)); }
