@@ -66,6 +66,10 @@ name = "zhishu-desktop"
 path = "src/bin/desktop.rs"
 required-features = ["desktop"]
 
+[[example]]
+name = "evaluate_retrieve"
+required-features = ["server"]
+
 [profile.release]
 lto = "thin"
 strip = "debuginfo"

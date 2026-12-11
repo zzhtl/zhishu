@@ -4,11 +4,16 @@ use clap::Parser;
 use serde::{Deserialize,Serialize};
 use zhishu::{embedding::{Embedder,FINGERPRINT,THRESHOLD,ASCII_THRESHOLD},model::*,store::Store};
 
+#[path = "support/provenance.rs"]
+mod provenance;
+
 #[derive(Parser)]
 struct Args {
     #[arg(long)] model_dir: PathBuf,
     #[arg(long)] calibrate: bool,
     #[arg(long)] output: Option<PathBuf>,
+    /// Labelled corpus in the retrieval-fixtures.json format; defaults to that file.
+    #[arg(long)] fixtures: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -75,7 +80,9 @@ fn main() -> anyhow::Result<()> {
     let directory = tempfile::tempdir_in(root)?;
     let mut store = Store::open(&directory.path().join("db"))?;
     let mut embedder = Embedder::load(&args.model_dir)?;
-    let fixture:Fixture = serde_json::from_str(include_str!("../assets/retrieval-fixtures.json"))?;
+    let fixture_path = args.fixtures.clone().unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/retrieval-fixtures.json"));
+    let fixture_bytes = std::fs::read(&fixture_path)?;
+    let fixture:Fixture = serde_json::from_slice(&fixture_bytes)?;
     let mut keys = HashMap::new();
     for entry in fixture.entries {
         let id = uuid::Uuid::now_v7().to_string();
@@ -124,7 +131,9 @@ fn main() -> anyhow::Result<()> {
     let regression_metrics = metrics(&regression,None);
     let report = serde_json::json!({"model":FINGERPRINT,"threshold":chosen,"configured_threshold":THRESHOLD,
         "calibration":metrics(&calibration,Some(chosen)),"evaluation":measured,"calibration_observations":calibration,"evaluation_observations":evaluation,"production_observations":production,"keyword_regression":regression_metrics,"keyword_observations":regression,
-        "scope":"Synthetic, manually labelled regression corpus; not an open-domain accuracy guarantee"});
+        "scope":"Synthetic, manually labelled regression corpus; not an open-domain accuracy guarantee",
+        "environment":provenance::environment(),"source":provenance::source(),"retrieval_policy":zhishu::embedding::RETRIEVAL_POLICY,
+        "fixtures":{"path":provenance::display_path(&fixture_path),"sha256":provenance::sha256(&fixture_bytes)},"corpus":{"entries":store.count()?,"chunks":store.chunk_count()?}});
     if let Some(path) = args.output { std::fs::write(path,serde_json::to_vec_pretty(&report)?)?; }
     println!("{}",serde_json::to_string_pretty(&serde_json::json!({"threshold":chosen,"calibration":report["calibration"],"evaluation":report["evaluation"],"keyword_regression":report["keyword_regression"]}))?);
     anyhow::ensure!(measured.empty_correct==measured.empty_queries && measured.precision>=0.95 && measured.recall_at_5>=0.8,

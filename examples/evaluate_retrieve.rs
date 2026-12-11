@@ -1,0 +1,552 @@
+//! Labelled evaluation of the unified `retrieve` path and the legacy `search` path.
+//!
+//! Synthetic mode (default) builds a temporary corpus from the fixture's documents and
+//! experiences. `--data-dir` evaluates a snapshot copy of an existing data directory:
+//! the source is only read, and the program refuses to run while its worker is active.
+//! Run in release mode with --model-dir pointing to the pinned model from `zhishu init`.
+//! The report measures current behaviour; it contains no acceptance thresholds.
+use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::{Path, PathBuf}, time::{Duration, Instant}};
+use anyhow::{Context, Result, bail, ensure};
+use clap::Parser;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use zhishu::{embedding::{self, Embedder}, knowledge::{Knowledge, ingest, types::{ImportOptions, Location, RetrieveRequest}},
+    model::*, paths::Paths, store::Store};
+
+#[path = "support/provenance.rs"]
+mod provenance;
+
+#[derive(Parser)]
+struct Args {
+    /// Verified model directory, e.g. <data-dir>/model after `zhishu init`.
+    #[arg(long)] model_dir: PathBuf,
+    /// Labelled queries; defaults to assets/retrieve-fixtures.json.
+    #[arg(long)] fixtures: Option<PathBuf>,
+    /// Evaluate a snapshot of this existing data directory instead of building a corpus.
+    #[arg(long)] data_dir: Option<PathBuf>,
+    #[arg(long)] output: Option<PathBuf>,
+    /// Timed passes over every query; quality metrics come from the first pass.
+    #[arg(long, default_value_t = 3)] repeat: usize,
+    /// Result limit for both paths (10..=50); Recall@10 and MRR@10 need at least 10.
+    #[arg(long, default_value_t = 10)] limit: usize,
+}
+
+#[derive(Deserialize)]
+struct Fixture {
+    #[serde(default)] description: String,
+    #[serde(default)] synthetic: bool,
+    #[serde(default)] source_tag: Option<String>,
+    #[serde(default)] experiences: Vec<FixtureExperience>,
+    #[serde(default)] documents: Vec<FixtureDocument>,
+    #[serde(default)] calibration: Vec<LabelledQuery>,
+    #[serde(default)] evaluation: Vec<LabelledQuery>,
+}
+
+#[derive(Deserialize)]
+struct FixtureExperience {
+    key: String, title: String, body: String,
+    #[serde(default)] project: String, #[serde(default)] tags: Vec<String>, #[serde(default)] applicability: String,
+}
+
+#[derive(Deserialize)]
+struct FixtureDocument {
+    key: String, path: PathBuf,
+    #[serde(default)] title: String, #[serde(default)] project: String, #[serde(default)] tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct LabelledQuery {
+    id: String, query: String,
+    #[serde(default)] categories: Vec<String>,
+    #[serde(default)] filter: Filter,
+    #[serde(default)] expected: Vec<Expectation>,
+}
+
+#[derive(Deserialize)]
+struct Expectation {
+    /// Fixture key in synthetic mode; a real source_id with --data-dir.
+    source: String,
+    #[serde(default)] section: Option<String>,
+    #[serde(default)] anchor: Option<String>,
+}
+
+struct Target { source_id: String, kind: String, section: Option<String>, anchor: Option<String> }
+
+impl Target {
+    fn matches(&self, hit: &Hit) -> bool {
+        hit.source_id == self.source_id && self.section.as_ref().is_none_or(|section| hit.section.as_ref() == Some(section))
+            && self.anchor.as_ref().is_none_or(|anchor| hit.excerpt.contains(anchor.as_str()))
+    }
+}
+
+struct Case { split: &'static str, id: String, query: String, categories: Vec<String>, filter: Filter, targets: Vec<Target> }
+
+impl Case {
+    fn group(&self) -> &'static str {
+        let kinds: BTreeSet<_> = self.targets.iter().map(|target| target.kind.as_str()).collect();
+        match (kinds.contains("document"), kinds.contains("experience")) {
+            (false, false) => "negative", (true, false) => "document", (false, true) => "experience", (true, true) => "mixed",
+        }
+    }
+    fn language(&self) -> &'static str {
+        if self.query.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) { "zh" } else { "en" }
+    }
+}
+
+struct Hit { source_id: String, kind: String, section: Option<String>, start: usize, excerpt: String }
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Route { RetrieveDefault, RetrieveKeyword, SearchHybrid, SearchKeyword }
+
+impl Route {
+    const ALL: [Route; 4] = [Route::RetrieveDefault, Route::RetrieveKeyword, Route::SearchHybrid, Route::SearchKeyword];
+    fn name(self) -> &'static str {
+        match self { Route::RetrieveDefault => "retrieve.default", Route::RetrieveKeyword => "retrieve.keyword", Route::SearchHybrid => "search.hybrid", Route::SearchKeyword => "search.keyword" }
+    }
+    fn is_search(self) -> bool { matches!(self, Route::SearchHybrid | Route::SearchKeyword) }
+}
+
+struct Corpus {
+    store: Store,
+    knowledge: Knowledge,
+    /// source_id -> (kind, fixture key or source_id) for every labelled source.
+    sources: HashMap<String, (String, String)>,
+    _directory: tempfile::TempDir,
+}
+
+struct Outcome { hits: Vec<Hit>, total: Duration, embedding: Option<Duration>, policy: String }
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    ensure!((10..=50).contains(&args.limit) && args.repeat >= 1, "--limit must be 10..50 and --repeat at least 1");
+    let fixture_path = args.fixtures.clone().unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/retrieve-fixtures.json"));
+    let fixture_bytes = std::fs::read(&fixture_path).with_context(|| format!("Read fixtures {}", fixture_path.display()))?;
+    let fixture: Fixture = serde_json::from_slice(&fixture_bytes).context("Parse fixtures")?;
+    let started = Instant::now();
+    let model_load = Instant::now();
+    let mut embedder = Embedder::load(&args.model_dir).context("Load the pinned embedding model")?;
+    let model_load = model_load.elapsed();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/evaluation");
+    std::fs::create_dir_all(&root)?;
+    let directory = tempfile::tempdir_in(&root)?;
+    let ingest_started = Instant::now();
+    let (mut corpus, keys, documents) = match &args.data_dir {
+        Some(source) => {
+            ensure!(fixture.experiences.is_empty() && fixture.documents.is_empty(), "--data-dir uses the existing corpus; remove experiences/documents from the fixtures");
+            let copied = snapshot(source, directory.path())?;
+            let (store, knowledge) = open(directory.path())?;
+            store.check_model(embedding::FINGERPRINT)?;
+            let corpus = Corpus { store, knowledge, sources: HashMap::new(), _directory: directory };
+            (corpus, HashMap::new(), json!({"mode":"data_dir_snapshot","copied_bytes":copied}))
+        }
+        None => build(&fixture, &fixture_path, directory, &mut embedder)?,
+    };
+    let ingest_seconds = ingest_started.elapsed().as_secs_f64();
+    let cases = resolve(&fixture, &keys, &mut corpus)?;
+    ensure!(!cases.is_empty(), "The fixture contains no calibration or evaluation queries");
+    let corpus_report = corpus_statistics(&corpus, documents)?;
+
+    // Warm lazily initialized indexes (LanceDB table, legacy vector cache) before timing.
+    let mut first_query_ms = BTreeMap::new();
+    for route in Route::ALL {
+        for (index, case) in cases.iter().take(3).enumerate() {
+            let outcome = execute(&mut corpus, &mut embedder, route, case, None, args.limit)?;
+            if index == 0 { first_query_ms.insert(route.name(), millis(outcome.total)); }
+        }
+    }
+    let mut tallies: BTreeMap<(Route, &str), Groups> = BTreeMap::new();
+    let mut filtered: BTreeMap<(Route, &str, &str), Tally> = BTreeMap::new();
+    let mut latency: BTreeMap<Route, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
+    let mut identities: HashMap<(Route, usize), Vec<(String, usize)>> = HashMap::new();
+    let mut unstable: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut policies: BTreeMap<&str, String> = BTreeMap::new();
+    let mut observations = Vec::new();
+    for pass in 0..args.repeat {
+        for (index, case) in cases.iter().enumerate() {
+            let mut runs = serde_json::Map::new();
+            for route in Route::ALL {
+                let outcome = execute(&mut corpus, &mut embedder, route, case, None, args.limit)?;
+                let samples = latency.entry(route).or_default();
+                samples.0.push(millis(outcome.total));
+                if let Some(embedding) = outcome.embedding { samples.1.push(millis(embedding)); }
+                let identity: Vec<_> = outcome.hits.iter().map(|hit| (hit.source_id.clone(), hit.start)).collect();
+                if pass > 0 {
+                    if identities.get(&(route, index)) != Some(&identity) { *unstable.entry(route.name()).or_default() += 1; }
+                    continue;
+                }
+                identities.insert((route, index), identity);
+                policies.insert(route.name(), outcome.policy.clone());
+                let targets = targets_for(route, case, None);
+                if route.is_search() && targets.is_empty() && case.group() != "negative" {
+                    runs.insert(route.name().into(), json!("not applicable: no experience is expected"));
+                    continue;
+                }
+                tallies.entry((route, case.split)).or_default().add(case, &targets, &outcome.hits);
+                let rank = outcome.hits.iter().position(|hit| targets.iter().any(|target| target.matches(hit))).map(|rank| rank + 1);
+                runs.insert(route.name().into(), json!({"rank":rank,"ms":(millis(outcome.total) * 10.0).round() / 10.0,
+                    "top":outcome.hits.iter().take(5).map(|hit| label(&corpus, hit)).collect::<Vec<_>>()}));
+            }
+            if pass == 0 {
+                // Kind filters, measured once: positives keep only targets of that kind.
+                for route in [Route::RetrieveDefault, Route::RetrieveKeyword] {
+                    for kind in ["document", "experience"] {
+                        let targets = targets_for(route, case, Some(kind));
+                        if targets.is_empty() && case.group() != "negative" { continue; }
+                        let outcome = execute(&mut corpus, &mut embedder, route, case, Some(kind), args.limit)?;
+                        filtered.entry((route, kind, case.split)).or_default().add(&targets, &outcome.hits);
+                    }
+                }
+                observations.push(json!({"id":case.id,"split":case.split,"query":case.query,"categories":case.categories,
+                    "expected":case.targets.iter().map(|target| target_label(&corpus, target)).collect::<Vec<_>>(),"runs":runs}));
+            }
+        }
+    }
+
+    let mut retrieve = serde_json::Map::new();
+    let mut search = serde_json::Map::new();
+    for route in Route::ALL {
+        let mut value = serde_json::Map::new();
+        value.insert("policy".into(), json!(policies.get(route.name())));
+        if route == Route::SearchHybrid { value.insert("thresholds".into(), json!({"ascii":embedding::ASCII_THRESHOLD,"other":embedding::THRESHOLD})); }
+        let (totals, embeddings) = latency.remove(&route).unwrap_or_default();
+        value.insert("latency_ms".into(), json!({"samples":totals.len(),"first_query":first_query_ms.get(route.name()),
+            "total":summary(&totals),"query_embedding":(!embeddings.is_empty()).then(|| summary(&embeddings))}));
+        value.insert("unstable_results".into(), json!(unstable.get(route.name()).copied().unwrap_or(0)));
+        for split in ["calibration", "evaluation"] {
+            if let Some(groups) = tallies.get(&(route, split)) { value.insert(split.into(), groups.report(route.is_search())); }
+        }
+        if !route.is_search() {
+            let mut kinds = serde_json::Map::new();
+            for kind in ["document", "experience"] {
+                let mut splits = serde_json::Map::new();
+                for split in ["calibration", "evaluation"] {
+                    if let Some(tally) = filtered.get(&(route, kind, split)) { splits.insert(split.into(), json!({"positives":tally.positives(),"negatives":tally.negatives()})); }
+                }
+                kinds.insert(kind.into(), Value::Object(splits));
+            }
+            value.insert("kind_filter".into(), Value::Object(kinds));
+        }
+        let (target, name) = match route {
+            Route::RetrieveDefault => (&mut retrieve, "default"), Route::RetrieveKeyword => (&mut retrieve, "keyword"),
+            Route::SearchHybrid => (&mut search, "hybrid"), Route::SearchKeyword => (&mut search, "keyword"),
+        };
+        target.insert(name.into(), Value::Object(value));
+    }
+    let count = |split| cases.iter().filter(|case| case.split == split).count();
+    let report = json!({
+        "report":"zhishu retrieval baseline","created_at_ms":now_ms(),
+        "scope":if args.data_dir.is_some() { "Snapshot of an existing data directory with the supplied labels." } else { "Synthetic, manually written corpus and labels; a regression baseline, not an open-domain accuracy guarantee." },
+        "environment":provenance::environment(),"source":provenance::source(),
+        "fixtures":{"path":provenance::display_path(&fixture_path),"sha256":provenance::sha256(&fixture_bytes),"synthetic":fixture.synthetic,"source_tag":fixture.source_tag,"description":fixture.description,
+            "calibration_queries":count("calibration"),"evaluation_queries":count("evaluation")},
+        "corpus":corpus_report,
+        "model":{"fingerprint":embedding::FINGERPRINT,"load_ms":millis(model_load)},
+        "method":{"limit":args.limit,"timed_passes":args.repeat,"warmup":"3 queries per route before timing, reported as first_query",
+            "latency":"in-process wall time per call: uncached query embedding plus retrieval or search; excludes IPC, process start and HTTP",
+            "percentiles":"nearest rank over every query of both splits and every timed pass",
+            "recall_at_k":"share of positive queries with at least one expected source/section/anchor in the top k returned hits",
+            "mrr":"mean reciprocal rank of the first matching hit within the returned list (0 when absent)",
+            "source_recall_at_10":"as recall_at_10 but only the source must match, ignoring section and anchor",
+            "source_coverage_at_10":"mean share of distinct expected sources found in the top 10; below 1 for mixed queries means one kind was missed",
+            "top1_other_kind":"positive queries whose first hit is of a kind that no expectation has",
+            "negatives":"queries without expectations; empty_rate is the share that returned no hits",
+            "search_scope":"search covers experiences only: it is scored on experience expectations and negative queries",
+            "kind_filter":"retrieve with kind=document or kind=experience; positives keep only expectations of that kind"},
+        "ingest_seconds":ingest_seconds,"elapsed_seconds":started.elapsed().as_secs_f64(),
+        "retrieve":retrieve,"search":search,"observations":observations,
+    });
+    if let Some(path) = &args.output { std::fs::write(path, serde_json::to_vec_pretty(&report)?)?; }
+    print_summary(&report);
+    Ok(())
+}
+
+fn open(root: &Path) -> Result<(Store, Knowledge)> {
+    let paths = Paths::new(Some(root.to_owned()))?;
+    // Same order as the engine: the legacy store creates the shared metadata tables.
+    let store = Store::open(&paths.database())?;
+    let knowledge = Knowledge::open(&paths)?;
+    Ok((store, knowledge))
+}
+
+fn build(fixture: &Fixture, fixture_path: &Path, directory: tempfile::TempDir, embedder: &mut Embedder) -> Result<(Corpus, HashMap<String, String>, Value)> {
+    ensure!(!fixture.experiences.is_empty() || !fixture.documents.is_empty(), "Synthetic mode requires experiences or documents in the fixtures");
+    let (mut store, mut knowledge) = open(directory.path())?;
+    let paths = Paths::new(Some(directory.path().to_owned()))?;
+    let source_tag = fixture.source_tag.clone().unwrap_or_else(|| "synthetic:retrieve-fixtures".into());
+    let mut keys = HashMap::new();
+    let mut sources = HashMap::new();
+    for entry in &fixture.experiences {
+        let id = uuid::Uuid::now_v7().to_string();
+        let input = ExperienceInput { title: entry.title.clone(), body: entry.body.clone(), project: entry.project.clone(), tags: entry.tags.clone(),
+            applicability: entry.applicability.clone(), sources: vec![source_tag.clone()], ..Default::default() };
+        // Same sequence as the engine's add operation.
+        let chunks = embedder.document(&input)?;
+        store.put(&id, &input, None, &chunks, embedding::FINGERPRINT)?;
+        knowledge.refresh_experience(&id, &store)?;
+        ensure!(keys.insert(entry.key.clone(), id.clone()).is_none(), "Duplicate fixture key {}", entry.key);
+        sources.insert(id, ("experience".to_owned(), entry.key.clone()));
+    }
+    let base = fixture_path.parent().unwrap_or(Path::new("."));
+    let mut jobs = Vec::new();
+    for document in &fixture.documents {
+        let options = ImportOptions { title: document.title.clone(), project: document.project.clone(), tags: document.tags.clone(), document_id: None, if_revision: None };
+        let job = ingest::enqueue(&knowledge.db, &paths, &base.join(&document.path), &options).with_context(|| format!("Import {}", document.path.display()))?;
+        jobs.push((document, job.id));
+    }
+    // Drive the worker's background loop until parsing, embedding, publishing and index
+    // maintenance are finished, exactly as the daemon would between requests.
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    loop {
+        knowledge.tick(&store, Some(&mut *embedder));
+        if let Some(error) = &knowledge.background_error { bail!("Background indexing failed: {error}"); }
+        if !knowledge.background_active() && knowledge.db.pending()? == 0 { break; }
+        ensure!(Instant::now() < deadline, "Indexing did not finish within 30 minutes");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut documents = Vec::new();
+    for (document, job) in jobs {
+        let state = knowledge.db.jobs(Some(job.as_str()))?.pop().context("Import job disappeared")?;
+        ensure!(state.state == "ready", "Import of {} ended as {}: {:?}", document.path.display(), state.state, state.error);
+        let (chunks, bytes, locations): (i64, i64, String) = knowledge.db.connection.query_row(
+            "SELECT v.chunk_count,v.text_bytes,v.locations FROM kb_documents d JOIN kb_versions v ON v.id=d.version_id WHERE d.id=?1", [&state.document_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let locations: Vec<Location> = serde_json::from_str(&locations)?;
+        let sections: BTreeSet<_> = locations.iter().filter_map(|location| location.section.clone()).collect();
+        documents.push(json!({"key":document.key,"path":document.path,"chunks":chunks,"text_bytes":bytes,"sections":sections.len()}));
+        ensure!(keys.insert(document.key.clone(), state.document_id.clone()).is_none(), "Duplicate fixture key {}", document.key);
+        sources.insert(state.document_id, ("document".to_owned(), document.key.clone()));
+    }
+    let corpus = Corpus { store, knowledge, sources, _directory: directory };
+    Ok((corpus, keys, json!({"mode":"synthetic","documents":documents})))
+}
+
+/// Copies the SQLite database (with any committed WAL frames) and the derived vector
+/// index. The source directory is only read; a running worker would make the copy
+/// inconsistent, so its lock is checked and held shared while copying.
+fn snapshot(source: &Path, target: &Path) -> Result<u64> {
+    let source = source.canonicalize().with_context(|| format!("Find data directory {}", source.display()))?;
+    let database = source.join("knowledge.sqlite3");
+    ensure!(database.is_file(), "{} is not a zhishu data directory", source.display());
+    let lock_path = source.join("daemon.lock");
+    let _lock = if lock_path.is_file() {
+        let file = std::fs::File::open(&lock_path)?;
+        match fs2::FileExt::try_lock_shared(&file) {
+            Ok(()) => Some(file),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => bail!("A zhishu worker is using {}; stop it (zhishu daemon stop or the serve process) before evaluating", source.display()),
+            Err(error) => return Err(error.into()),
+        }
+    } else { None };
+    let mut bytes = std::fs::copy(&database, target.join("knowledge.sqlite3"))?;
+    let wal = source.join("knowledge.sqlite3-wal");
+    if wal.is_file() { bytes += std::fs::copy(&wal, target.join("knowledge.sqlite3-wal"))?; }
+    let vectors = source.join("vectors");
+    if vectors.is_dir() { bytes += copy_tree(&vectors, &target.join("vectors"))?; }
+    else { eprintln!("warning: {} has no vectors/ index; semantic retrieval of the snapshot will be empty", source.display()); }
+    Ok(bytes)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
+    std::fs::create_dir_all(to)?;
+    let mut bytes = 0;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        // Links are not followed: the snapshot never reads outside the data directory.
+        if kind.is_dir() { bytes += copy_tree(&entry.path(), &to.join(entry.file_name()))?; }
+        else if kind.is_file() { bytes += std::fs::copy(entry.path(), to.join(entry.file_name()))?; }
+    }
+    Ok(bytes)
+}
+
+fn resolve(fixture: &Fixture, keys: &HashMap<String, String>, corpus: &mut Corpus) -> Result<Vec<Case>> {
+    let mut cases = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (split, queries) in [("calibration", &fixture.calibration), ("evaluation", &fixture.evaluation)] {
+        for query in queries {
+            ensure!(seen.insert(query.query.trim().to_owned()), "Query {} is repeated; calibration and evaluation must be distinct", query.id);
+            let mut targets = Vec::new();
+            for expectation in &query.expected {
+                let source_id = keys.get(&expectation.source).cloned().unwrap_or_else(|| expectation.source.clone());
+                if !corpus.sources.contains_key(&source_id) {
+                    let kind = source_kind(&corpus.knowledge, &source_id)?
+                        .with_context(|| format!("Query {} expects unknown source {}", query.id, expectation.source))?;
+                    corpus.sources.insert(source_id.clone(), (kind, expectation.source.clone()));
+                }
+                let kind = corpus.sources[&source_id].0.clone();
+                validate_target(&corpus.knowledge, &query.id, &source_id, expectation)?;
+                targets.push(Target { source_id, kind, section: expectation.section.clone(), anchor: expectation.anchor.clone() });
+            }
+            cases.push(Case { split, id: query.id.clone(), query: query.query.clone(), categories: query.categories.clone(), filter: query.filter.clone(), targets });
+        }
+    }
+    Ok(cases)
+}
+
+fn source_kind(knowledge: &Knowledge, id: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(knowledge.db.connection.query_row("SELECT 'document' FROM kb_documents WHERE id=?1 UNION ALL SELECT 'experience' FROM experiences WHERE id=?1 LIMIT 1", [id], |row| row.get(0)).optional()?)
+}
+
+/// Labels must point at text that exists in the indexed source; a typo would otherwise
+/// look like a retrieval miss.
+fn validate_target(knowledge: &Knowledge, query: &str, source_id: &str, expectation: &Expectation) -> Result<()> {
+    let (body, locations): (String, String) = knowledge.db.connection.query_row(
+        "SELECT v.body,v.locations FROM kb_versions v WHERE v.source_id=?1 AND v.state='ready' ORDER BY v.revision DESC LIMIT 1", [source_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .with_context(|| format!("Query {query}: source {} has no published version", expectation.source))?;
+    if let Some(section) = &expectation.section {
+        let locations: Vec<Location> = serde_json::from_str(&locations)?;
+        ensure!(locations.iter().any(|location| location.section.as_ref() == Some(section)), "Query {query}: section {section:?} does not exist in {}", expectation.source);
+    }
+    if let Some(anchor) = &expectation.anchor { ensure!(body.contains(anchor.as_str()), "Query {query}: anchor {anchor:?} does not occur in {}", expectation.source); }
+    Ok(())
+}
+
+fn targets_for<'a>(route: Route, case: &'a Case, kind: Option<&str>) -> Vec<&'a Target> {
+    let kind = if route.is_search() { Some("experience") } else { kind };
+    case.targets.iter().filter(|target| kind.is_none_or(|kind| target.kind == kind)).collect()
+}
+
+fn execute(corpus: &mut Corpus, embedder: &mut Embedder, route: Route, case: &Case, kind: Option<&str>, limit: usize) -> Result<Outcome> {
+    // Mirrors Engine::execute: vectors are computed from the trimmed query and never cached here.
+    if route.is_search() {
+        let mode = if route == Route::SearchKeyword { SearchMode::Keyword } else { SearchMode::Hybrid };
+        let request = SearchRequest { query: case.query.clone(), mode, limit, filter: case.filter.clone() };
+        request.validate()?;
+        let start = Instant::now();
+        let (hits, embedding) = if route == Route::SearchKeyword { (corpus.store.keyword_search(&request)?, None) } else {
+            let vector = embedder.query(request.query.trim())?;
+            let embedded = start.elapsed();
+            (corpus.store.ranked_search(&request, &vector, embedding::threshold(&request.query))?, Some(embedded))
+        };
+        let total = start.elapsed();
+        let hits = hits.into_iter().map(|hit| Hit { source_id: hit.experience.id, kind: "experience".into(), section: None, start: hit.excerpt_start, excerpt: hit.excerpt }).collect();
+        return Ok(Outcome { hits, total, embedding, policy: embedding::RETRIEVAL_POLICY.into() });
+    }
+    let request = RetrieveRequest { query: case.query.clone(), filter: case.filter.clone(), kind: kind.map(str::to_owned), limit,
+        keyword: route == Route::RetrieveKeyword, exact: false };
+    request.validate()?;
+    let start = Instant::now();
+    let vector = if request.keyword { None } else { Some(embedder.query(request.query.trim())?) };
+    let embedding = vector.is_some().then(|| start.elapsed());
+    let result = corpus.knowledge.retrieve(&request, vector.as_deref())?;
+    let total = start.elapsed();
+    let hits = result.hits.into_iter().map(|hit| Hit { source_id: hit.source_id, kind: hit.kind, section: hit.location.section, start: hit.location.start, excerpt: hit.excerpt }).collect();
+    Ok(Outcome { hits, total, embedding, policy: result.policy })
+}
+
+fn label(corpus: &Corpus, hit: &Hit) -> String {
+    let name = corpus.sources.get(&hit.source_id).map_or(hit.source_id.as_str(), |(_, key)| key.as_str());
+    match &hit.section {
+        Some(section) => format!("{name}#{section}"),
+        None if hit.kind == "document" => format!("{name}@{}", hit.start),
+        None => name.to_owned(),
+    }
+}
+
+fn target_label(corpus: &Corpus, target: &Target) -> String {
+    let name = corpus.sources.get(&target.source_id).map_or(target.source_id.as_str(), |(_, key)| key.as_str());
+    match (&target.section, &target.anchor) {
+        (Some(section), _) => format!("{name}#{section}"),
+        (None, Some(anchor)) => format!("{name}~{anchor}"),
+        (None, None) => name.to_owned(),
+    }
+}
+
+fn corpus_statistics(corpus: &Corpus, documents: Value) -> Result<Value> {
+    let connection = &corpus.knowledge.db.connection;
+    let count = |sql: &str| -> Result<i64> { Ok(connection.query_row(sql, [], |row| row.get(0))?) };
+    let mut statement = connection.prepare("SELECT v.kind,count(*) FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE v.state='ready' GROUP BY v.kind ORDER BY v.kind")?;
+    let chunks: BTreeMap<String, i64> = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+    Ok(json!({"documents":count("SELECT count(*) FROM kb_documents")?,"experiences":corpus.store.count()?,
+        "document_text_bytes":count("SELECT coalesce(sum(v.text_bytes),0) FROM kb_documents d JOIN kb_versions v ON v.id=d.version_id")?,
+        "unified_chunks":chunks.values().sum::<i64>(),"unified_chunks_by_kind":chunks,"legacy_experience_chunks":corpus.store.chunk_count()?,
+        "indexing_pending":corpus.knowledge.db.pending()?,"source":documents}))
+}
+
+#[derive(Default)]
+struct Tally {
+    positives: usize, at5: usize, at10: usize, source_at10: usize, reciprocal: f64, coverage: f64, empty: usize, other_kind: usize,
+    negatives: usize, negatives_empty: usize, negative_hits: usize,
+}
+
+impl Tally {
+    fn add(&mut self, targets: &[&Target], hits: &[Hit]) {
+        if targets.is_empty() {
+            self.negatives += 1;
+            self.negatives_empty += usize::from(hits.is_empty());
+            self.negative_hits += hits.len();
+            return;
+        }
+        self.positives += 1;
+        let rank = hits.iter().position(|hit| targets.iter().any(|target| target.matches(hit)));
+        self.at5 += usize::from(rank.is_some_and(|rank| rank < 5));
+        self.at10 += usize::from(rank.is_some_and(|rank| rank < 10));
+        self.reciprocal += rank.map_or(0.0, |rank| 1.0 / (rank + 1) as f64);
+        self.source_at10 += usize::from(hits.iter().take(10).any(|hit| targets.iter().any(|target| target.source_id == hit.source_id)));
+        let sources: BTreeSet<_> = targets.iter().map(|target| target.source_id.as_str()).collect();
+        let covered = sources.iter().filter(|source| targets.iter().any(|target| target.source_id == **source && hits.iter().take(10).any(|hit| target.matches(hit)))).count();
+        self.coverage += covered as f64 / sources.len() as f64;
+        self.empty += usize::from(hits.is_empty());
+        self.other_kind += usize::from(hits.first().is_some_and(|top| !targets.iter().any(|target| target.kind == top.kind)));
+    }
+
+    fn positives(&self) -> Value {
+        if self.positives == 0 { return Value::Null; }
+        let share = |count: usize| round(count as f64 / self.positives as f64);
+        json!({"queries":self.positives,"recall_at_5":share(self.at5),"recall_at_10":share(self.at10),"mrr":round(self.reciprocal / self.positives as f64),
+            "source_recall_at_10":share(self.source_at10),"source_coverage_at_10":round(self.coverage / self.positives as f64),
+            "empty_results":self.empty,"top1_other_kind":self.other_kind})
+    }
+
+    fn negatives(&self) -> Value {
+        if self.negatives == 0 { return Value::Null; }
+        json!({"queries":self.negatives,"empty":self.negatives_empty,"empty_rate":round(self.negatives_empty as f64 / self.negatives as f64),"returned_hits":self.negative_hits})
+    }
+}
+
+#[derive(Default)]
+struct Groups { overall: Tally, by_kind: BTreeMap<String, Tally>, by_category: BTreeMap<String, Tally>, by_language: BTreeMap<String, Tally> }
+
+impl Groups {
+    fn add(&mut self, case: &Case, targets: &[&Target], hits: &[Hit]) {
+        self.overall.add(targets, hits);
+        if !targets.is_empty() { self.by_kind.entry(case.group().into()).or_default().add(targets, hits); }
+        for category in &case.categories { self.by_category.entry(category.clone()).or_default().add(targets, hits); }
+        self.by_language.entry(case.language().into()).or_default().add(targets, hits);
+    }
+
+    fn report(&self, search: bool) -> Value {
+        let both = |tally: &Tally| json!({"positives":tally.positives(),"negatives":tally.negatives()});
+        let mut value = json!({"positives":self.overall.positives(),"negatives":self.overall.negatives(),
+            "by_category":self.by_category.iter().map(|(name, tally)| (name.clone(), both(tally))).collect::<serde_json::Map<_, _>>(),
+            "by_language":self.by_language.iter().map(|(name, tally)| (name.clone(), both(tally))).collect::<serde_json::Map<_, _>>()});
+        // Legacy search sees experience expectations only, so its kind groups are not comparable.
+        if !search { value["by_expected_kind"] = self.by_kind.iter().map(|(name, tally)| (name.clone(), tally.positives())).collect::<serde_json::Map<_, _>>().into(); }
+        value
+    }
+}
+
+fn summary(samples: &[f64]) -> Value {
+    if samples.is_empty() { return Value::Null; }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let rank = |p: f64| sorted[((p * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len()) - 1];
+    json!({"p50":round(rank(0.50)),"p95":round(rank(0.95)),"mean":round(sorted.iter().sum::<f64>() / sorted.len() as f64),"max":round(sorted[sorted.len() - 1])})
+}
+
+fn millis(duration: Duration) -> f64 { duration.as_secs_f64() * 1000.0 }
+fn round(value: f64) -> f64 { (value * 10000.0).round() / 10000.0 }
+
+fn print_summary(report: &Value) {
+    println!("corpus: {} documents, {} experiences, {} unified chunks", report["corpus"]["documents"], report["corpus"]["experiences"], report["corpus"]["unified_chunks"]);
+    println!("{:<18} {:<12} {:>9} {:>7} {:>7} {:>7} {:>9} {:>8} {:>8}", "route", "split", "positives", "R@5", "R@10", "MRR", "neg empty", "P50 ms", "P95 ms");
+    for (path, name) in [("retrieve", "default"), ("retrieve", "keyword"), ("search", "hybrid"), ("search", "keyword")] {
+        let route = &report[path][name];
+        for split in ["calibration", "evaluation"] {
+            let positives = &route[split]["positives"];
+            let negatives = &route[split]["negatives"];
+            let cell = |value: &Value| match value { Value::Null => "-".to_owned(), Value::Number(number) => number.as_f64().map_or_else(|| number.to_string(), |x| if x.fract() == 0.0 { format!("{x}") } else { format!("{x:.3}") }), other => other.to_string() };
+            println!("{:<18} {:<12} {:>9} {:>7} {:>7} {:>7} {:>9} {:>8} {:>8}", format!("{path}.{name}"), split, cell(&positives["queries"]), cell(&positives["recall_at_5"]), cell(&positives["recall_at_10"]),
+                cell(&positives["mrr"]), format!("{}/{}", cell(&negatives["empty"]), cell(&negatives["queries"])), cell(&route["latency_ms"]["total"]["p50"]), cell(&route["latency_ms"]["total"]["p95"]));
+        }
+    }
+}
