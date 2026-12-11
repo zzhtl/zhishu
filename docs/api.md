@@ -49,7 +49,7 @@ RPC 请求和响应沿用协议版本 1：
 
 | command | 主要字段 | data |
 |---|---|---|
-| `retrieve` | `request.query/filter/kind/limit/keyword/exact` | `hits, elapsed_ms, indexing_pending, policy, degraded, degraded_reason` |
+| `retrieve` | `request.query/filter/kind/limit/keyword/exact/rerank` | `hits, elapsed_ms, indexing_pending, policy, degraded, degraded_reason, rerank_applied, rerank_reason` |
 | `documents` | `filter, offset, limit` | 文档元数据数组，limit 1–100 |
 | `experience_summaries` | `filter, offset, limit` | 经验列表摘要，不传输整篇正文；正文仍通过 `get` 获取 |
 | `document` | `id, offset` | 元数据、正文窗口、位置、`next_offset` |
@@ -64,15 +64,25 @@ RPC 请求和响应沿用协议版本 1：
 | `optimize_index` | 无 | `queued=true`；实际完成状态另查 |
 | `query_log` | `request.before/limit/zero_hits/command`（均可省略） | `settings, total, entries, next_before`；只读 |
 
-`retrieve.kind` 为 `document`、`experience` 或空；limit 为 1–50。每条证据含 `source_id/kind/revision/title/project/tags/excerpt/location`、排名值及可用时的向量相似度和人工评分。`location.start/end` 是标准化完整正文的 UTF-8 字节范围，PDF 另有 1 开始的 `page`，Markdown 可以附带 `section`。引用和排序分数不代表内容已验证。
+`retrieve.kind` 为 `document`、`experience` 或空；limit 为 1–50。每条证据含 `source_id/kind/revision/title/project/tags/excerpt/location`、排名值及可用时的向量相似度、人工评分和重排分数 `rerank_score`。`location.start/end` 是标准化完整正文的 UTF-8 字节范围，PDF 另有 1 开始的 `page`，Markdown 可以附带 `section`。引用和排序分数不代表内容已验证。
 
 `retrieve` 在部分检索无法执行时降级而不是失败，并返回 `degraded=true` 和说明原因的 `degraded_reason`（正常时分别为 `false` 和 `null`；旧版服务的响应没有这两个字段，应按未降级处理）。原因以下列代码开头，多个原因用 `; ` 连接：
 
 - `query_truncated`：查询超过向量模型 512 token 的窗口。向量检索只使用查询开头能放入窗口的部分，全文检索仍使用完整查询。AI 粘贴的日志、堆栈也能得到结果，但后半段内容只参与全文匹配。
 - `model_unavailable`：本地向量模型缺失、校验失败或无法加载，本次只使用全文检索。
 - `vector_index_unavailable`：向量索引无法打开或查询，本次只使用全文检索。
+- `rerank_unavailable`：请求了重排（`rerank=true` 或全局设置开启），但重排模型缺失、校验失败或无法加载；结果保持融合排序。
+- `rerank_failed`：重排模型推理出错；结果保持融合排序，与不重排时完全相同。
 
 降级结果仍经过来源、修订和标识符校验，但缺少语义召回，可能漏掉只在含义上相关的资料；需要完整检索时先按原因修复模型或索引。`keyword=true` 本来就不使用向量，不会因此降级。原有 `search` 不降级：超长查询仍返回 `invalid_input`，模型缺失时语义模式仍返回 `model_unavailable`。
+
+### 重排（可选）
+
+`retrieve.rerank` 是可选布尔字段：`true` 用本机 cross-encoder 对融合排序后的候选重排，`false` 不重排，省略时按全局设置（默认关闭）。`keyword=true` 不使用模型，从不重排。重排时先把候选扩大到全局设置的候选数（默认 30，至少为 `limit`，最多 50），按（查询，标题 + 片段）逐条打分，丢弃低于无关门槛的候选，再按重排分数排序、截断到 `limit` 并重新编号 `citation`。门槛由评测程序 `examples/evaluate_retrieve.rs --rerank-calibrate` 只用标定集算出，规则见评测报告的 `method.rerank_calibration`。
+
+响应新增两个字段：`rerank_applied` 只有模型确实给候选打了分、结果按其顺序返回时才为 `true`；否则为 `false`，`rerank_reason` 说明原因，以下列代码开头：`disabled`（请求或全局设置未开启）、`keyword`、`model_missing`（未安装重排模型）、`model_unavailable`（校验失败或无法加载）、`rerank_failed`、`no_candidates`（没有可重排的候选）。旧版服务的响应没有这两个字段，应按未重排处理。重排模型缺失或出错时检索照常返回融合排序的结果，不报错；若本次请求了重排，同时按上文标记 `degraded`。重排后的证据带 `rerank_score`（0–1，模型 logit 的 sigmoid，越大越相关），未重排时为 `null`；`relevance` 仍是融合排序的分值。重排后的 `policy` 在融合策略后追加 `+rerank:<模型>@<修订>:gate<门槛 logit>`，查询日志据此记录是否应用了重排。
+
+重排模型不随 `init` 默认下载：`zhishu init --rerank-model` 下载固定修订的 BAAI/bge-reranker-base（MIT，约 1.1 GB），`zhishu init --offline-rerank-model DIR` 从目录导入；每个文件按 [重排模型清单](../assets/rerank-model-manifest.json) 校验 SHA-256，与向量模型同样严格。模型在首次重排时加载（两线程推理），300 秒未使用后释放。全局开关和候选数使用本机操作 `rerank_settings`（`update.enabled`、`update.candidates`，候选数 1–50；CLI：`zhishu rerank-settings --enable|--disable --candidates N`），保存在主库 `metadata` 表；远程 RPC 不接受这个操作。`status` 返回 `rerank` 对象：模型、修订、许可证、文件是否齐全、是否已加载、门槛和当前设置。
 
 `index_status` 的 `index_maintenance` 为 `idle/queued/running/failed`。维护失败后按指数退避自动重试：首次 1 分钟后，每次失败加倍，最长 1 小时；等待重试期间不算后台工作，按需启动的后台进程可以空闲退出。`index_maintenance_error` 是最近一次维护错误，`index_maintenance_failures` 是连续失败次数，`index_maintenance_retry_at_ms` 是下次重试的 UTC 毫秒时间（未处于失败状态时为 `null`）。`optimize_index` 会立即排队重试。维护成功后错误和重试时间清空，失败次数归零。
 
@@ -105,8 +115,8 @@ RPC 不接受服务生命周期、任意服务器路径导入、原文件路径�
 | `id`, `created_at_ms` | 递增编号、UTC 毫秒时间 |
 | `command`, `mode` | `search`：`hybrid/semantic/keyword`；`retrieve`：`default/keyword/exact`，问答检索记为 `retrieve` + `ask` |
 | `query`, `filter`, `kind`, `limit` | 请求原文与参数；`search` 只查经验，`kind` 为空 |
-| `hits`, `hit_count` | 返回顺序的 `source_id/kind/revision/chunk_id/start/end`；`search` 没有片段 ID，位置是摘要的字节范围 |
-| `elapsed_ms`, `policy` | 与响应相同的耗时；`search` 记录 `e5-hybrid-exact-v2`，`retrieve` 记录响应中的策略 |
+| `hits`, `hit_count` | 返回顺序的 `source_id/kind/revision/chunk_id/start/end`，即重排、门槛过滤和截断之后实际返回的结果；`search` 没有片段 ID，位置是摘要的字节范围 |
+| `elapsed_ms`, `policy` | 与响应相同的耗时；`search` 记录 `e5-hybrid-exact-v2`，`retrieve` 记录响应中的策略，重排过的检索带 `+rerank:` 后缀 |
 | `degraded`, `degraded_reason` | 与 `retrieve` 响应中的同名字段相同：是否因模型不可用、向量索引不可用或查询超过模型窗口而降级，以及原因（见上文 `retrieve` 的降级说明）；未降级时为 `false` 和 `null`。`search` 不降级，始终为 `false` |
 | `index_stale` | 仅 `retrieve`：查询时有已提交的经验修改或已发布片段尚未进入统一索引，结果可能缺少当前内容；导入排队和索引维护不算。与 `degraded` 相互独立，用于解释零命中或缺少新内容的查询 |
 

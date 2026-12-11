@@ -29,6 +29,22 @@ cargo build --release --bins
 
 安装后不指定 `--data-dir` 时，使用操作系统的用户数据目录；`zhishu status` 返回实际位置。首次命令按需启动一个本机后台进程，空闲 300 秒后退出释放模型内存；`zhishu daemon stop` 可提前退出。每个数据目录独立、同时仅有一个后台进程。
 
+### 可选：本地重排模型
+
+`retrieve` 可以用本机 cross-encoder 对融合排序后的候选重排，默认关闭，也不随 `init` 下载。启用前先安装固定修订的 BAAI/bge-reranker-base（MIT 许可，约 1.1 GB），版本、许可证与校验值见 [重排模型清单](assets/rerank-model-manifest.json)：
+
+```sh
+# 下载并逐个校验 SHA-256；离线安装时把已校验的 rerank-model/ 目录复制过去导入。
+zhishu init --rerank-model
+zhishu init --offline-rerank-model /path/to/rerank-model
+# 单次请求重排；--no-rerank 在全局开启时跳过。
+zhishu retrieve 'SQLite 写入锁等待多久' --rerank
+# 全局开关和候选数（1–50，默认 30）只能在本机修改。
+zhishu rerank-settings --enable --candidates 30
+```
+
+重排模型在首次重排时加载，CPU 推理两线程，300 秒未使用后释放。模型缺失、校验失败或推理出错时，检索照常返回原来的融合排序，响应以 `rerank_applied=false` 和 `rerank_reason` 说明原因，不报错也不伪造重排。字段与门槛规则见 [服务器接口](docs/api.md#重排可选)。
+
 ## AI 调用契约
 
 CLI 结果为单个 JSON 对象，stdout 只输出结果，诊断写 stderr。`protocol_version=1`；成功退出码为 0，运行失败为 1，命令参数错误为 2。
@@ -190,6 +206,8 @@ cargo test -p xtask deployment_preserves_data_and_uses_isolated_desktop_location
 cargo run --release --example evaluate -- --model-dir .local/validation/model --output .local/retrieval-report.json
 # 统一检索 retrieve（默认与 keyword=true）和旧 search 的标注评测：合成中英文文档 + 经验，在临时目录建库。
 cargo run --release --example evaluate_retrieve -- --model-dir .local/validation/model --output .local/retrieve-report.json
+# 加评 retrieve.rerank 路线；--rerank-calibrate 只用标定集确定无关门槛，--rerank-model 换用 src/rerank.rs 里登记的其他候选模型（如 jina-reranker-v2-base-multilingual）对比。
+cargo run --release --example evaluate_retrieve -- --model-dir .local/validation/model --rerank .local/validation/rerank-model --rerank-calibrate --output .local/retrieve-rerank-report.json
 # 合成规模性能测试：包含查询向量化，不使用查询向量缓存。模板正文 + 独立扰动向量，不冒充真实经验。
 cargo run --release --example benchmark -- --data-dir .local/benchmark --model-dir .local/validation/model --entries 100000 --queries 30 --output .local/benchmark.json
 ```
