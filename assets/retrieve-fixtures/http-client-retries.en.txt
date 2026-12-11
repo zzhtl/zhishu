@@ -1,0 +1,37 @@
+HTTP client retry and timeout guide (synthetic)
+
+Synthetic material written for the zhishu retrieval evaluation. It contains general technical guidance only and does not describe a real service, vendor or incident.
+
+TIMEOUTS
+
+Every outbound HTTP call needs explicit timeouts. Use a short connect timeout, typically one to three seconds, because a host that does not accept the TCP connection quickly is usually unreachable. Use a separate read timeout for the time between received bytes, and an overall deadline for the whole request including retries. Without an overall deadline, three retries with a thirty second read timeout can keep a user request waiting for two minutes.
+
+When a timeout happens after the request was sent, the client does not know whether the server processed it. The request may have been executed and only the response was lost. Treat such a result as unknown, not as failed.
+
+WHICH REQUESTS MAY BE RETRIED
+
+Retry automatically only when repeating the request cannot create a second effect. GET, HEAD, PUT and DELETE are defined as idempotent, although the server implementation must actually honour that. A POST that creates a resource should carry an Idempotency-Key header with a value generated once per logical operation; the server stores the key with the result and returns the stored result when the same key arrives again. Without such a key, check whether the resource exists before sending the POST again.
+
+Retry on connection errors such as ECONNRESET and ETIMEDOUT, and on HTTP 502, 503 and 504. Do not retry 400, 401, 403, 404 or 422: the same request will fail in the same way.
+
+HTTP 429 AND RETRY-AFTER
+
+HTTP 429 Too Many Requests means the client exceeded a rate limit. HTTP 503 Service Unavailable may also be returned during overload or maintenance. Both responses can include a Retry-After header. Its value is either a number of seconds, such as "Retry-After: 120", or an HTTP date, such as "Retry-After: Wed, 21 Oct 2026 07:28:00 GMT". Wait at least that long before the next attempt. If the delay exceeds the caller's deadline, fail fast with a clear error instead of sleeping.
+
+Rate limits are usually shared by all instances that use the same credential. If twenty workers receive 429 at the same moment and all retry after exactly one second, they will hit the limit again together. Add jitter and reduce concurrency when 429 responses persist.
+
+EXPONENTIAL BACKOFF WITH JITTER
+
+Use exponential backoff with full jitter when the server gives no Retry-After value: sleep = random(0, min(cap, base * 2^attempt)). With base = 100 ms and cap = 10 s, the upper bound grows from 100 ms to 200 ms, 400 ms and so on until it reaches ten seconds. Full jitter spreads retries from many clients over time and avoids synchronized waves.
+
+Limit the number of attempts, typically three to five, and keep a retry budget for the whole process, for example retries may add at most ten percent extra traffic. When a dependency keeps failing, a circuit breaker should stop sending requests for a cool-down period and let a single probe request test recovery.
+
+TLS CERTIFICATE ERRORS AND CLOCKS
+
+Errors such as "x509: certificate has expired or is not yet valid" or "certificate is not yet valid" are often caused by a wrong system clock rather than by the certificate. Compare the machine time with a trusted source first: check that NTP synchronization is active, for example with "timedatectl" or "chronyc tracking", and look for virtual machines that resumed from suspension with an old clock.
+
+If the clock is correct, inspect the certificate chain with "openssl s_client -connect host:443 -showcerts" and check the notBefore and notAfter dates of each certificate, including intermediates. Renew the certificate that actually expired. Never disable certificate verification to make the error disappear; that turns a visible configuration problem into a silent security hole.
+
+LOGGING
+
+Log the request method, a redacted URL, the attempt number, the status code, the Retry-After value and the total elapsed time. Do not log authorization headers, cookies or request bodies that contain personal data.

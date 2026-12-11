@@ -1,0 +1,4886 @@
+{
+  "corpus": {
+    "document_text_bytes": 27115,
+    "documents": 6,
+    "experiences": 16,
+    "indexing_pending": 0,
+    "legacy_experience_chunks": 16,
+    "source": {
+      "documents": [
+        {
+          "chunks": 8,
+          "key": "doc-sqlite",
+          "path": "retrieve-fixtures/sqlite-operations.zh.md",
+          "sections": 7,
+          "text_bytes": 6601
+        },
+        {
+          "chunks": 7,
+          "key": "doc-postgres",
+          "path": "retrieve-fixtures/postgres-connection-pool.en.md",
+          "sections": 7,
+          "text_bytes": 5114
+        },
+        {
+          "chunks": 6,
+          "key": "doc-container",
+          "path": "retrieve-fixtures/container-runbook.zh.md",
+          "sections": 6,
+          "text_bytes": 4450
+        },
+        {
+          "chunks": 3,
+          "key": "doc-http",
+          "path": "retrieve-fixtures/http-client-retries.en.txt",
+          "sections": 0,
+          "text_bytes": 4140
+        },
+        {
+          "chunks": 2,
+          "key": "doc-mq",
+          "path": "retrieve-fixtures/message-queue-consumers.zh.txt",
+          "sections": 0,
+          "text_bytes": 3433
+        },
+        {
+          "chunks": 6,
+          "key": "doc-rust",
+          "path": "retrieve-fixtures/rust-async-and-strings.zh.md",
+          "sections": 6,
+          "text_bytes": 3377
+        }
+      ],
+      "mode": "synthetic"
+    },
+    "unified_chunks": 48,
+    "unified_chunks_by_kind": {
+      "document": 32,
+      "experience": 16
+    }
+  },
+  "created_at_ms": 1796966731325,
+  "elapsed_seconds": 29.089931463,
+  "environment": {
+    "arch": "x86_64",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13400",
+    "distribution": "Ubuntu 24.04.1 LTS",
+    "embedding_intra_threads": 2,
+    "kernel": "7.0.0-44-generic",
+    "logical_cpus": 16,
+    "memory_gib": 31.1,
+    "os": "linux",
+    "profile": "release",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "fixtures": {
+    "calibration_queries": 36,
+    "description": "合成检索评测集：6 篇人工编写的中英文 Markdown/TXT 文档和 16 条经验（复制自 retrieval-fixtures.json 的 entries，key 相同）。全部为通用技术说明，不是真实资料或现场数据，不能证明开放领域准确率。calibration 用于以后调整策略时观察，evaluation 是保留评测集，两者查询互不重复。",
+    "evaluation_queries": 47,
+    "path": "assets/retrieve-fixtures.json",
+    "sha256": "be3ac947e4a9b9b60260dc343e0098e691abd5fd1a64cc1ca39133177e81d64b",
+    "source_tag": "synthetic:retrieve-fixtures:v1",
+    "synthetic": true
+  },
+  "ingest_seconds": 16.466276042,
+  "method": {
+    "kind_filter": "retrieve with kind=document or kind=experience; positives keep only expectations of that kind",
+    "latency": "in-process wall time per call: uncached query embedding plus retrieval or search; excludes IPC, process start and HTTP",
+    "limit": 10,
+    "mrr": "mean reciprocal rank of the first matching hit within the returned list (0 when absent)",
+    "negatives": "queries without expectations; empty_rate is the share that returned no hits",
+    "percentiles": "nearest rank over every query of both splits and every timed pass",
+    "recall_at_k": "share of positive queries with at least one expected source/section/anchor in the top k returned hits",
+    "search_scope": "search covers experiences only: it is scored on experience expectations and negative queries",
+    "source_coverage_at_10": "mean share of distinct expected sources found in the top 10; below 1 for mixed queries means one kind was missed",
+    "source_recall_at_10": "as recall_at_10 but only the source must match, ignoring section and anchor",
+    "timed_passes": 3,
+    "top1_other_kind": "positive queries whose first hit is of a kind that no expectation has",
+    "warmup": "3 queries per route before timing, reported as first_query"
+  },
+  "model": {
+    "fingerprint": "multilingual-e5-small:614241f622f53c4eeff9890bdc4f31cfecc418b3:fp32:mean:l2:passage-title-context:448:64:v1",
+    "load_ms": 3529.158815
+  },
+  "observations": [
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-sqlite#WAL 模式与检查点"
+      ],
+      "id": "c01",
+      "query": "WAL 文件为什么一直变大，检查点不起作用",
+      "runs": {
+        "retrieve.default": {
+          "ms": 44.6,
+          "rank": 1,
+          "top": [
+            "doc-sqlite#WAL 模式与检查点",
+            "doc-sqlite#错误码速查",
+            "doc-sqlite#连接参数建议",
+            "sqlite-lock",
+            "file-limit"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 7.4,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section",
+        "identifier"
+      ],
+      "expected": [
+        "doc-sqlite#WAL 模式与检查点"
+      ],
+      "id": "c02",
+      "query": "wal_checkpoint(TRUNCATE) 什么时候会返回 busy",
+      "runs": {
+        "retrieve.default": {
+          "ms": 19.6,
+          "rank": 1,
+          "top": [
+            "doc-sqlite#WAL 模式与检查点"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.4,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "cross_type"
+      ],
+      "expected": [
+        "sqlite-lock",
+        "doc-sqlite#写锁与 busy_timeout"
+      ],
+      "id": "c03",
+      "query": "SQLite 提示 database is locked，应该检查什么",
+      "runs": {
+        "retrieve.default": {
+          "ms": 16.0,
+          "rank": 1,
+          "top": [
+            "sqlite-lock",
+            "doc-sqlite#错误码速查",
+            "doc-sqlite#写锁与 busy_timeout",
+            "doc-sqlite#WAL 模式与检查点",
+            "doc-rust#运行时配置"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.5,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.4,
+          "rank": 1,
+          "top": [
+            "sqlite-lock"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section",
+        "identifier",
+        "trailing_punct"
+      ],
+      "expected": [
+        "doc-sqlite#写锁与 busy_timeout",
+        "doc-sqlite#错误码速查"
+      ],
+      "id": "c04",
+      "query": "SQLITE_BUSY_SNAPSHOT 是什么原因？",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.0,
+          "rank": 1,
+          "top": [
+            "doc-sqlite#错误码速查",
+            "doc-sqlite#写锁与 busy_timeout"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 2.6,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section",
+        "identifier"
+      ],
+      "expected": [
+        "doc-postgres#max_connections and server memory"
+      ],
+      "id": "c05",
+      "query": "How does max_connections affect PostgreSQL server memory?",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.5,
+          "rank": 1,
+          "top": [
+            "doc-postgres#max_connections and server memory",
+            "doc-postgres#Sizing the application pool",
+            "doc-postgres#Monitoring checklist"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.0,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-postgres#Sizing the application pool"
+      ],
+      "id": "c06",
+      "query": "How big should the application connection pool be for an 8 core database server?",
+      "runs": {
+        "retrieve.default": {
+          "ms": 16.7,
+          "rank": 1,
+          "top": [
+            "doc-postgres#Sizing the application pool",
+            "doc-postgres#Diagnosing pool exhaustion",
+            "doc-postgres#Purpose",
+            "doc-http@1573",
+            "doc-http@0"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 5.1,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section",
+        "error_message"
+      ],
+      "expected": [
+        "doc-postgres#Diagnosing pool exhaustion"
+      ],
+      "id": "c07",
+      "query": "FATAL: sorry, too many clients already",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.1,
+          "rank": 1,
+          "top": [
+            "doc-postgres#Diagnosing pool exhaustion",
+            "doc-http@1573",
+            "file-limit",
+            "doc-postgres#max_connections and server memory",
+            "doc-http@0"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 2.5,
+          "rank": 1,
+          "top": [
+            "doc-postgres#Diagnosing pool exhaustion"
+          ]
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "cross_type",
+        "cross_lingual"
+      ],
+      "expected": [
+        "pool-leak",
+        "doc-postgres#Diagnosing pool exhaustion"
+      ],
+      "id": "c08",
+      "query": "连接池耗尽，请求一直等待连接超时怎么排查",
+      "runs": {
+        "retrieve.default": {
+          "ms": 17.9,
+          "rank": 1,
+          "top": [
+            "pool-leak",
+            "uncertain-write",
+            "doc-container#文件描述符上限",
+            "doc-container#监听地址与端口发布",
+            "doc-container#内存限制与 OOMKilled"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.2,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 10.4,
+          "rank": 1,
+          "top": [
+            "pool-leak"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-container#内存限制与 OOMKilled"
+      ],
+      "id": "c09",
+      "query": "容器退出码 137 代表什么",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.3,
+          "rank": 1,
+          "top": [
+            "doc-container#内存限制与 OOMKilled",
+            "doc-container#健康检查与重启循环",
+            "oom",
+            "doc-container#文件描述符上限",
+            "container-port"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 2.7,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-container#健康检查与重启循环"
+      ],
+      "id": "c10",
+      "query": "Pod 一直 CrashLoopBackOff，启动很慢",
+      "runs": {
+        "retrieve.default": {
+          "ms": 16.3,
+          "rank": 1,
+          "top": [
+            "doc-container#健康检查与重启循环",
+            "doc-container#内存限制与 OOMKilled",
+            "doc-sqlite#WAL 模式与检查点",
+            "doc-container#监听地址与端口发布",
+            "doc-sqlite#备份与恢复"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 2.6,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-container#文件描述符上限"
+      ],
+      "id": "c11",
+      "query": "systemd 服务怎么设置 LimitNOFILE",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.8,
+          "rank": 1,
+          "top": [
+            "doc-container#文件描述符上限",
+            "container-port",
+            "doc-container#监听地址与端口发布",
+            "file-limit",
+            "rate-limit"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 2.3,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "cross_type",
+        "fullwidth_punct",
+        "cross_lingual"
+      ],
+      "expected": [
+        "container-port",
+        "doc-container#监听地址与端口发布"
+      ],
+      "id": "c12",
+      "query": "Docker container listens on 127.0.0.1，why is the published port unreachable？",
+      "runs": {
+        "retrieve.default": {
+          "ms": 17.9,
+          "rank": 1,
+          "top": [
+            "doc-container#监听地址与端口发布",
+            "container-port",
+            "doc-http@1573",
+            "doc-http@0",
+            "doc-postgres#max_connections and server memory"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 5.2,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 11.0,
+          "rank": null,
+          "top": []
+        },
+        "search.keyword": {
+          "ms": 0.2,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-http~random(0, min(cap, base * 2^attempt))"
+      ],
+      "id": "c13",
+      "query": "What sleep formula should exponential backoff with full jitter use?",
+      "runs": {
+        "retrieve.default": {
+          "ms": 13.9,
+          "rank": 1,
+          "top": [
+            "doc-http@1573",
+            "doc-postgres#Diagnosing pool exhaustion",
+            "doc-postgres#max_connections and server memory",
+            "doc-postgres#Idle transactions and leaks",
+            "doc-sqlite#连接参数建议"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.8,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-http~Do not retry 400, 401, 403, 404 or 422"
+      ],
+      "id": "c14",
+      "query": "Which HTTP status codes should not be retried?",
+      "runs": {
+        "retrieve.default": {
+          "ms": 13.7,
+          "rank": 2,
+          "top": [
+            "doc-http@2993",
+            "doc-http@0",
+            "rate-limit",
+            "doc-postgres#Idle transactions and leaks",
+            "doc-postgres#Sizing the application pool"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.1,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "cross_type"
+      ],
+      "expected": [
+        "rate-limit",
+        "doc-http~Retry-After: 120"
+      ],
+      "id": "c15",
+      "query": "HTTP 429 Too Many Requests: how long should I wait before retrying?",
+      "runs": {
+        "retrieve.default": {
+          "ms": 15.9,
+          "rank": 1,
+          "top": [
+            "doc-http@1573",
+            "doc-http@0",
+            "rate-limit",
+            "doc-postgres#Diagnosing pool exhaustion",
+            "doc-postgres#Monitoring checklist"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.5,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 9.7,
+          "rank": 1,
+          "top": [
+            "rate-limit"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-mq~应该在有限次数后转入死信队列"
+      ],
+      "id": "c16",
+      "query": "消费失败的消息什么时候应该进入死信队列",
+      "runs": {
+        "retrieve.default": {
+          "ms": 15.8,
+          "rank": 1,
+          "top": [
+            "doc-mq@1642",
+            "mq-duplicate",
+            "doc-mq@0",
+            "tls-clock",
+            "pool-leak"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.8,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-mq~关闭自动提交"
+      ],
+      "id": "c17",
+      "query": "关闭自动提交偏移量有什么用",
+      "runs": {
+        "retrieve.default": {
+          "ms": 16.0,
+          "rank": 1,
+          "top": [
+            "doc-mq@1642",
+            "doc-mq@0",
+            "doc-sqlite#WAL 模式与检查点",
+            "doc-sqlite#连接参数建议",
+            "uncertain-write"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.6,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "cross_type"
+      ],
+      "expected": [
+        "mq-duplicate",
+        "doc-mq~去重表"
+      ],
+      "id": "c18",
+      "query": "消息重复投递，怎样保证消费幂等",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.3,
+          "rank": 1,
+          "top": [
+            "mq-duplicate",
+            "doc-mq@0",
+            "uncertain-write",
+            "doc-container#内存限制与 OOMKilled",
+            "doc-sqlite#WAL 模式与检查点"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.7,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 9.4,
+          "rank": 1,
+          "top": [
+            "mq-duplicate"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section",
+        "identifier"
+      ],
+      "expected": [
+        "doc-rust#在异步任务中执行阻塞操作"
+      ],
+      "id": "c19",
+      "query": "block_in_place 能在 current_thread 运行时里用吗",
+      "runs": {
+        "retrieve.default": {
+          "ms": 19.9,
+          "rank": 1,
+          "top": [
+            "doc-rust#在异步任务中执行阻塞操作"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 5.2,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section",
+        "error_code"
+      ],
+      "expected": [
+        "doc-rust#借用检查常见错误"
+      ],
+      "id": "c20",
+      "query": "错误码 E0502 怎么解决",
+      "runs": {
+        "retrieve.default": {
+          "ms": 13.2,
+          "rank": 2,
+          "top": [
+            "doc-container#文件描述符上限",
+            "doc-rust#借用检查常见错误",
+            "doc-sqlite#错误码速查",
+            "vector-correction",
+            "tls-clock"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 2.7,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "cross_type",
+        "error_message"
+      ],
+      "expected": [
+        "utf8",
+        "doc-rust#UTF-8 字符串切片"
+      ],
+      "id": "c21",
+      "query": "Rust 截取中文字符串 panic：byte index is not a char boundary",
+      "runs": {
+        "retrieve.default": {
+          "ms": 19.4,
+          "rank": 1,
+          "top": [
+            "utf8",
+            "doc-rust#UTF-8 字符串切片",
+            "doc-rust#运行时配置",
+            "doc-rust#在异步任务中执行阻塞操作",
+            "async-blocking"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 5.3,
+          "rank": 1,
+          "top": [
+            "doc-rust#UTF-8 字符串切片"
+          ]
+        },
+        "search.hybrid": {
+          "ms": 10.3,
+          "rank": 1,
+          "top": [
+            "utf8"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "experience_only"
+      ],
+      "expected": [
+        "n-plus-one"
+      ],
+      "id": "c22",
+      "query": "列表页每条记录都单独查一次关联表，SQL 太多",
+      "runs": {
+        "retrieve.default": {
+          "ms": 20.8,
+          "rank": 1,
+          "top": [
+            "n-plus-one",
+            "doc-sqlite#连接参数建议",
+            "doc-sqlite#错误码速查",
+            "doc-sqlite#WAL 模式与检查点",
+            "doc-mq@0"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 5.9,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 9.8,
+          "rank": 1,
+          "top": [
+            "n-plus-one"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "experience_only"
+      ],
+      "expected": [
+        "tenant-cache"
+      ],
+      "id": "c23",
+      "query": "多租户共享缓存时缓存键应该包含什么",
+      "runs": {
+        "retrieve.default": {
+          "ms": 20.5,
+          "rank": 1,
+          "top": [
+            "tenant-cache",
+            "doc-sqlite#错误码速查",
+            "doc-sqlite#连接参数建议",
+            "mq-duplicate",
+            "uncertain-write"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.3,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 13.0,
+          "rank": 1,
+          "top": [
+            "tenant-cache"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "experience_only"
+      ],
+      "expected": [
+        "ime"
+      ],
+      "id": "c24",
+      "query": "桌面搜索框里中文输入法按回车选词时误触发了搜索",
+      "runs": {
+        "retrieve.default": {
+          "ms": 25.8,
+          "rank": 1,
+          "top": [
+            "ime",
+            "utf8",
+            "file-limit",
+            "doc-container#监听地址与端口发布",
+            "doc-sqlite#写锁与 busy_timeout"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 7.0,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 12.6,
+          "rank": 1,
+          "top": [
+            "ime"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.2,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "experience_only",
+        "cross_lingual"
+      ],
+      "expected": [
+        "vector-correction"
+      ],
+      "id": "c25",
+      "query": "After correcting a knowledge entry the old wrong text is still returned by search",
+      "runs": {
+        "retrieve.default": {
+          "ms": 18.0,
+          "rank": 9,
+          "top": [
+            "doc-http@2993",
+            "doc-http@1573",
+            "doc-http@0",
+            "doc-postgres#max_connections and server memory",
+            "doc-postgres#Monitoring checklist"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 5.2,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 10.3,
+          "rank": 1,
+          "top": [
+            "vector-correction"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "cross_type"
+      ],
+      "expected": [
+        "uncertain-write",
+        "doc-http~Treat such a result as unknown"
+      ],
+      "id": "c26",
+      "query": "Can I simply resend a create request after the network timed out?",
+      "runs": {
+        "retrieve.default": {
+          "ms": 20.1,
+          "rank": 1,
+          "top": [
+            "doc-http@0",
+            "doc-http@2993",
+            "doc-postgres#Monitoring checklist",
+            "rate-limit",
+            "doc-postgres#Diagnosing pool exhaustion"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.4,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 9.1,
+          "rank": null,
+          "top": [
+            "rate-limit"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section",
+        "identifier",
+        "trailing_punct",
+        "cross_lingual"
+      ],
+      "expected": [
+        "doc-postgres#max_connections and server memory"
+      ],
+      "id": "c27",
+      "query": "max_connections 默认是多少？",
+      "runs": {
+        "retrieve.default": {
+          "ms": 11.6,
+          "rank": 1,
+          "top": [
+            "doc-postgres#max_connections and server memory",
+            "doc-postgres#Monitoring checklist",
+            "doc-postgres#Sizing the application pool"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 2.3,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "cross_type",
+        "identifier",
+        "trailing_punct"
+      ],
+      "expected": [
+        "sqlite-lock",
+        "doc-sqlite#写锁与 busy_timeout"
+      ],
+      "id": "c28",
+      "query": "Explain SQLite busy_timeout.",
+      "runs": {
+        "retrieve.default": {
+          "ms": 12.0,
+          "rank": null,
+          "top": []
+        },
+        "retrieve.keyword": {
+          "ms": 1.5,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 7.6,
+          "rank": 1,
+          "top": [
+            "sqlite-lock"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "cross_type",
+        "fullwidth_punct"
+      ],
+      "expected": [
+        "sqlite-lock",
+        "doc-sqlite#写锁与 busy_timeout"
+      ],
+      "id": "c29",
+      "query": "How to fix database is locked in SQLite，any advice？",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.6,
+          "rank": 1,
+          "top": [
+            "sqlite-lock",
+            "doc-sqlite#写锁与 busy_timeout",
+            "doc-sqlite#错误码速查",
+            "doc-postgres#max_connections and server memory",
+            "doc-postgres#Sizing the application pool"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.7,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.4,
+          "rank": 1,
+          "top": [
+            "sqlite-lock"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "negative"
+      ],
+      "expected": [],
+      "id": "c30",
+      "query": "怎样腌制泡菜才不容易坏",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.2,
+          "rank": null,
+          "top": [
+            "doc-container#文件描述符上限",
+            "doc-container#日志与时间",
+            "doc-sqlite#备份与恢复",
+            "doc-container#内存限制与 OOMKilled",
+            "doc-mq@1642"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.1,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 7.0,
+          "rank": null,
+          "top": []
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "negative"
+      ],
+      "expected": [],
+      "id": "c31",
+      "query": "自驾去海边露营需要准备什么",
+      "runs": {
+        "retrieve.default": {
+          "ms": 13.6,
+          "rank": null,
+          "top": [
+            "mq-duplicate",
+            "doc-container#内存限制与 OOMKilled",
+            "doc-mq@0",
+            "container-port",
+            "doc-container#监听地址与端口发布"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.1,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 7.6,
+          "rank": null,
+          "top": []
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "negative"
+      ],
+      "expected": [],
+      "id": "c32",
+      "query": "How long should I boil an egg for a soft yolk?",
+      "runs": {
+        "retrieve.default": {
+          "ms": 12.9,
+          "rank": null,
+          "top": [
+            "doc-postgres#Diagnosing pool exhaustion",
+            "doc-postgres#Idle transactions and leaks",
+            "doc-postgres#Sizing the application pool",
+            "doc-http@1573",
+            "doc-http@0"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.7,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.4,
+          "rank": null,
+          "top": [
+            "vector-correction"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "negative"
+      ],
+      "expected": [],
+      "id": "c33",
+      "query": "What is the best time of year to visit Iceland?",
+      "runs": {
+        "retrieve.default": {
+          "ms": 12.5,
+          "rank": null,
+          "top": [
+            "doc-http@2993",
+            "doc-http@1573",
+            "doc-postgres#max_connections and server memory",
+            "doc-postgres#Diagnosing pool exhaustion",
+            "doc-postgres#Monitoring checklist"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.6,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 7.6,
+          "rank": null,
+          "top": [
+            "utc"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "negative",
+        "identifier"
+      ],
+      "expected": [],
+      "id": "c34",
+      "query": "err_unknown_734 是什么错误",
+      "runs": {
+        "retrieve.default": {
+          "ms": 11.3,
+          "rank": null,
+          "top": []
+        },
+        "retrieve.keyword": {
+          "ms": 1.9,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 7.3,
+          "rank": null,
+          "top": []
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "negative"
+      ],
+      "expected": [],
+      "id": "c35",
+      "query": "猫咪多大可以打疫苗",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.9,
+          "rank": null,
+          "top": [
+            "doc-sqlite#WAL 模式与检查点",
+            "oom",
+            "doc-sqlite#连接参数建议",
+            "doc-container#内存限制与 OOMKilled",
+            "doc-sqlite#WAL 模式与检查点"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.3,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 7.7,
+          "rank": null,
+          "top": []
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "negative",
+        "fullwidth_punct"
+      ],
+      "expected": [],
+      "id": "c36",
+      "query": "Which planet is the largest in our solar system？",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.5,
+          "rank": null,
+          "top": [
+            "doc-http@2993",
+            "doc-postgres#PostgreSQL connection pool sizing (synthetic)",
+            "doc-postgres#Sizing the application pool",
+            "doc-postgres#Diagnosing pool exhaustion",
+            "doc-http@0"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.7,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 9.1,
+          "rank": null,
+          "top": []
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "calibration"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-sqlite#WAL 模式与检查点"
+      ],
+      "id": "e01",
+      "query": "SQLite 默认多少页触发自动检查点",
+      "runs": {
+        "retrieve.default": {
+          "ms": 16.3,
+          "rank": 1,
+          "top": [
+            "doc-sqlite#WAL 模式与检查点",
+            "doc-sqlite#连接参数建议",
+            "doc-sqlite#错误码速查",
+            "sqlite-lock",
+            "doc-mq@1642"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.3,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-sqlite#备份与恢复"
+      ],
+      "id": "e02",
+      "query": "运行中的 SQLite 数据库怎么安全备份",
+      "runs": {
+        "retrieve.default": {
+          "ms": 16.3,
+          "rank": 1,
+          "top": [
+            "doc-sqlite#备份与恢复",
+            "doc-sqlite#适用范围",
+            "doc-sqlite#连接参数建议",
+            "pool-leak",
+            "doc-rust#在异步任务中执行阻塞操作"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.7,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-sqlite#备份与恢复"
+      ],
+      "id": "e03",
+      "query": "VACUUM INTO 和备份 API 有什么区别",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.4,
+          "rank": 1,
+          "top": [
+            "doc-sqlite#备份与恢复",
+            "doc-sqlite#写锁与 busy_timeout",
+            "doc-sqlite#WAL 模式与检查点",
+            "doc-mq@1642",
+            "vector-correction"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.4,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section",
+        "identifier"
+      ],
+      "expected": [
+        "doc-sqlite#错误码速查"
+      ],
+      "id": "e04",
+      "query": "SQLITE_LOCKED 和 SQLITE_BUSY 有什么不同",
+      "runs": {
+        "retrieve.default": {
+          "ms": 15.3,
+          "rank": 1,
+          "top": [
+            "doc-sqlite#错误码速查"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.3,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-sqlite#连接参数建议"
+      ],
+      "id": "e05",
+      "query": "WAL 模式下 synchronous=NORMAL 会丢数据吗？",
+      "runs": {
+        "retrieve.default": {
+          "ms": 17.9,
+          "rank": 1,
+          "top": [
+            "doc-sqlite#连接参数建议",
+            "doc-sqlite#WAL 模式与检查点",
+            "doc-sqlite#备份与恢复",
+            "doc-container#内存限制与 OOMKilled",
+            "sqlite-lock"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.9,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "cross_type"
+      ],
+      "expected": [
+        "sqlite-lock",
+        "doc-sqlite#写锁与 busy_timeout"
+      ],
+      "id": "e06",
+      "query": "两个写事务同时提交，开了 WAL 还是报锁冲突",
+      "runs": {
+        "retrieve.default": {
+          "ms": 17.5,
+          "rank": 1,
+          "top": [
+            "sqlite-lock",
+            "doc-sqlite#写锁与 busy_timeout",
+            "doc-sqlite#WAL 模式与检查点",
+            "doc-sqlite#备份与恢复",
+            "vector-correction"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 5.3,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.8,
+          "rank": 1,
+          "top": [
+            "sqlite-lock"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-sqlite#写锁与 busy_timeout"
+      ],
+      "id": "e07",
+      "query": "BEGIN IMMEDIATE 和普通 BEGIN 的区别。",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.0,
+          "rank": 1,
+          "top": [
+            "doc-sqlite#写锁与 busy_timeout",
+            "doc-container#文件描述符上限",
+            "doc-sqlite#错误码速查",
+            "vector-correction",
+            "doc-sqlite#WAL 模式与检查点"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 2.7,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section",
+        "identifier"
+      ],
+      "expected": [
+        "doc-postgres#max_connections and server memory"
+      ],
+      "id": "e08",
+      "query": "Why does raising max_connections to 1000 hurt performance?",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.6,
+          "rank": 1,
+          "top": [
+            "doc-postgres#max_connections and server memory",
+            "doc-postgres#Sizing the application pool",
+            "doc-postgres#Monitoring checklist"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.4,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-postgres#Sizing the application pool"
+      ],
+      "id": "e09",
+      "query": "PgBouncer transaction pooling limitations with session state",
+      "runs": {
+        "retrieve.default": {
+          "ms": 13.4,
+          "rank": 1,
+          "top": [
+            "doc-postgres#Sizing the application pool",
+            "doc-postgres#Diagnosing pool exhaustion",
+            "doc-postgres#Idle transactions and leaks",
+            "doc-container#内存限制与 OOMKilled",
+            "doc-http@2993"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 2.8,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section",
+        "error_code"
+      ],
+      "expected": [
+        "doc-postgres#Diagnosing pool exhaustion"
+      ],
+      "id": "e10",
+      "query": "SQLSTATE 53300",
+      "runs": {
+        "retrieve.default": {
+          "ms": 9.8,
+          "rank": 1,
+          "top": [
+            "doc-postgres#Diagnosing pool exhaustion",
+            "doc-sqlite#连接参数建议",
+            "doc-http@2993",
+            "doc-sqlite#错误码速查",
+            "doc-postgres#Sizing the application pool"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 1.0,
+          "rank": 1,
+          "top": [
+            "doc-postgres#Diagnosing pool exhaustion"
+          ]
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section",
+        "identifier",
+        "trailing_punct"
+      ],
+      "expected": [
+        "doc-postgres#Idle transactions and leaks"
+      ],
+      "id": "e11",
+      "query": "Explain idle_in_transaction_session_timeout.",
+      "runs": {
+        "retrieve.default": {
+          "ms": 13.9,
+          "rank": null,
+          "top": []
+        },
+        "retrieve.keyword": {
+          "ms": 2.4,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "cross_type",
+        "cross_lingual"
+      ],
+      "expected": [
+        "pool-leak",
+        "doc-postgres#Diagnosing pool exhaustion",
+        "doc-postgres#Idle transactions and leaks"
+      ],
+      "id": "e12",
+      "query": "数据库连接池被占满，很多会话 idle in transaction",
+      "runs": {
+        "retrieve.default": {
+          "ms": 21.0,
+          "rank": 1,
+          "top": [
+            "pool-leak",
+            "doc-sqlite#错误码速查",
+            "doc-sqlite#WAL 模式与检查点",
+            "n-plus-one",
+            "doc-sqlite#连接参数建议"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 6.4,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.5,
+          "rank": 1,
+          "top": [
+            "pool-leak"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "cross_type"
+      ],
+      "expected": [
+        "container-port",
+        "doc-container#监听地址与端口发布"
+      ],
+      "id": "e13",
+      "query": "Kubernetes 里 containerPort 写了为什么服务还是连不上",
+      "runs": {
+        "retrieve.default": {
+          "ms": 15.4,
+          "rank": 1,
+          "top": [
+            "doc-container#监听地址与端口发布",
+            "doc-container#内存限制与 OOMKilled",
+            "container-port",
+            "doc-sqlite#WAL 模式与检查点",
+            "doc-sqlite#写锁与 busy_timeout"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.3,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.6,
+          "rank": 1,
+          "top": [
+            "container-port"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "cross_type"
+      ],
+      "expected": [
+        "oom",
+        "doc-container#内存限制与 OOMKilled"
+      ],
+      "id": "e14",
+      "query": "kubectl describe pod 显示 OOMKilled，怎么判断是泄漏还是 limit 太低",
+      "runs": {
+        "retrieve.default": {
+          "ms": 18.9,
+          "rank": 1,
+          "top": [
+            "doc-container#内存限制与 OOMKilled",
+            "oom",
+            "doc-container#健康检查与重启循环",
+            "doc-container#监听地址与端口发布",
+            "file-limit"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 5.7,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 9.9,
+          "rank": 1,
+          "top": [
+            "oom"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "cross_type",
+        "error_code"
+      ],
+      "expected": [
+        "file-limit",
+        "doc-container#文件描述符上限"
+      ],
+      "id": "e15",
+      "query": "进程报 EMFILE，ulimit -n 改了还是不行",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.6,
+          "rank": 1,
+          "top": [
+            "doc-container#文件描述符上限",
+            "file-limit",
+            "oom",
+            "doc-container#内存限制与 OOMKilled",
+            "doc-rust#UTF-8 字符串切片"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.8,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.6,
+          "rank": 1,
+          "top": [
+            "file-limit"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-container#健康检查与重启循环"
+      ],
+      "id": "e16",
+      "query": "readinessProbe 和 livenessProbe 应该怎么分工",
+      "runs": {
+        "retrieve.default": {
+          "ms": 13.0,
+          "rank": 1,
+          "top": [
+            "doc-container#健康检查与重启循环",
+            "vector-correction",
+            "pool-leak",
+            "doc-sqlite#错误码速查",
+            "doc-container#日志与时间"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 2.6,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "cross_type"
+      ],
+      "expected": [
+        "utc",
+        "doc-container#日志与时间"
+      ],
+      "id": "e17",
+      "query": "容器里的日志时间应该用什么时区",
+      "runs": {
+        "retrieve.default": {
+          "ms": 15.2,
+          "rank": 1,
+          "top": [
+            "doc-container#日志与时间",
+            "utc",
+            "doc-container#文件描述符上限",
+            "doc-container#监听地址与端口发布",
+            "tls-clock"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.8,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 9.2,
+          "rank": 1,
+          "top": [
+            "utc"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "cross_type",
+        "fullwidth_punct",
+        "cross_lingual"
+      ],
+      "expected": [
+        "oom",
+        "doc-container#内存限制与 OOMKilled"
+      ],
+      "id": "e18",
+      "query": "Service is OOMKilled again，how do I find the memory peak？",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.1,
+          "rank": 1,
+          "top": [
+            "oom",
+            "doc-container#内存限制与 OOMKilled",
+            "doc-postgres#max_connections and server memory",
+            "doc-http@0",
+            "doc-postgres#Monitoring checklist"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.1,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.6,
+          "rank": 1,
+          "top": [
+            "oom"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "cross_type"
+      ],
+      "expected": [
+        "uncertain-write",
+        "doc-http~Idempotency-Key"
+      ],
+      "id": "e19",
+      "query": "Should a POST request be retried automatically after a timeout?",
+      "runs": {
+        "retrieve.default": {
+          "ms": 12.4,
+          "rank": 1,
+          "top": [
+            "doc-http@0",
+            "doc-http@2993",
+            "doc-postgres#Idle transactions and leaks",
+            "rate-limit",
+            "doc-postgres#Diagnosing pool exhaustion"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.2,
+          "rank": 1,
+          "top": [
+            "doc-http@0"
+          ]
+        },
+        "search.hybrid": {
+          "ms": 7.5,
+          "rank": null,
+          "top": [
+            "rate-limit"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "cross_type",
+        "error_message"
+      ],
+      "expected": [
+        "tls-clock",
+        "doc-http~chronyc tracking"
+      ],
+      "id": "e20",
+      "query": "x509: certificate has expired or is not yet valid",
+      "runs": {
+        "retrieve.default": {
+          "ms": 12.8,
+          "rank": 1,
+          "top": [
+            "doc-http@2993",
+            "doc-http@1573",
+            "doc-http@0",
+            "doc-postgres#Monitoring checklist",
+            "doc-postgres#max_connections and server memory"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.5,
+          "rank": 1,
+          "top": [
+            "doc-http@2993",
+            "doc-http@1573"
+          ]
+        },
+        "search.hybrid": {
+          "ms": 8.0,
+          "rank": 1,
+          "top": [
+            "tls-clock"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-http~retry budget"
+      ],
+      "id": "e21",
+      "query": "How many retry attempts and what retry budget are reasonable?",
+      "runs": {
+        "retrieve.default": {
+          "ms": 11.8,
+          "rank": 1,
+          "top": [
+            "doc-http@1573",
+            "doc-http@0",
+            "doc-postgres#Sizing the application pool",
+            "doc-postgres#Diagnosing pool exhaustion",
+            "rate-limit"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.1,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "cross_type",
+        "fullwidth_punct"
+      ],
+      "expected": [
+        "rate-limit",
+        "doc-http~Retry-After: Wed"
+      ],
+      "id": "e22",
+      "query": "Retry-After header has an HTTP date，how should the client wait？",
+      "runs": {
+        "retrieve.default": {
+          "ms": 13.6,
+          "rank": 1,
+          "top": [
+            "doc-http@1573",
+            "doc-http@0",
+            "rate-limit",
+            "doc-postgres#Diagnosing pool exhaustion",
+            "doc-postgres#Idle transactions and leaks"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.1,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.3,
+          "rank": null,
+          "top": []
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-mq~先处理、后确认"
+      ],
+      "id": "e23",
+      "query": "先确认后处理和先处理后确认各有什么问题",
+      "runs": {
+        "retrieve.default": {
+          "ms": 16.1,
+          "rank": 2,
+          "top": [
+            "doc-mq@1642",
+            "doc-mq@0",
+            "mq-duplicate",
+            "pool-leak",
+            "doc-container#文件描述符上限"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.1,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-mq~热点键"
+      ],
+      "id": "e24",
+      "query": "消费积压只出现在个别分区是什么原因",
+      "runs": {
+        "retrieve.default": {
+          "ms": 15.0,
+          "rank": 1,
+          "top": [
+            "doc-mq@1642",
+            "doc-mq@0",
+            "mq-duplicate",
+            "oom",
+            "doc-container#内存限制与 OOMKilled"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.1,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-mq~分区键"
+      ],
+      "id": "e25",
+      "query": "同一个订单的消息需要按顺序消费怎么办",
+      "runs": {
+        "retrieve.default": {
+          "ms": 15.1,
+          "rank": 1,
+          "top": [
+            "doc-mq@1642",
+            "mq-duplicate",
+            "doc-mq@0",
+            "vector-correction",
+            "doc-rust#借用检查常见错误"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 5.1,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "cross_type"
+      ],
+      "expected": [
+        "mq-duplicate",
+        "doc-mq~去重表",
+        "doc-mq~从最后提交的偏移量继续消费"
+      ],
+      "id": "e26",
+      "query": "消费者重启后又收到了已经处理过的消息",
+      "runs": {
+        "retrieve.default": {
+          "ms": 16.1,
+          "rank": 1,
+          "top": [
+            "mq-duplicate",
+            "doc-mq@0",
+            "doc-container#健康检查与重启循环",
+            "uncertain-write",
+            "doc-sqlite#写锁与 busy_timeout"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 5.6,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 7.5,
+          "rank": 1,
+          "top": [
+            "mq-duplicate"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section",
+        "identifier"
+      ],
+      "expected": [
+        "doc-rust#在异步任务中执行阻塞操作"
+      ],
+      "id": "e27",
+      "query": "spawn_blocking 的线程数上限是多少",
+      "runs": {
+        "retrieve.default": {
+          "ms": 12.7,
+          "rank": 1,
+          "top": [
+            "doc-rust#在异步任务中执行阻塞操作",
+            "async-blocking"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.4,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section",
+        "error_message"
+      ],
+      "expected": [
+        "doc-rust#运行时配置"
+      ],
+      "id": "e28",
+      "query": "Cannot start a runtime from within a runtime 怎么解决",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.1,
+          "rank": 1,
+          "top": [
+            "doc-rust#运行时配置",
+            "doc-sqlite#写锁与 busy_timeout",
+            "doc-rust#错误处理",
+            "doc-postgres#Diagnosing pool exhaustion",
+            "doc-http@0"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.2,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section",
+        "error_code",
+        "trailing_punct"
+      ],
+      "expected": [
+        "doc-rust#借用检查常见错误"
+      ],
+      "id": "e29",
+      "query": "E0382 是什么错误？",
+      "runs": {
+        "retrieve.default": {
+          "ms": 10.2,
+          "rank": 1,
+          "top": [
+            "doc-rust#借用检查常见错误",
+            "vector-correction",
+            "doc-rust#错误处理",
+            "tls-clock",
+            "doc-container#日志与时间"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 1.9,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "cross_type",
+        "cross_lingual"
+      ],
+      "expected": [
+        "async-blocking",
+        "doc-rust#在异步任务中执行阻塞操作"
+      ],
+      "id": "e30",
+      "query": "Tokio worker threads blocked by synchronous file IO",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.6,
+          "rank": 1,
+          "top": [
+            "async-blocking",
+            "doc-rust#在异步任务中执行阻塞操作",
+            "doc-rust#运行时配置",
+            "doc-http@2993",
+            "doc-http@1573"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.1,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.4,
+          "rank": 1,
+          "top": [
+            "async-blocking"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "cross_type"
+      ],
+      "expected": [
+        "utf8",
+        "doc-rust#UTF-8 字符串切片"
+      ],
+      "id": "e31",
+      "query": "按字节偏移切 UTF-8 字符串前应该检查什么",
+      "runs": {
+        "retrieve.default": {
+          "ms": 17.7,
+          "rank": 1,
+          "top": [
+            "utf8",
+            "doc-rust#UTF-8 字符串切片",
+            "utc",
+            "doc-rust#借用检查常见错误",
+            "doc-rust#错误处理"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 5.3,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.9,
+          "rank": 1,
+          "top": [
+            "utf8"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section"
+      ],
+      "expected": [
+        "doc-rust#错误处理"
+      ],
+      "id": "e32",
+      "query": "库代码应该用 anyhow 还是 thiserror",
+      "runs": {
+        "retrieve.default": {
+          "ms": 13.0,
+          "rank": 1,
+          "top": [
+            "doc-rust#错误处理",
+            "doc-rust#运行时配置",
+            "doc-rust#UTF-8 字符串切片",
+            "doc-container#文件描述符上限",
+            "uncertain-write"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.1,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "experience_only"
+      ],
+      "expected": [
+        "n-plus-one"
+      ],
+      "id": "e33",
+      "query": "ORM 加载列表时每个对象都触发一次查询",
+      "runs": {
+        "retrieve.default": {
+          "ms": 18.3,
+          "rank": 1,
+          "top": [
+            "n-plus-one",
+            "tenant-cache",
+            "doc-container#内存限制与 OOMKilled",
+            "doc-sqlite#连接参数建议",
+            "uncertain-write"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.6,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.3,
+          "rank": 1,
+          "top": [
+            "n-plus-one"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "experience_only",
+        "cross_lingual"
+      ],
+      "expected": [
+        "tenant-cache"
+      ],
+      "id": "e34",
+      "query": "Shared cache returned another tenant's data",
+      "runs": {
+        "retrieve.default": {
+          "ms": 13.0,
+          "rank": 7,
+          "top": [
+            "doc-http@2993",
+            "doc-postgres#Diagnosing pool exhaustion",
+            "doc-http@1573",
+            "doc-postgres#Idle transactions and leaks",
+            "doc-http@0"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 2.7,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 7.2,
+          "rank": 1,
+          "top": [
+            "tenant-cache",
+            "uncertain-write"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "experience_only"
+      ],
+      "expected": [
+        "utc"
+      ],
+      "id": "e35",
+      "query": "数据库里应该保存本地时间还是 UTC",
+      "runs": {
+        "retrieve.default": {
+          "ms": 16.3,
+          "rank": 1,
+          "top": [
+            "utc",
+            "doc-container#日志与时间",
+            "pool-leak",
+            "uncertain-write",
+            "n-plus-one"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.8,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 7.3,
+          "rank": 1,
+          "top": [
+            "utc"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "experience_only"
+      ],
+      "expected": [
+        "ime"
+      ],
+      "id": "e36",
+      "query": "IME 组合输入期间按回车不应该提交搜索",
+      "runs": {
+        "retrieve.default": {
+          "ms": 16.0,
+          "rank": 1,
+          "top": [
+            "ime",
+            "doc-mq@1642",
+            "doc-sqlite#备份与恢复",
+            "doc-sqlite#写锁与 busy_timeout",
+            "doc-sqlite#连接参数建议"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.6,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 7.7,
+          "rank": 1,
+          "top": [
+            "ime"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "experience_only"
+      ],
+      "expected": [
+        "vector-correction"
+      ],
+      "id": "e37",
+      "query": "经验纠错后向量索引和全文索引要怎么更新",
+      "runs": {
+        "retrieve.default": {
+          "ms": 17.9,
+          "rank": 1,
+          "top": [
+            "vector-correction",
+            "doc-sqlite#WAL 模式与检查点",
+            "doc-sqlite#写锁与 busy_timeout",
+            "tenant-cache",
+            "doc-mq@0"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 5.0,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.3,
+          "rank": 1,
+          "top": [
+            "vector-correction"
+          ]
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section",
+        "identifier",
+        "trailing_punct"
+      ],
+      "expected": [
+        "doc-postgres#max_connections and server memory"
+      ],
+      "id": "e38",
+      "query": "Default value of max_connections.",
+      "runs": {
+        "retrieve.default": {
+          "ms": 11.4,
+          "rank": null,
+          "top": []
+        },
+        "retrieve.keyword": {
+          "ms": 2.0,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section",
+        "identifier"
+      ],
+      "expected": [
+        "doc-sqlite#WAL 模式与检查点"
+      ],
+      "id": "e39",
+      "query": "wal_autocheckpoint",
+      "runs": {
+        "retrieve.default": {
+          "ms": 9.8,
+          "rank": 1,
+          "top": [
+            "doc-sqlite#WAL 模式与检查点"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 1.0,
+          "rank": 1,
+          "top": [
+            "doc-sqlite#WAL 模式与检查点"
+          ]
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "section",
+        "identifier",
+        "cross_lingual"
+      ],
+      "expected": [
+        "doc-postgres#max_connections and server memory"
+      ],
+      "id": "e40",
+      "query": "superuser_reserved_connections有什么用？",
+      "runs": {
+        "retrieve.default": {
+          "ms": 13.5,
+          "rank": 1,
+          "top": [
+            "doc-postgres#max_connections and server memory"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 2.7,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": "not applicable: no experience is expected",
+        "search.keyword": "not applicable: no experience is expected"
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "negative"
+      ],
+      "expected": [],
+      "id": "e41",
+      "query": "吉他初学者怎样练习换和弦",
+      "runs": {
+        "retrieve.default": {
+          "ms": 12.8,
+          "rank": null,
+          "top": []
+        },
+        "retrieve.keyword": {
+          "ms": 3.6,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.6,
+          "rank": null,
+          "top": []
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "negative"
+      ],
+      "expected": [],
+      "id": "e42",
+      "query": "煮米饭时水和米的比例是多少",
+      "runs": {
+        "retrieve.default": {
+          "ms": 16.6,
+          "rank": null,
+          "top": [
+            "doc-mq@1642",
+            "doc-container#内存限制与 OOMKilled",
+            "vector-correction",
+            "doc-container#文件描述符上限",
+            "utc"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 4.8,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 7.6,
+          "rank": null,
+          "top": []
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "negative"
+      ],
+      "expected": [],
+      "id": "e43",
+      "query": "How often should I repot a cactus?",
+      "runs": {
+        "retrieve.default": {
+          "ms": 11.1,
+          "rank": null,
+          "top": [
+            "doc-http@2993",
+            "doc-http@0",
+            "doc-postgres#max_connections and server memory",
+            "doc-postgres#Diagnosing pool exhaustion",
+            "doc-postgres#Sizing the application pool"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 2.7,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 7.5,
+          "rank": null,
+          "top": []
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "negative",
+        "fullwidth_punct"
+      ],
+      "expected": [],
+      "id": "e44",
+      "query": "What's a good name for a golden retriever puppy？",
+      "runs": {
+        "retrieve.default": {
+          "ms": 14.2,
+          "rank": null,
+          "top": [
+            "doc-postgres#Diagnosing pool exhaustion",
+            "doc-http@1573",
+            "doc-postgres#Idle transactions and leaks",
+            "doc-http@0",
+            "doc-postgres#Sizing the application pool"
+          ]
+        },
+        "retrieve.keyword": {
+          "ms": 3.4,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.8,
+          "rank": null,
+          "top": []
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "negative",
+        "identifier"
+      ],
+      "expected": [],
+      "id": "e45",
+      "query": "foobar_unknown_923 怎么配置",
+      "runs": {
+        "retrieve.default": {
+          "ms": 13.5,
+          "rank": null,
+          "top": []
+        },
+        "retrieve.keyword": {
+          "ms": 1.4,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 8.0,
+          "rank": null,
+          "top": []
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "negative",
+        "identifier"
+      ],
+      "expected": [],
+      "id": "e46",
+      "query": "ERR_PAYMENT_9921 是什么意思",
+      "runs": {
+        "retrieve.default": {
+          "ms": 11.9,
+          "rank": null,
+          "top": []
+        },
+        "retrieve.keyword": {
+          "ms": 1.8,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 7.5,
+          "rank": null,
+          "top": []
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    },
+    {
+      "categories": [
+        "negative"
+      ],
+      "expected": [],
+      "id": "e47",
+      "query": "为什么天空是蓝色的",
+      "runs": {
+        "retrieve.default": {
+          "ms": 9.8,
+          "rank": null,
+          "top": []
+        },
+        "retrieve.keyword": {
+          "ms": 2.8,
+          "rank": null,
+          "top": []
+        },
+        "search.hybrid": {
+          "ms": 6.5,
+          "rank": null,
+          "top": []
+        },
+        "search.keyword": {
+          "ms": 0.1,
+          "rank": null,
+          "top": []
+        }
+      },
+      "split": "evaluation"
+    }
+  ],
+  "report": "zhishu retrieval baseline",
+  "retrieve": {
+    "default": {
+      "calibration": {
+        "by_category": {
+          "cross_lingual": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 0.7778,
+              "queries": 4,
+              "recall_at_10": 1.0,
+              "recall_at_5": 0.75,
+              "source_coverage_at_10": 0.875,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 1
+            }
+          },
+          "cross_type": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.8889,
+              "queries": 9,
+              "recall_at_10": 0.8889,
+              "recall_at_5": 0.8889,
+              "source_coverage_at_10": 0.8333,
+              "source_recall_at_10": 0.8889,
+              "top1_other_kind": 0
+            }
+          },
+          "error_code": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 0.5,
+              "queries": 1,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "error_message": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 2,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "experience_only": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 0.7778,
+              "queries": 4,
+              "recall_at_10": 1.0,
+              "recall_at_5": 0.75,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 1
+            }
+          },
+          "fullwidth_punct": {
+            "negatives": {
+              "empty": 0,
+              "empty_rate": 0.0,
+              "queries": 1,
+              "returned_hits": 5
+            },
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 2,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "identifier": {
+            "negatives": {
+              "empty": 1,
+              "empty_rate": 1.0,
+              "queries": 1,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.8333,
+              "queries": 6,
+              "recall_at_10": 0.8333,
+              "recall_at_5": 0.8333,
+              "source_coverage_at_10": 0.8333,
+              "source_recall_at_10": 0.8333,
+              "top1_other_kind": 0
+            }
+          },
+          "negative": {
+            "negatives": {
+              "empty": 1,
+              "empty_rate": 0.1429,
+              "queries": 7,
+              "returned_hits": 47
+            },
+            "positives": null
+          },
+          "section": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 0.9375,
+              "queries": 16,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "trailing_punct": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.6667,
+              "queries": 3,
+              "recall_at_10": 0.6667,
+              "recall_at_5": 0.6667,
+              "source_coverage_at_10": 0.6667,
+              "source_recall_at_10": 0.6667,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "by_expected_kind": {
+          "document": {
+            "empty_results": 0,
+            "mrr": 0.9375,
+            "queries": 16,
+            "recall_at_10": 1.0,
+            "recall_at_5": 1.0,
+            "source_coverage_at_10": 1.0,
+            "source_recall_at_10": 1.0,
+            "top1_other_kind": 0
+          },
+          "experience": {
+            "empty_results": 0,
+            "mrr": 0.7778,
+            "queries": 4,
+            "recall_at_10": 1.0,
+            "recall_at_5": 0.75,
+            "source_coverage_at_10": 1.0,
+            "source_recall_at_10": 1.0,
+            "top1_other_kind": 1
+          },
+          "mixed": {
+            "empty_results": 1,
+            "mrr": 0.8889,
+            "queries": 9,
+            "recall_at_10": 0.8889,
+            "recall_at_5": 0.8889,
+            "source_coverage_at_10": 0.8333,
+            "source_recall_at_10": 0.8889,
+            "top1_other_kind": 0
+          }
+        },
+        "by_language": {
+          "en": {
+            "negatives": {
+              "empty": 0,
+              "empty_rate": 0.0,
+              "queries": 3,
+              "returned_hits": 21
+            },
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.7828,
+              "queries": 11,
+              "recall_at_10": 0.9091,
+              "recall_at_5": 0.8182,
+              "source_coverage_at_10": 0.9091,
+              "source_recall_at_10": 0.9091,
+              "top1_other_kind": 1
+            }
+          },
+          "zh": {
+            "negatives": {
+              "empty": 1,
+              "empty_rate": 0.25,
+              "queries": 4,
+              "returned_hits": 26
+            },
+            "positives": {
+              "empty_results": 0,
+              "mrr": 0.9722,
+              "queries": 18,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 0.9722,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "negatives": {
+          "empty": 1,
+          "empty_rate": 0.1429,
+          "queries": 7,
+          "returned_hits": 47
+        },
+        "positives": {
+          "empty_results": 1,
+          "mrr": 0.9004,
+          "queries": 29,
+          "recall_at_10": 0.9655,
+          "recall_at_5": 0.931,
+          "source_coverage_at_10": 0.9483,
+          "source_recall_at_10": 0.9655,
+          "top1_other_kind": 1
+        }
+      },
+      "evaluation": {
+        "by_category": {
+          "cross_lingual": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 0.8286,
+              "queries": 5,
+              "recall_at_10": 1.0,
+              "recall_at_5": 0.8,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 1
+            }
+          },
+          "cross_type": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 13,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 0.9615,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "error_code": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 3,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "error_message": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 2,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "experience_only": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 0.8286,
+              "queries": 5,
+              "recall_at_10": 1.0,
+              "recall_at_5": 0.8,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 1
+            }
+          },
+          "fullwidth_punct": {
+            "negatives": {
+              "empty": 0,
+              "empty_rate": 0.0,
+              "queries": 1,
+              "returned_hits": 5
+            },
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 2,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "identifier": {
+            "negatives": {
+              "empty": 2,
+              "empty_rate": 1.0,
+              "queries": 2,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 2,
+              "mrr": 0.7143,
+              "queries": 7,
+              "recall_at_10": 0.7143,
+              "recall_at_5": 0.7143,
+              "source_coverage_at_10": 0.7143,
+              "source_recall_at_10": 0.7143,
+              "top1_other_kind": 0
+            }
+          },
+          "negative": {
+            "negatives": {
+              "empty": 4,
+              "empty_rate": 0.5714,
+              "queries": 7,
+              "returned_hits": 22
+            },
+            "positives": null
+          },
+          "section": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 2,
+              "mrr": 0.8864,
+              "queries": 22,
+              "recall_at_10": 0.9091,
+              "recall_at_5": 0.9091,
+              "source_coverage_at_10": 0.9091,
+              "source_recall_at_10": 0.9091,
+              "top1_other_kind": 0
+            }
+          },
+          "trailing_punct": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 2,
+              "mrr": 0.3333,
+              "queries": 3,
+              "recall_at_10": 0.3333,
+              "recall_at_5": 0.3333,
+              "source_coverage_at_10": 0.3333,
+              "source_recall_at_10": 0.3333,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "by_expected_kind": {
+          "document": {
+            "empty_results": 2,
+            "mrr": 0.8864,
+            "queries": 22,
+            "recall_at_10": 0.9091,
+            "recall_at_5": 0.9091,
+            "source_coverage_at_10": 0.9091,
+            "source_recall_at_10": 0.9091,
+            "top1_other_kind": 0
+          },
+          "experience": {
+            "empty_results": 0,
+            "mrr": 0.8286,
+            "queries": 5,
+            "recall_at_10": 1.0,
+            "recall_at_5": 0.8,
+            "source_coverage_at_10": 1.0,
+            "source_recall_at_10": 1.0,
+            "top1_other_kind": 1
+          },
+          "mixed": {
+            "empty_results": 0,
+            "mrr": 1.0,
+            "queries": 13,
+            "recall_at_10": 1.0,
+            "recall_at_5": 1.0,
+            "source_coverage_at_10": 0.9615,
+            "source_recall_at_10": 1.0,
+            "top1_other_kind": 0
+          }
+        },
+        "by_language": {
+          "en": {
+            "negatives": {
+              "empty": 0,
+              "empty_rate": 0.0,
+              "queries": 2,
+              "returned_hits": 12
+            },
+            "positives": {
+              "empty_results": 2,
+              "mrr": 0.7802,
+              "queries": 13,
+              "recall_at_10": 0.8462,
+              "recall_at_5": 0.7692,
+              "source_coverage_at_10": 0.8077,
+              "source_recall_at_10": 0.8462,
+              "top1_other_kind": 1
+            }
+          },
+          "zh": {
+            "negatives": {
+              "empty": 4,
+              "empty_rate": 0.8,
+              "queries": 5,
+              "returned_hits": 10
+            },
+            "positives": {
+              "empty_results": 0,
+              "mrr": 0.9815,
+              "queries": 27,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "negatives": {
+          "empty": 4,
+          "empty_rate": 0.5714,
+          "queries": 7,
+          "returned_hits": 22
+        },
+        "positives": {
+          "empty_results": 2,
+          "mrr": 0.9161,
+          "queries": 40,
+          "recall_at_10": 0.95,
+          "recall_at_5": 0.925,
+          "source_coverage_at_10": 0.9375,
+          "source_recall_at_10": 0.95,
+          "top1_other_kind": 1
+        }
+      },
+      "kind_filter": {
+        "document": {
+          "calibration": {
+            "negatives": {
+              "empty": 1,
+              "empty_rate": 0.1429,
+              "queries": 7,
+              "returned_hits": 44
+            },
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.86,
+              "queries": 25,
+              "recall_at_10": 0.92,
+              "recall_at_5": 0.92,
+              "source_coverage_at_10": 0.92,
+              "source_recall_at_10": 0.92,
+              "top1_other_kind": 0
+            }
+          },
+          "evaluation": {
+            "negatives": {
+              "empty": 4,
+              "empty_rate": 0.5714,
+              "queries": 7,
+              "returned_hits": 22
+            },
+            "positives": {
+              "empty_results": 2,
+              "mrr": 0.9048,
+              "queries": 35,
+              "recall_at_10": 0.9429,
+              "recall_at_5": 0.9143,
+              "source_coverage_at_10": 0.9429,
+              "source_recall_at_10": 0.9429,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "experience": {
+          "calibration": {
+            "negatives": {
+              "empty": 2,
+              "empty_rate": 0.2857,
+              "queries": 7,
+              "returned_hits": 6
+            },
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.8462,
+              "queries": 13,
+              "recall_at_10": 0.9231,
+              "recall_at_5": 0.9231,
+              "source_coverage_at_10": 0.9231,
+              "source_recall_at_10": 0.9231,
+              "top1_other_kind": 0
+            }
+          },
+          "evaluation": {
+            "negatives": {
+              "empty": 6,
+              "empty_rate": 0.8571,
+              "queries": 7,
+              "returned_hits": 10
+            },
+            "positives": {
+              "empty_results": 0,
+              "mrr": 0.963,
+              "queries": 18,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          }
+        }
+      },
+      "latency_ms": {
+        "first_query": 59.060123,
+        "query_embedding": {
+          "max": 30.5492,
+          "mean": 8.1252,
+          "p50": 7.9405,
+          "p95": 9.929
+        },
+        "samples": 249,
+        "total": {
+          "max": 44.5689,
+          "mean": 14.6436,
+          "p50": 14.0856,
+          "p95": 19.9194
+        }
+      },
+      "policy": "chunk-rrf-v1",
+      "unstable_results": 0
+    },
+    "keyword": {
+      "calibration": {
+        "by_category": {
+          "cross_lingual": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 4,
+              "mrr": 0.0,
+              "queries": 4,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "cross_type": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 8,
+              "mrr": 0.1111,
+              "queries": 9,
+              "recall_at_10": 0.1111,
+              "recall_at_5": 0.1111,
+              "source_coverage_at_10": 0.0556,
+              "source_recall_at_10": 0.1111,
+              "top1_other_kind": 0
+            }
+          },
+          "error_code": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.0,
+              "queries": 1,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "error_message": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 2,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 0.75,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "experience_only": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 4,
+              "mrr": 0.0,
+              "queries": 4,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "fullwidth_punct": {
+            "negatives": {
+              "empty": 1,
+              "empty_rate": 1.0,
+              "queries": 1,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 2,
+              "mrr": 0.0,
+              "queries": 2,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "identifier": {
+            "negatives": {
+              "empty": 1,
+              "empty_rate": 1.0,
+              "queries": 1,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 6,
+              "mrr": 0.0,
+              "queries": 6,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "negative": {
+            "negatives": {
+              "empty": 7,
+              "empty_rate": 1.0,
+              "queries": 7,
+              "returned_hits": 0
+            },
+            "positives": null
+          },
+          "section": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 15,
+              "mrr": 0.0625,
+              "queries": 16,
+              "recall_at_10": 0.0625,
+              "recall_at_5": 0.0625,
+              "source_coverage_at_10": 0.0625,
+              "source_recall_at_10": 0.0625,
+              "top1_other_kind": 0
+            }
+          },
+          "trailing_punct": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 3,
+              "mrr": 0.0,
+              "queries": 3,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "by_expected_kind": {
+          "document": {
+            "empty_results": 15,
+            "mrr": 0.0625,
+            "queries": 16,
+            "recall_at_10": 0.0625,
+            "recall_at_5": 0.0625,
+            "source_coverage_at_10": 0.0625,
+            "source_recall_at_10": 0.0625,
+            "top1_other_kind": 0
+          },
+          "experience": {
+            "empty_results": 4,
+            "mrr": 0.0,
+            "queries": 4,
+            "recall_at_10": 0.0,
+            "recall_at_5": 0.0,
+            "source_coverage_at_10": 0.0,
+            "source_recall_at_10": 0.0,
+            "top1_other_kind": 0
+          },
+          "mixed": {
+            "empty_results": 8,
+            "mrr": 0.1111,
+            "queries": 9,
+            "recall_at_10": 0.1111,
+            "recall_at_5": 0.1111,
+            "source_coverage_at_10": 0.0556,
+            "source_recall_at_10": 0.1111,
+            "top1_other_kind": 0
+          }
+        },
+        "by_language": {
+          "en": {
+            "negatives": {
+              "empty": 3,
+              "empty_rate": 1.0,
+              "queries": 3,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 10,
+              "mrr": 0.0909,
+              "queries": 11,
+              "recall_at_10": 0.0909,
+              "recall_at_5": 0.0909,
+              "source_coverage_at_10": 0.0909,
+              "source_recall_at_10": 0.0909,
+              "top1_other_kind": 0
+            }
+          },
+          "zh": {
+            "negatives": {
+              "empty": 4,
+              "empty_rate": 1.0,
+              "queries": 4,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 17,
+              "mrr": 0.0556,
+              "queries": 18,
+              "recall_at_10": 0.0556,
+              "recall_at_5": 0.0556,
+              "source_coverage_at_10": 0.0278,
+              "source_recall_at_10": 0.0556,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "negatives": {
+          "empty": 7,
+          "empty_rate": 1.0,
+          "queries": 7,
+          "returned_hits": 0
+        },
+        "positives": {
+          "empty_results": 27,
+          "mrr": 0.069,
+          "queries": 29,
+          "recall_at_10": 0.069,
+          "recall_at_5": 0.069,
+          "source_coverage_at_10": 0.0517,
+          "source_recall_at_10": 0.069,
+          "top1_other_kind": 0
+        }
+      },
+      "evaluation": {
+        "by_category": {
+          "cross_lingual": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 5,
+              "mrr": 0.0,
+              "queries": 5,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "cross_type": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 11,
+              "mrr": 0.1538,
+              "queries": 13,
+              "recall_at_10": 0.1538,
+              "recall_at_5": 0.1538,
+              "source_coverage_at_10": 0.0769,
+              "source_recall_at_10": 0.1538,
+              "top1_other_kind": 0
+            }
+          },
+          "error_code": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 2,
+              "mrr": 0.3333,
+              "queries": 3,
+              "recall_at_10": 0.3333,
+              "recall_at_5": 0.3333,
+              "source_coverage_at_10": 0.3333,
+              "source_recall_at_10": 0.3333,
+              "top1_other_kind": 0
+            }
+          },
+          "error_message": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.5,
+              "queries": 2,
+              "recall_at_10": 0.5,
+              "recall_at_5": 0.5,
+              "source_coverage_at_10": 0.25,
+              "source_recall_at_10": 0.5,
+              "top1_other_kind": 0
+            }
+          },
+          "experience_only": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 5,
+              "mrr": 0.0,
+              "queries": 5,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "fullwidth_punct": {
+            "negatives": {
+              "empty": 1,
+              "empty_rate": 1.0,
+              "queries": 1,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 2,
+              "mrr": 0.0,
+              "queries": 2,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "identifier": {
+            "negatives": {
+              "empty": 2,
+              "empty_rate": 1.0,
+              "queries": 2,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 6,
+              "mrr": 0.1429,
+              "queries": 7,
+              "recall_at_10": 0.1429,
+              "recall_at_5": 0.1429,
+              "source_coverage_at_10": 0.1429,
+              "source_recall_at_10": 0.1429,
+              "top1_other_kind": 0
+            }
+          },
+          "negative": {
+            "negatives": {
+              "empty": 7,
+              "empty_rate": 1.0,
+              "queries": 7,
+              "returned_hits": 0
+            },
+            "positives": null
+          },
+          "section": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 20,
+              "mrr": 0.0909,
+              "queries": 22,
+              "recall_at_10": 0.0909,
+              "recall_at_5": 0.0909,
+              "source_coverage_at_10": 0.0909,
+              "source_recall_at_10": 0.0909,
+              "top1_other_kind": 0
+            }
+          },
+          "trailing_punct": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 3,
+              "mrr": 0.0,
+              "queries": 3,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "by_expected_kind": {
+          "document": {
+            "empty_results": 20,
+            "mrr": 0.0909,
+            "queries": 22,
+            "recall_at_10": 0.0909,
+            "recall_at_5": 0.0909,
+            "source_coverage_at_10": 0.0909,
+            "source_recall_at_10": 0.0909,
+            "top1_other_kind": 0
+          },
+          "experience": {
+            "empty_results": 5,
+            "mrr": 0.0,
+            "queries": 5,
+            "recall_at_10": 0.0,
+            "recall_at_5": 0.0,
+            "source_coverage_at_10": 0.0,
+            "source_recall_at_10": 0.0,
+            "top1_other_kind": 0
+          },
+          "mixed": {
+            "empty_results": 11,
+            "mrr": 0.1538,
+            "queries": 13,
+            "recall_at_10": 0.1538,
+            "recall_at_5": 0.1538,
+            "source_coverage_at_10": 0.0769,
+            "source_recall_at_10": 0.1538,
+            "top1_other_kind": 0
+          }
+        },
+        "by_language": {
+          "en": {
+            "negatives": {
+              "empty": 2,
+              "empty_rate": 1.0,
+              "queries": 2,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 9,
+              "mrr": 0.3077,
+              "queries": 13,
+              "recall_at_10": 0.3077,
+              "recall_at_5": 0.3077,
+              "source_coverage_at_10": 0.2308,
+              "source_recall_at_10": 0.3077,
+              "top1_other_kind": 0
+            }
+          },
+          "zh": {
+            "negatives": {
+              "empty": 5,
+              "empty_rate": 1.0,
+              "queries": 5,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 27,
+              "mrr": 0.0,
+              "queries": 27,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "negatives": {
+          "empty": 7,
+          "empty_rate": 1.0,
+          "queries": 7,
+          "returned_hits": 0
+        },
+        "positives": {
+          "empty_results": 36,
+          "mrr": 0.1,
+          "queries": 40,
+          "recall_at_10": 0.1,
+          "recall_at_5": 0.1,
+          "source_coverage_at_10": 0.075,
+          "source_recall_at_10": 0.1,
+          "top1_other_kind": 0
+        }
+      },
+      "kind_filter": {
+        "document": {
+          "calibration": {
+            "negatives": {
+              "empty": 7,
+              "empty_rate": 1.0,
+              "queries": 7,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 23,
+              "mrr": 0.08,
+              "queries": 25,
+              "recall_at_10": 0.08,
+              "recall_at_5": 0.08,
+              "source_coverage_at_10": 0.08,
+              "source_recall_at_10": 0.08,
+              "top1_other_kind": 0
+            }
+          },
+          "evaluation": {
+            "negatives": {
+              "empty": 7,
+              "empty_rate": 1.0,
+              "queries": 7,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 31,
+              "mrr": 0.1143,
+              "queries": 35,
+              "recall_at_10": 0.1143,
+              "recall_at_5": 0.1143,
+              "source_coverage_at_10": 0.1143,
+              "source_recall_at_10": 0.1143,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "experience": {
+          "calibration": {
+            "negatives": {
+              "empty": 7,
+              "empty_rate": 1.0,
+              "queries": 7,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 13,
+              "mrr": 0.0,
+              "queries": 13,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "evaluation": {
+            "negatives": {
+              "empty": 7,
+              "empty_rate": 1.0,
+              "queries": 7,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 18,
+              "mrr": 0.0,
+              "queries": 18,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          }
+        }
+      },
+      "latency_ms": {
+        "first_query": 10.554236999999999,
+        "query_embedding": null,
+        "samples": 249,
+        "total": {
+          "max": 7.4202,
+          "mean": 3.6851,
+          "p50": 3.501,
+          "p95": 5.6828
+        }
+      },
+      "policy": "chunk-keyword-v1",
+      "unstable_results": 0
+    }
+  },
+  "scope": "Synthetic, manually written corpus and labels; a regression baseline, not an open-domain accuracy guarantee.",
+  "search": {
+    "hybrid": {
+      "calibration": {
+        "by_category": {
+          "cross_lingual": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.6667,
+              "queries": 3,
+              "recall_at_10": 0.6667,
+              "recall_at_5": 0.6667,
+              "source_coverage_at_10": 0.6667,
+              "source_recall_at_10": 0.6667,
+              "top1_other_kind": 0
+            }
+          },
+          "cross_type": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.7778,
+              "queries": 9,
+              "recall_at_10": 0.7778,
+              "recall_at_5": 0.7778,
+              "source_coverage_at_10": 0.7778,
+              "source_recall_at_10": 0.7778,
+              "top1_other_kind": 0
+            }
+          },
+          "error_message": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 1,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "experience_only": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 4,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "fullwidth_punct": {
+            "negatives": {
+              "empty": 1,
+              "empty_rate": 1.0,
+              "queries": 1,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.5,
+              "queries": 2,
+              "recall_at_10": 0.5,
+              "recall_at_5": 0.5,
+              "source_coverage_at_10": 0.5,
+              "source_recall_at_10": 0.5,
+              "top1_other_kind": 0
+            }
+          },
+          "identifier": {
+            "negatives": {
+              "empty": 1,
+              "empty_rate": 1.0,
+              "queries": 1,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 1,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "negative": {
+            "negatives": {
+              "empty": 5,
+              "empty_rate": 0.7143,
+              "queries": 7,
+              "returned_hits": 2
+            },
+            "positives": null
+          },
+          "trailing_punct": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 1,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "by_language": {
+          "en": {
+            "negatives": {
+              "empty": 1,
+              "empty_rate": 0.3333,
+              "queries": 3,
+              "returned_hits": 2
+            },
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.6667,
+              "queries": 6,
+              "recall_at_10": 0.6667,
+              "recall_at_5": 0.6667,
+              "source_coverage_at_10": 0.6667,
+              "source_recall_at_10": 0.6667,
+              "top1_other_kind": 0
+            }
+          },
+          "zh": {
+            "negatives": {
+              "empty": 4,
+              "empty_rate": 1.0,
+              "queries": 4,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 7,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "negatives": {
+          "empty": 5,
+          "empty_rate": 0.7143,
+          "queries": 7,
+          "returned_hits": 2
+        },
+        "positives": {
+          "empty_results": 1,
+          "mrr": 0.8462,
+          "queries": 13,
+          "recall_at_10": 0.8462,
+          "recall_at_5": 0.8462,
+          "source_coverage_at_10": 0.8462,
+          "source_recall_at_10": 0.8462,
+          "top1_other_kind": 0
+        }
+      },
+      "evaluation": {
+        "by_category": {
+          "cross_lingual": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 4,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "cross_type": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.8462,
+              "queries": 13,
+              "recall_at_10": 0.8462,
+              "recall_at_5": 0.8462,
+              "source_coverage_at_10": 0.8462,
+              "source_recall_at_10": 0.8462,
+              "top1_other_kind": 0
+            }
+          },
+          "error_code": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 1,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "error_message": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 1,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "experience_only": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 5,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          },
+          "fullwidth_punct": {
+            "negatives": {
+              "empty": 1,
+              "empty_rate": 1.0,
+              "queries": 1,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.5,
+              "queries": 2,
+              "recall_at_10": 0.5,
+              "recall_at_5": 0.5,
+              "source_coverage_at_10": 0.5,
+              "source_recall_at_10": 0.5,
+              "top1_other_kind": 0
+            }
+          },
+          "identifier": {
+            "negatives": {
+              "empty": 2,
+              "empty_rate": 1.0,
+              "queries": 2,
+              "returned_hits": 0
+            },
+            "positives": null
+          },
+          "negative": {
+            "negatives": {
+              "empty": 7,
+              "empty_rate": 1.0,
+              "queries": 7,
+              "returned_hits": 0
+            },
+            "positives": null
+          }
+        },
+        "by_language": {
+          "en": {
+            "negatives": {
+              "empty": 2,
+              "empty_rate": 1.0,
+              "queries": 2,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.6667,
+              "queries": 6,
+              "recall_at_10": 0.6667,
+              "recall_at_5": 0.6667,
+              "source_coverage_at_10": 0.6667,
+              "source_recall_at_10": 0.6667,
+              "top1_other_kind": 0
+            }
+          },
+          "zh": {
+            "negatives": {
+              "empty": 5,
+              "empty_rate": 1.0,
+              "queries": 5,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 0,
+              "mrr": 1.0,
+              "queries": 12,
+              "recall_at_10": 1.0,
+              "recall_at_5": 1.0,
+              "source_coverage_at_10": 1.0,
+              "source_recall_at_10": 1.0,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "negatives": {
+          "empty": 7,
+          "empty_rate": 1.0,
+          "queries": 7,
+          "returned_hits": 0
+        },
+        "positives": {
+          "empty_results": 1,
+          "mrr": 0.8889,
+          "queries": 18,
+          "recall_at_10": 0.8889,
+          "recall_at_5": 0.8889,
+          "source_coverage_at_10": 0.8889,
+          "source_recall_at_10": 0.8889,
+          "top1_other_kind": 0
+        }
+      },
+      "latency_ms": {
+        "first_query": 25.21284,
+        "query_embedding": {
+          "max": 24.3602,
+          "mean": 8.1389,
+          "p50": 8.0014,
+          "p95": 9.7551
+        },
+        "samples": 249,
+        "total": {
+          "max": 24.9749,
+          "mean": 8.2776,
+          "p50": 8.1301,
+          "p95": 9.942
+        }
+      },
+      "policy": "e5-hybrid-exact-v2",
+      "thresholds": {
+        "ascii": 0.747,
+        "other": 0.88
+      },
+      "unstable_results": 0
+    },
+    "keyword": {
+      "calibration": {
+        "by_category": {
+          "cross_lingual": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 3,
+              "mrr": 0.0,
+              "queries": 3,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "cross_type": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 9,
+              "mrr": 0.0,
+              "queries": 9,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "error_message": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.0,
+              "queries": 1,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "experience_only": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 4,
+              "mrr": 0.0,
+              "queries": 4,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "fullwidth_punct": {
+            "negatives": {
+              "empty": 1,
+              "empty_rate": 1.0,
+              "queries": 1,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 2,
+              "mrr": 0.0,
+              "queries": 2,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "identifier": {
+            "negatives": {
+              "empty": 1,
+              "empty_rate": 1.0,
+              "queries": 1,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.0,
+              "queries": 1,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "negative": {
+            "negatives": {
+              "empty": 7,
+              "empty_rate": 1.0,
+              "queries": 7,
+              "returned_hits": 0
+            },
+            "positives": null
+          },
+          "trailing_punct": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.0,
+              "queries": 1,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "by_language": {
+          "en": {
+            "negatives": {
+              "empty": 3,
+              "empty_rate": 1.0,
+              "queries": 3,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 6,
+              "mrr": 0.0,
+              "queries": 6,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "zh": {
+            "negatives": {
+              "empty": 4,
+              "empty_rate": 1.0,
+              "queries": 4,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 7,
+              "mrr": 0.0,
+              "queries": 7,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "negatives": {
+          "empty": 7,
+          "empty_rate": 1.0,
+          "queries": 7,
+          "returned_hits": 0
+        },
+        "positives": {
+          "empty_results": 13,
+          "mrr": 0.0,
+          "queries": 13,
+          "recall_at_10": 0.0,
+          "recall_at_5": 0.0,
+          "source_coverage_at_10": 0.0,
+          "source_recall_at_10": 0.0,
+          "top1_other_kind": 0
+        }
+      },
+      "evaluation": {
+        "by_category": {
+          "cross_lingual": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 4,
+              "mrr": 0.0,
+              "queries": 4,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "cross_type": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 13,
+              "mrr": 0.0,
+              "queries": 13,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "error_code": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.0,
+              "queries": 1,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "error_message": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 1,
+              "mrr": 0.0,
+              "queries": 1,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "experience_only": {
+            "negatives": null,
+            "positives": {
+              "empty_results": 5,
+              "mrr": 0.0,
+              "queries": 5,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "fullwidth_punct": {
+            "negatives": {
+              "empty": 1,
+              "empty_rate": 1.0,
+              "queries": 1,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 2,
+              "mrr": 0.0,
+              "queries": 2,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "identifier": {
+            "negatives": {
+              "empty": 2,
+              "empty_rate": 1.0,
+              "queries": 2,
+              "returned_hits": 0
+            },
+            "positives": null
+          },
+          "negative": {
+            "negatives": {
+              "empty": 7,
+              "empty_rate": 1.0,
+              "queries": 7,
+              "returned_hits": 0
+            },
+            "positives": null
+          }
+        },
+        "by_language": {
+          "en": {
+            "negatives": {
+              "empty": 2,
+              "empty_rate": 1.0,
+              "queries": 2,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 6,
+              "mrr": 0.0,
+              "queries": 6,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          },
+          "zh": {
+            "negatives": {
+              "empty": 5,
+              "empty_rate": 1.0,
+              "queries": 5,
+              "returned_hits": 0
+            },
+            "positives": {
+              "empty_results": 12,
+              "mrr": 0.0,
+              "queries": 12,
+              "recall_at_10": 0.0,
+              "recall_at_5": 0.0,
+              "source_coverage_at_10": 0.0,
+              "source_recall_at_10": 0.0,
+              "top1_other_kind": 0
+            }
+          }
+        },
+        "negatives": {
+          "empty": 7,
+          "empty_rate": 1.0,
+          "queries": 7,
+          "returned_hits": 0
+        },
+        "positives": {
+          "empty_results": 18,
+          "mrr": 0.0,
+          "queries": 18,
+          "recall_at_10": 0.0,
+          "recall_at_5": 0.0,
+          "source_coverage_at_10": 0.0,
+          "source_recall_at_10": 0.0,
+          "top1_other_kind": 0
+        }
+      },
+      "latency_ms": {
+        "first_query": 0.751985,
+        "query_embedding": null,
+        "samples": 249,
+        "total": {
+          "max": 0.1891,
+          "mean": 0.11,
+          "p50": 0.1071,
+          "p95": 0.1318
+        }
+      },
+      "policy": "e5-hybrid-exact-v2",
+      "unstable_results": 0
+    }
+  },
+  "source": {
+    "app_version": "0.1.0",
+    "branch": "fix/eval-baseline",
+    "commit": "107e03ee86b092667c23af8d5dfbfc67cd6502ef",
+    "main_merge_base": "37d6e8422331cce5a10f6405477979dd983dcd6a",
+    "src_files_changed_since_main": [
+      "src/cli.rs",
+      "src/engine.rs",
+      "src/knowledge/db.rs",
+      "src/knowledge/types.rs",
+      "src/protocol.rs",
+      "src/server.rs"
+    ],
+    "uncommitted_changes": false
+  }
+}

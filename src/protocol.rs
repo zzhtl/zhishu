@@ -59,6 +59,12 @@ pub enum Operation {
     IndexStatus,
     #[cfg(feature = "server")]
     OptimizeIndex,
+    /// Read-only page of the local query log.
+    #[cfg(feature = "server")]
+    QueryLog { #[serde(default)] request: crate::knowledge::types::QueryLogRequest },
+    /// Local-only: not accepted by the remote RPC endpoint.
+    #[cfg(feature = "server")]
+    QueryLogSettings { #[serde(default)] update: crate::knowledge::types::QueryLogSettingsUpdate },
 }
 
 impl Request {

@@ -227,3 +227,120 @@ impl ModelSettings {
             "context_budget_bytes":self.context_budget_bytes,"max_output_tokens":self.max_output_tokens,"timeout_seconds":self.timeout_seconds})
     }
 }
+
+pub const QUERY_LOG_RETENTION_DAYS: u32 = 90;
+pub const QUERY_LOG_MAX_ENTRIES: u32 = 20_000;
+
+/// Local query-log policy. Stored in the SQLite metadata table and changed only
+/// through the local `query_log_settings` operation, never through the remote API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryLogSettings {
+    pub enabled: bool,
+    pub retention_days: u32,
+    pub max_entries: u32,
+}
+
+impl Default for QueryLogSettings {
+    fn default() -> Self { Self { enabled: true, retention_days: QUERY_LOG_RETENTION_DAYS, max_entries: QUERY_LOG_MAX_ENTRIES } }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryLogSettingsUpdate {
+    #[serde(default)] pub enabled: Option<bool>,
+    #[serde(default)] pub retention_days: Option<u32>,
+    #[serde(default)] pub max_entries: Option<u32>,
+    /// Delete every stored entry; independent of enabling or disabling the log.
+    #[serde(default)] pub clear: bool,
+}
+
+impl QueryLogSettingsUpdate {
+    pub fn validate(&self) -> Result<()> {
+        if self.retention_days.is_some_and(|days| !(1..=3650).contains(&days)) || self.max_entries.is_some_and(|count| !(1..=1_000_000).contains(&count)) {
+            return Err(Error::Invalid("retention_days must be 1..3650 and max_entries 1..1000000".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueryLogRequest {
+    /// Return entries with an id lower than this cursor (the previous page's next_before).
+    #[serde(default)] pub before: Option<i64>,
+    #[serde(default = "default_log_limit")] pub limit: usize,
+    /// Only queries that returned no hits.
+    #[serde(default)] pub zero_hits: bool,
+    /// search or retrieve; omitted returns both.
+    #[serde(default)] pub command: Option<String>,
+}
+
+fn default_log_limit() -> usize { 50 }
+
+impl Default for QueryLogRequest {
+    fn default() -> Self { Self { before: None, limit: default_log_limit(), zero_hits: false, command: None } }
+}
+
+impl QueryLogRequest {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=200).contains(&self.limit) || self.before.is_some_and(|id| id <= 0) {
+            return Err(Error::Invalid("limit must be 1..200 and before must be a positive entry id".into()));
+        }
+        if self.command.as_ref().is_some_and(|command| !matches!(command.as_str(), "search" | "retrieve")) {
+            return Err(Error::Invalid("command must be search or retrieve".into()));
+        }
+        Ok(())
+    }
+}
+
+/// One returned result. Search hits are whole experiences, so chunk_id is null and
+/// start/end are the excerpt range; retrieve hits name the cited passage.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueryLogHit {
+    pub source_id: String,
+    pub kind: String,
+    pub revision: u64,
+    pub chunk_id: Option<i64>,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QueryLogEntry {
+    pub id: i64,
+    pub created_at_ms: i64,
+    pub command: String,
+    pub mode: String,
+    pub query: String,
+    pub filter: Filter,
+    pub kind: Option<String>,
+    pub limit: usize,
+    pub hit_count: usize,
+    pub hits: Vec<QueryLogHit>,
+    pub elapsed_ms: u64,
+    pub policy: String,
+    /// The retrieve response's `degraded` flag: part of the retrieval could not run. Always
+    /// false for the legacy search, which fails instead of degrading.
+    pub degraded: bool,
+    /// The retrieve response's `degraded_reason`; null when not degraded.
+    pub degraded_reason: Option<String>,
+    /// Retrieve only: published content was still waiting for the unified index, so the
+    /// result may lack current content. Pending imports and index maintenance do not count.
+    pub index_stale: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QueryLogPage {
+    pub settings: QueryLogSettings,
+    /// Stored entries matching zero_hits/command, ignoring the page cursor.
+    pub total: usize,
+    pub entries: Vec<QueryLogEntry>,
+    pub next_before: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QueryLogStatus {
+    pub settings: QueryLogSettings,
+    pub stored_entries: usize,
+    pub removed_entries: usize,
+}

@@ -132,7 +132,10 @@ impl Engine {
                         (hits,Some(threshold))
                     }
                 };
-                Ok(serde_json::to_value(SearchResult { hits,threshold,elapsed_ms:start.elapsed().as_millis() as u64 })?)
+                let result = SearchResult { hits,threshold,elapsed_ms:start.elapsed().as_millis() as u64 };
+                #[cfg(feature = "server")]
+                log_failure(self.knowledge.db.log_search(&request,&result));
+                Ok(serde_json::to_value(result)?)
             }
             Operation::List { filter, offset, limit } => Ok(serde_json::to_value(self.store.list(&filter,offset,limit)?)?),
             Operation::Status => Ok(json!({"entries":self.store.count()?,"chunks":self.store.chunk_count()?,
@@ -145,7 +148,11 @@ impl Engine {
                 Ok(json!({"stopping":true}))
             }
             #[cfg(feature = "server")]
-            Operation::Retrieve { request } => Ok(serde_json::to_value(self.retrieve(&request)?)?),
+            Operation::Retrieve { request } => {
+                let result = self.retrieve(&request)?;
+                log_failure(self.knowledge.db.log_retrieval(&request, &result, None));
+                Ok(serde_json::to_value(result)?)
+            }
             #[cfg(feature = "server")]
             Operation::Import { path, options } => Ok(serde_json::to_value(crate::knowledge::ingest::enqueue(&self.knowledge.db, &self.paths, &path, &options)?)?),
             #[cfg(feature = "server")]
@@ -173,6 +180,7 @@ impl Engine {
             Operation::PrepareAsk { request, retrieval_query } => {
                 let retrieval_request = crate::knowledge::types::RetrieveRequest { query: retrieval_query.unwrap_or_else(|| request.question.clone()), filter: request.filter.clone(), kind: request.kind.clone(), limit: 10, keyword: false, exact: false };
                 let retrieval = self.retrieve(&retrieval_request)?;
+                log_failure(self.knowledge.db.log_retrieval(&retrieval_request, &retrieval, Some("ask")));
                 let (conversation_id, message_id, history) = self.knowledge.db.prepare_messages(&request)?;
                 Ok(serde_json::to_value(crate::knowledge::types::AskContext { conversation_id, message_id, history, retrieval_query: retrieval_request.query, retrieval })?)
             }
@@ -189,6 +197,10 @@ impl Engine {
             Operation::IndexStatus => self.knowledge.statistics(),
             #[cfg(feature = "server")]
             Operation::OptimizeIndex => self.knowledge.optimize(),
+            #[cfg(feature = "server")]
+            Operation::QueryLog { request } => Ok(serde_json::to_value(self.knowledge.db.query_log(&request)?)?),
+            #[cfg(feature = "server")]
+            Operation::QueryLogSettings { update } => Ok(serde_json::to_value(self.knowledge.db.update_query_log_settings(&update)?)?),
         }
     }
 
@@ -202,4 +214,10 @@ impl Engine {
 
     #[cfg(feature = "server")]
     pub fn has_pending_work(&self) -> bool { self.knowledge.background_active() }
+}
+
+/// The query log is diagnostic: a failed write never turns a successful search into an error.
+#[cfg(feature = "server")]
+fn log_failure(result: Result<bool>) {
+    if let Err(error) = result { eprintln!("Query log write failed: {error}"); }
 }
