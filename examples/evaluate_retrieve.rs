@@ -557,6 +557,8 @@ fn targets_for<'a>(route: Route, case: &'a Case, kind: Option<&str>) -> Vec<&'a 
     case.targets.iter().filter(|target| kind.is_none_or(|kind| target.kind == kind)).collect()
 }
 
+// One call per route and query: the corpus, models and request options are all needed here.
+#[expect(clippy::too_many_arguments)]
 fn execute(corpus: &mut Corpus, embedder: &mut Embedder, reranker: &mut Reranker, route: Route, case: &Case, kind: Option<&str>, limit: usize, context: usize) -> Result<Outcome> {
     // Mirrors Engine::execute: vectors are computed from the trimmed query and never cached here;
     // retrieve embeds at most the model window like Engine::retrieve and reports truncation as degraded.
