@@ -93,13 +93,10 @@ pub fn stage(db: &mut KnowledgeDb, paths: &Paths, job: &str, parsed: ParsedDocum
     let (source, filename, path, options): (String, String, String, String) = db.connection.query_row(
         "SELECT source_id,filename,path,options FROM kb_jobs WHERE id=?1 AND state='parsing'", [job], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
     let options: ImportOptions = serde_json::from_str(&options)?;
-    if options.document_id.is_none() {
-        let duplicate: Option<String> = db.connection.query_row("SELECT d.id FROM kb_documents d JOIN kb_versions v ON v.id=d.version_id WHERE v.sha256=?1 AND v.project=?2 AND v.tags=?3 AND (?4='' OR v.title=?4) LIMIT 1", params![parsed.hash, options.project, serde_json::to_string(&options.tags)?, options.title], |row| row.get(0)).optional()?;
-        if let Some(id) = duplicate {
-            db.connection.execute("UPDATE kb_jobs SET source_id=?2,state='ready',updated_at_ms=?3 WHERE id=?1", params![job, id, now_ms()])?;
-            std::fs::remove_file(paths.root.join(path))?;
-            return Ok(());
-        }
+    if options.document_id.is_none() && let Some(id) = duplicate_document(db, &parsed.hash, &options)? {
+        db.connection.execute("UPDATE kb_jobs SET source_id=?2,state='ready',updated_at_ms=?3 WHERE id=?1", params![job, id, now_ms()])?;
+        std::fs::remove_file(paths.root.join(path))?;
+        return Ok(());
     }
     let title = if options.title.trim().is_empty() { filename.clone() } else { options.title.clone() };
     let version = uuid::Uuid::now_v7().to_string();
@@ -151,6 +148,27 @@ pub fn publish(db: &mut KnowledgeDb, job: &str, version: &str) -> Result<()> {
     transaction.execute("UPDATE kb_jobs SET state='ready',completed=total,updated_at_ms=?2 WHERE id=?1", params![job, now_ms()])?;
     transaction.commit()?;
     Ok(())
+}
+
+/// A published document with the same file content, project, tags and (when one is given)
+/// title. Tags are a set: their order, repetition and surrounding spaces do not make a new document.
+pub fn duplicate_document(db: &KnowledgeDb, hash: &str, options: &ImportOptions) -> Result<Option<String>> {
+    let tags = normalized_tags(&options.tags);
+    let mut statement = db.connection.prepare("SELECT d.id,v.tags FROM kb_documents d JOIN kb_versions v ON v.id=d.version_id WHERE v.sha256=?1 AND v.project=?2 AND (?3='' OR v.title=?3) ORDER BY d.created_at_ms,d.id")?;
+    let candidates = statement.query_map(params![hash, options.project, options.title], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+    for candidate in candidates {
+        let (id, stored) = candidate?;
+        if normalized_tags(&serde_json::from_str::<Vec<String>>(&stored)?) == tags { return Ok(Some(id)); }
+    }
+    Ok(None)
+}
+
+/// Tags compared as a set: trimmed, sorted and without repeats.
+pub fn normalized_tags(tags: &[String]) -> Vec<String> {
+    let mut tags: Vec<String> = tags.iter().map(|tag| tag.trim().to_owned()).collect();
+    tags.sort_unstable();
+    tags.dedup();
+    tags
 }
 
 fn extension(filename: &str) -> Result<String> {

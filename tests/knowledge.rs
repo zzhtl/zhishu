@@ -10,15 +10,21 @@ fn directory() -> tempfile::TempDir {
     tempfile::tempdir_in(root).unwrap()
 }
 
+thread_local! { static AXIS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// A unit vector with the given cosine similarity to the query vector `vector(1.0)`. The rest of
+/// its length points along an axis of its own (per test thread), so two passages are only as
+/// alike as their similarities imply and are not mistaken for near duplicates of each other.
 fn vector(similarity: f32) -> Vec<f32> {
+    let axis = AXIS.with(|axis| { axis.set(axis.get() % (DIMENSIONS - 1) + 1); axis.get() });
     let mut vector = vec![0.0; DIMENSIONS];
     vector[0] = similarity;
-    vector[1] = (1.0 - similarity * similarity).sqrt();
+    vector[axis] = (1.0 - similarity * similarity).sqrt();
     vector
 }
 
 fn request(query: &str, limit: usize) -> RetrieveRequest {
-    RetrieveRequest { query: query.into(), filter: Filter::default(), kind: None, limit, keyword: false, exact: false }
+    RetrieveRequest { query: query.into(), filter: Filter::default(), kind: None, limit, keyword: false, exact: false, context: 0 }
 }
 
 /// Puts an experience whose body is the given passages, one chunk (with its similarity to
@@ -142,8 +148,9 @@ fn vector_window_still_widens_past_filtered_passages() {
         let chunks = vec![EmbeddedChunk { start: 0, end: input.body.len(), vector: vector(0.1) }];
         fixture.store.put(id, &input, Some(1), &chunks, embedding::FINGERPRINT).unwrap();
     }
-    // Above every semantic threshold of the gate, below the stale passages.
-    let current: Vec<String> = (0..5).map(|i| fixture.experience(&format!("current {i}"), &[("current passage", 0.95 - 0.01 * i as f32)])).collect();
+    // Above every semantic threshold of the gate, below the stale passages. Distinct texts:
+    // identical passages of different sources would be listed as duplicates.
+    let current: Vec<String> = (0..5).map(|i| fixture.experience(&format!("current {i}"), &[(format!("current passage {i}").as_str(), 0.95 - 0.01 * i as f32)])).collect();
     assert_eq!(sources(&fixture.retrieve("anything relevant", 10)), current);
     assert_eq!(fixture.knowledge.last_retrieve_stats().vector_rounds, 2);
 }
@@ -428,6 +435,32 @@ fn failed_index_maintenance_backs_off_and_recovers() {
     assert!(value["index_maintenance_error"].is_null() && value["index_maintenance_retry_at_ms"].is_null(), "{value}");
     assert_eq!(value["index_dirty_chunks"], 0);
     fixture.tick_until(|f| !f.knowledge.background_active());
+}
+
+#[test]
+fn index_status_reports_the_vector_index_and_old_indexes_are_recorded_once() {
+    let mut fixture = Fixture::new();
+    let id = fixture.experience("索引状态", &[("vector index status passage", 0.9), ("second passage", 0.2)]);
+    let status = fixture.knowledge.statistics().unwrap();
+    let index = &status["vector_index"];
+    assert_eq!(index["rows_now"], 2, "{status}");
+    // Below 1024 rows the table is scanned: no build, no recall check, nothing due.
+    for field in ["rows_at_build", "partitions", "nprobes", "last_build_ms", "last_build_reason", "sampled_recall_at_20", "rebuild_pending"] {
+        assert!(index[field].is_null(), "{field}: {status}");
+    }
+    fixture.tick_until(|f| !f.knowledge.background_active());
+
+    // A vector table written before the index state was recorded is maintained once on
+    // start, and the queued maintenance counts as background work until it has run.
+    fixture.knowledge.db.connection.execute("DELETE FROM metadata WHERE key='knowledge_vector_index'", []).unwrap();
+    fixture.knowledge = Knowledge::open(&fixture.paths).unwrap();
+    assert_eq!(fixture.knowledge.statistics().unwrap()["index_maintenance"], "queued");
+    assert!(fixture.knowledge.has_background_work().unwrap());
+    fixture.tick_until(|f| f.knowledge.statistics().unwrap()["index_maintenance"] == "idle");
+    assert_eq!(fixture.sql::<i64>("SELECT count(*) FROM metadata WHERE key='knowledge_vector_index'"), 1);
+    fixture.tick_until(|f| !f.knowledge.background_active());
+    assert!(!fixture.knowledge.has_background_work().unwrap());
+    assert_eq!(sources(&fixture.retrieve("vector index status", 5))[0], id);
 }
 
 fn model_directory() -> std::path::PathBuf {

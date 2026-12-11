@@ -1,4 +1,5 @@
 pub mod db;
+pub mod dedup;
 pub mod ingest;
 pub mod types;
 mod vectors;
@@ -8,7 +9,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::{embedding::Embedder, error::{Error, Result}, model::{Experience, now_ms}, paths::Paths, store::Store};
 use db::KnowledgeDb;
 use types::*;
-use vectors::{VectorRow, Vectors};
+use vectors::{IndexState, VectorRow, Vectors};
 
 pub struct Knowledge {
     pub db: KnowledgeDb,
@@ -83,6 +84,9 @@ pub struct CandidateSignal {
     pub similarity: Option<f64>,
 }
 
+/// Metadata key of the persisted vector index state (build parameters and recall check).
+const VECTOR_INDEX_KEY: &str = "knowledge_vector_index";
+
 /// First retry delay after a failed index maintenance; doubles per failure up to the maximum.
 pub const MAINTENANCE_RETRY_MS: i64 = 60_000;
 pub const MAINTENANCE_RETRY_MAX_MS: i64 = 3_600_000;
@@ -99,19 +103,37 @@ impl Knowledge {
         let db = KnowledgeDb::open(paths)?;
         let index_dirty = db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key='knowledge_index_dirty'", [], |row| db::unsigned(row, 0)).optional()?.unwrap_or(0) as usize;
         let last_maintenance_ms = db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key='knowledge_index_maintained_at'", [], |row| row.get(0)).optional()?.unwrap_or_else(now_ms);
+        // A vector table from before index parameters were recorded: maintenance records (and,
+        // when it is large enough, rebuilds) its index once; until then the work is pending.
+        let recorded: bool = db.connection.query_row("SELECT EXISTS(SELECT 1 FROM metadata WHERE key=?1)", [VECTOR_INDEX_KEY], |row| row.get(0))?;
+        if !recorded && paths.root.join("vectors").exists() {
+            db.connection.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_maintenance','queued') ON CONFLICT(key) DO UPDATE SET value='queued' WHERE value NOT IN ('running','failed')", [])?;
+        }
         Ok(Self { db, paths: paths.clone(), vectors: None,
             parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default(), gate: GATE, vector_waiting: false })
     }
 
     fn vectors(&mut self) -> Result<&mut Vectors> {
         if self.vectors.is_none() {
-            let vectors = Vectors::open(&self.paths.root.join("vectors"))?;
+            let mut vectors = Vectors::open(&self.paths.root.join("vectors"))?;
             if vectors.created {
                 self.db.connection.execute("UPDATE kb_chunks SET indexed=0 WHERE version_id IN (SELECT id FROM kb_versions WHERE state='ready')", [])?;
+                self.save_index_state(&IndexState::default())?;
             }
+            vectors.set_nprobes(self.index_state()?.nprobes());
             self.vectors = Some(vectors);
         }
         self.vectors.as_mut().ok_or_else(|| Error::Internal("Vector index was not initialized".into()))
+    }
+
+    fn index_state(&self) -> Result<IndexState> {
+        let value: Option<String> = self.db.connection.query_row("SELECT value FROM metadata WHERE key=?1", [VECTOR_INDEX_KEY], |row| row.get(0)).optional()?;
+        Ok(value.map(|value| serde_json::from_str(&value)).transpose()?.unwrap_or_default())
+    }
+
+    fn save_index_state(&self, state: &IndexState) -> Result<()> {
+        self.db.connection.execute("INSERT INTO metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![VECTOR_INDEX_KEY, serde_json::to_string(state)?])?;
+        Ok(())
     }
 
     /// Counters from the most recent `retrieve`, for diagnostics and regression tests.
@@ -190,10 +212,12 @@ impl Knowledge {
         let mut ranked: Vec<_> = ranks.into_iter().collect();
         ranked.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
         let mut hits: Vec<Evidence> = Vec::new();
+        // Per hit: the content fingerprint and the version and chunk-id span it covers.
+        let mut shown: Vec<(dedup::Fingerprint, String, i64, i64)> = Vec::new();
         let anchors = crate::store::identifier_anchors(&request.query);
         let mut anchored: HashMap<String, bool> = HashMap::new();
         let mut per_source: HashMap<String, usize> = HashMap::new();
-        let mut chunks = self.db.chunks(&ranked.iter().map(|(id, _)| *id).collect::<Vec<_>>(), true)?;
+        let mut chunks = self.db.chunks_with_vectors(&ranked.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
         self.last_retrieve.chunk_queries += 1;
         let identifiers = crate::lexical::identifiers(&request.query);
         if !identifiers.is_empty() {
@@ -206,7 +230,7 @@ impl Knowledge {
             ranked.sort_by_key(|(id, _)| !complete.contains(id));
         }
         for (id, (rank, similarity)) in ranked {
-            let Some((chunk, true)) = chunks.remove(&id) else { continue; };
+            let Some((mut chunk, true)) = chunks.remove(&id) else { continue; };
             if !anchors.is_empty() {
                 // An identifier may occur anywhere in the source, not only in this passage.
                 let text = format!("{}\n{}", chunk.title, chunk.text).to_ascii_lowercase();
@@ -216,14 +240,34 @@ impl Knowledge {
                 };
                 if !matched { continue; }
             }
+            // A passage that largely overlaps a hit of the same source extends that hit.
+            if let Some(index) = hits.iter().position(|hit| hit.source_id == chunk.source_id && dedup::overlap_share(&hit.location, &chunk.location) >= dedup::MERGE_OVERLAP)
+                && dedup::merge(&mut hits[index], &chunk.text, &chunk.location) {
+                let (fingerprint, _, first, last) = &mut shown[index];
+                fingerprint.extend(&hits[index].excerpt);
+                (*first, *last) = ((*first).min(chunk.id), (*last).max(chunk.id));
+                continue;
+            }
             let count = per_source.entry(chunk.source_id.clone()).or_default();
             if *count >= 3 { continue; }
-            if hits.iter().any(|hit| hit.source_id == chunk.source_id && hit.location.start <= chunk.location.start && hit.location.end >= chunk.location.end) { continue; }
+            // The same content in another source is listed on the higher-ranked hit instead.
+            let fingerprint = dedup::Fingerprint::new(&chunk.text, chunk.vector.take());
+            if let Some(index) = shown.iter().zip(&hits).position(|((shown, ..), hit)| hit.source_id != chunk.source_id && shown.duplicates(&fingerprint)) {
+                hits[index].duplicates.push(DuplicateRef { source_id: chunk.source_id, chunk_id: chunk.id });
+                continue;
+            }
             *count += 1;
+            shown.push((fingerprint, chunk.version.clone(), chunk.id, chunk.id));
             let mut evidence = self.db.evidence(chunk, rank, similarity)?;
             evidence.citation = hits.len() + 1;
             hits.push(evidence);
             if hits.len() >= request.limit { break; }
+        }
+        if request.context > 0 {
+            for (hit, (_, version, first, last)) in hits.iter_mut().zip(&shown) {
+                hit.context = Some(self.db.neighbours(version, *first, *last, &hit.location, request.context, request.context)?.0);
+                self.last_retrieve.chunk_queries += 1;
+            }
         }
         let mut retrieval = Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()? + self.db.rebuild_pending()? + self.db.vector_rebuild_pending()?,
             policy: if request.keyword { "chunk-keyword-v2" } else { "chunk-rrf-v2" }.into(), degraded: false, degraded_reason: None };
@@ -391,14 +435,16 @@ impl Knowledge {
     fn tick_inner(&mut self, store: &Store, model: Option<&mut Embedder>) -> Result<()> {
         if let Some(vectors) = self.vectors.as_mut() {
             match vectors.poll_maintenance() {
-                Ok(Some(false)) => return Ok(()),
-                Ok(Some(true)) => {
+                Ok(Some(None)) => return Ok(()),
+                Ok(Some(Some(state))) => {
+                    self.save_index_state(&state)?;
                     self.index_dirty = self.index_dirty.saturating_sub(self.maintenance_dirty);
                     self.db.connection.execute("UPDATE metadata SET value=?1 WHERE key='knowledge_index_dirty'", [self.index_dirty.to_string()])?;
                     self.last_maintenance_ms = now_ms();
                     self.db.connection.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_maintained_at',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [self.last_maintenance_ms.to_string()])?;
                     self.db.connection.execute("DELETE FROM metadata WHERE key IN ('knowledge_index_error','knowledge_index_failures','knowledge_index_retry_at')", [])?;
-                    self.set_maintenance("idle")?;
+                    // A failed recall check rebuilds the index in the next run.
+                    self.set_maintenance(if state.rebuild.is_some() { "queued" } else { "idle" })?;
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -423,7 +469,8 @@ impl Knowledge {
         self.maintenance_backoff = failed && !retry_due;
         let daily = now_ms().saturating_sub(self.last_maintenance_ms) >= 86_400_000 && self.paths.root.join("vectors").exists();
         if maintenance.as_deref() == Some("queued") || retry_due || ((self.index_dirty >= 1024 || daily) && !failed) {
-            self.vectors()?.start_maintenance();
+            let state = self.index_state()?;
+            self.vectors()?.start_maintenance(state);
             self.maintenance_dirty = self.index_dirty;
             self.maintenance_backoff = false;
             self.set_maintenance("running")?;
@@ -625,7 +672,19 @@ impl Knowledge {
             "pending":self.db.pending()?,"index_rebuild_pending":self.db.rebuild_pending()?,
             "vector_rebuild_pending":self.db.vector_rebuild_pending()?,"vector_rebuild_waiting_for_model":self.vector_waiting,"failed_jobs":count("SELECT count(*) FROM kb_jobs WHERE state='failed'")?,
             "background_error":self.background_error.as_ref().or(maintenance_error.as_ref()),"index_dirty_chunks":self.index_dirty,"index_maintenance":maintenance.unwrap_or_else(|| "idle".into()),"retrieval_policy":"chunk-rrf-v2",
-            "index_maintenance_error":maintenance_error,"index_maintenance_failures":failures,"index_maintenance_retry_at_ms":retry_at}))
+            "index_maintenance_error":maintenance_error,"index_maintenance_failures":failures,"index_maintenance_retry_at_ms":retry_at,
+            "vector_index":self.vector_index_status()?}))
+    }
+
+    fn vector_index_status(&self) -> Result<VectorIndexStatus> {
+        let state = self.index_state()?;
+        // Every indexed chunk is a row of the vector table.
+        let rows_now = self.db.connection.query_row("SELECT count(*) FROM kb_chunks WHERE indexed=1", [], |row| db::unsigned(row, 0))? as usize;
+        let rebuild_pending = state.rebuild_reason(rows_now, state.build.is_some());
+        let build = state.build.as_ref();
+        Ok(VectorIndexStatus { rows_at_build: build.map(|build| build.rows), partitions: build.map(|build| build.partitions), nprobes: build.map(|build| build.nprobes),
+            rows_now, last_build_ms: build.map(|build| build.built_at_ms), last_build_reason: build.map(|build| build.reason.clone()), sampled_recall_at_20: state.check.as_ref().map(|check| check.recall_at_20),
+            build_duration_ms: build.map(|build| build.duration_ms), recall_checked_at_ms: state.check.as_ref().map(|check| check.checked_at_ms), rebuild_pending })
     }
 }
 

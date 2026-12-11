@@ -51,6 +51,8 @@ impl KnowledgeDb {
         // State polls must not visit the overflow pages of every long document.
         connection.execute_batch("CREATE INDEX IF NOT EXISTS kb_versions_state ON kb_versions(state,id);")?;
         migrate_index_columns(&connection)?;
+        // Neighbouring chunks of a hit are a range of ids within one version.
+        connection.execute_batch("CREATE INDEX IF NOT EXISTS kb_chunks_neighbours ON kb_chunks(version_id,id);")?;
         // The query log lives in its own file: commits to the main database change its
         // data_version and would invalidate the legacy search index cache on every query.
         let log = paths.root.join("query-log.sqlite3");
@@ -195,12 +197,21 @@ impl KnowledgeDb {
     /// Loads published chunks with their current-version status in one query. Embeddings are
     /// not read; chunk text is read only when `text` is set.
     pub fn chunks(&self, ids: &[i64], text: bool) -> Result<std::collections::HashMap<i64, (Chunk, bool)>> {
+        self.load_chunks(ids, text, false)
+    }
+
+    /// Like `chunks` with text, and also reads each chunk's embedding.
+    pub fn chunks_with_vectors(&self, ids: &[i64]) -> Result<std::collections::HashMap<i64, (Chunk, bool)>> {
+        self.load_chunks(ids, true, true)
+    }
+
+    fn load_chunks(&self, ids: &[i64], text: bool, vector: bool) -> Result<std::collections::HashMap<i64, (Chunk, bool)>> {
         if ids.is_empty() { return Ok(Default::default()); }
-        let sql = format!("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,{},c.location,NULL,v.applicability,c.section_path,
+        let sql = format!("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,{},c.location,{},v.applicability,c.section_path,
             CASE v.kind WHEN 'experience' THEN EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)
               ELSE EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id) END
             FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.id IN (SELECT value FROM json_each(?1)) AND v.state='ready'",
-            if text { "c.text" } else { "''" });
+            if text { "c.text" } else { "''" }, if vector { "c.vector" } else { "NULL" });
         let mut statement = self.connection.prepare_cached(&sql)?;
         let rows = statement.query_map([serde_json::to_string(ids)?], |row| Ok((read_chunk(row)?, row.get::<_, bool>(13)?)))?;
         let mut chunks = std::collections::HashMap::with_capacity(ids.len());
@@ -280,21 +291,60 @@ impl KnowledgeDb {
             let updated: Option<i64> = self.connection.query_row("SELECT updated_at_ms FROM kb_documents WHERE id=?1", [&chunk.source_id], |row| row.get(0)).optional()?;
             (None, "[]".into(), String::new(), updated)
         };
-        // Adjacent text is taken only from the same published source version.
-        let mut excerpt = chunk.text.clone();
-        let mut location = chunk.location.clone();
-        let next: Option<(String, String)> = self.connection.query_row("SELECT text,location FROM kb_chunks WHERE version_id=?1 AND id>?2 ORDER BY id LIMIT 1", params![chunk.version, chunk.id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-        if let Some((text, loc)) = next {
-            let next: Location = serde_json::from_str(&loc)?;
-            if next.page == location.page && next.section == location.section && next.start <= location.end && next.end > location.end
-                && let Some(tail) = text.get(location.end.saturating_sub(next.start)..)
-                && excerpt.len() + tail.len() <= 8192 { excerpt.push_str(tail); location.end = next.end; }
-        }
+        // The excerpt is the chunk alone; neighbouring text is returned only on request (context).
         Ok(Evidence { citation: 0, chunk_id: chunk.id, source_id: chunk.source_id, kind: chunk.kind,
-            revision: chunk.revision, title: chunk.title, project: chunk.project, tags: chunk.tags, excerpt,
-            location, relevance, semantic_similarity: similarity, score, sources: serde_json::from_str(&sources)?,
+            revision: chunk.revision, title: chunk.title, project: chunk.project, tags: chunk.tags, excerpt: chunk.text,
+            location: chunk.location, relevance, semantic_similarity: similarity, score, sources: serde_json::from_str(&sources)?,
             applicability: Some(chunk.applicability).filter(|text| !text.is_empty()), score_reason: Some(score_reason).filter(|text| !text.is_empty()),
-            updated_at_ms, section_path: chunk.section_path.filter(|path| !path.is_empty()) })
+            updated_at_ms, section_path: chunk.section_path.filter(|path| !path.is_empty()), context: None, duplicates: Vec::new() })
+    }
+
+    /// Up to `before` chunks preceding chunk `first` and `after` chunks following chunk `last`
+    /// in one source version, in document order. Each passage is cut where the next one (or
+    /// `range`, the text already shown) begins, so no text is repeated. The flags tell whether
+    /// further chunks exist beyond the returned ones.
+    pub fn neighbours(&self, version: &str, first: i64, last: i64, range: &Location, before: usize, after: usize) -> Result<(EvidenceContext, bool, bool)> {
+        let rows = |sql: &str, id: i64, count: usize| -> Result<Vec<(i64, String, Location)>> {
+            if count == 0 { return Ok(Vec::new()); }
+            let mut statement = self.connection.prepare_cached(sql)?;
+            let rows = statement.query_map(params![version, id, count as i64 + 1], |row| {
+                let location: String = row.get(2)?;
+                Ok((row.get(0)?, row.get(1)?, parse_json(&location)?))
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        };
+        let preceding = rows("SELECT id,text,location FROM kb_chunks WHERE version_id=?1 AND id<?2 ORDER BY id DESC LIMIT ?3", first, before)?;
+        let following = rows("SELECT id,text,location FROM kb_chunks WHERE version_id=?1 AND id>?2 ORDER BY id LIMIT ?3", last, after)?;
+        let (more_before, more_after) = (preceding.len() > before, following.len() > after);
+        let mut context = EvidenceContext::default();
+        let mut boundary = range.start;
+        for (id, text, location) in preceding.into_iter().take(before) {
+            let end = location.end.min(boundary);
+            if end > location.start && let Some(part) = text.get(..end - location.start) {
+                context.before.push(Passage { chunk_id: id, text: part.to_owned(), location: Location { end, ..location.clone() } });
+            }
+            boundary = boundary.min(location.start);
+        }
+        context.before.reverse();
+        let mut boundary = range.end;
+        for (id, text, location) in following.into_iter().take(after) {
+            let start = location.start.max(boundary);
+            if start < location.end && let Some(part) = text.get(start - location.start..) {
+                context.after.push(Passage { chunk_id: id, text: part.to_owned(), location: Location { start, ..location.clone() } });
+            }
+            boundary = boundary.max(location.end);
+        }
+        Ok((context, more_before, more_after))
+    }
+
+    /// A chunk of the current version of its source with up to `before`/`after` neighbours.
+    pub fn context(&self, chunk_id: i64, before: usize, after: usize) -> Result<ContextPage> {
+        if before > MAX_CONTEXT_CHUNKS || after > MAX_CONTEXT_CHUNKS { return Err(Error::Invalid(format!("before and after must be 0..={MAX_CONTEXT_CHUNKS}"))); }
+        let Some((chunk, true)) = self.chunks(&[chunk_id], true)?.remove(&chunk_id)
+            else { return Err(Error::NotFound(format!("chunk {chunk_id} is not part of the current version of a source"))) };
+        let (context, more_before, more_after) = self.neighbours(&chunk.version, chunk.id, chunk.id, &chunk.location, before, after)?;
+        Ok(ContextPage { source_id: chunk.source_id, kind: chunk.kind, revision: chunk.revision, title: chunk.title, project: chunk.project, tags: chunk.tags,
+            chunk: Passage { chunk_id: chunk.id, text: chunk.text, location: chunk.location }, before: context.before, after: context.after, more_before, more_after })
     }
 
     pub fn documents(&self, filter: &Filter, offset: usize, limit: usize) -> Result<Vec<Document>> {

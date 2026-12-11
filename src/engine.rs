@@ -167,6 +167,8 @@ impl Engine {
             #[cfg(feature = "server")]
             Operation::Document { id, offset } => Ok(serde_json::to_value(self.knowledge.db.document(&id, offset)?)?),
             #[cfg(feature = "server")]
+            Operation::Context { chunk_id, before, after } => Ok(serde_json::to_value(self.knowledge.db.context(chunk_id, before, after)?)?),
+            #[cfg(feature = "server")]
             Operation::Original { id } => { let (path, filename, media_type) = self.knowledge.db.original(&id)?; Ok(json!({"path":self.paths.root.join(path),"filename":filename,"media_type":media_type})) }
             #[cfg(feature = "server")]
             Operation::DeleteDocument { id, if_revision } => { self.knowledge.db.delete_document(&id, if_revision)?; Ok(json!({"deleted":true,"id":id})) }
@@ -178,7 +180,7 @@ impl Engine {
             Operation::DeleteConversation { id } => { self.knowledge.db.delete_conversation(&id)?; Ok(json!({"deleted":true})) }
             #[cfg(feature = "server")]
             Operation::PrepareAsk { request, retrieval_query } => {
-                let retrieval_request = crate::knowledge::types::RetrieveRequest { query: retrieval_query.unwrap_or_else(|| request.question.clone()), filter: request.filter.clone(), kind: request.kind.clone(), limit: 10, keyword: false, exact: false };
+                let retrieval_request = crate::knowledge::types::RetrieveRequest { query: retrieval_query.unwrap_or_else(|| request.question.clone()), filter: request.filter.clone(), kind: request.kind.clone(), limit: 10, keyword: false, exact: false, context: 1 };
                 let retrieval = self.retrieve(&retrieval_request)?;
                 log_failure(self.knowledge.db.log_retrieval(&retrieval_request, &retrieval, Some("ask")));
                 let (conversation_id, message_id, history) = self.knowledge.db.prepare_messages(&request)?;

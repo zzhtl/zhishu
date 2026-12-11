@@ -90,9 +90,16 @@ pub struct RetrieveRequest {
     #[serde(default = "default_limit")] pub limit: usize,
     #[serde(default)] pub keyword: bool,
     #[serde(default)] pub exact: bool,
+    /// Neighbouring chunks of the same source version to return before and after each hit
+    /// (0..=MAX_RETRIEVE_CONTEXT). 0 returns only the hit's own passage.
+    #[serde(default)] pub context: usize,
 }
 
 fn default_limit() -> usize { 10 }
+
+pub const MAX_RETRIEVE_CONTEXT: usize = 2;
+/// Upper bound of `before` and `after` in the `context` operation.
+pub const MAX_CONTEXT_CHUNKS: usize = 10;
 
 impl RetrieveRequest {
     pub fn validate(&self) -> Result<()> {
@@ -102,6 +109,7 @@ impl RetrieveRequest {
         if self.kind.as_ref().is_some_and(|kind| !matches!(kind.as_str(), "document" | "experience")) {
             return Err(Error::Invalid("kind must be document or experience".into()));
         }
+        if self.context > MAX_RETRIEVE_CONTEXT { return Err(Error::Invalid(format!("context must be 0..={MAX_RETRIEVE_CONTEXT}"))); }
         if self.filter.tags.len() > 64 || self.filter.tags.iter().any(|tag| tag.len() > 256)
             || self.filter.project.as_ref().is_some_and(|p| p.len() > 512) {
             return Err(Error::Invalid("Filter exceeds field limits".into()));
@@ -136,6 +144,69 @@ pub struct Evidence {
     /// Markdown headings from the outermost to the passage's own section; null when the
     /// source has no headings (text, PDF, experiences).
     #[serde(default)] pub section_path: Option<Vec<String>>,
+    /// Text of the neighbouring chunks, present when the request asked for context. Passages
+    /// never repeat text of the hit itself or of each other.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub context: Option<EvidenceContext>,
+    /// Passages of other sources with the same content that were left out of the results in
+    /// favour of this higher-ranked hit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub duplicates: Vec<DuplicateRef>,
+}
+
+/// Part of a chunk: `text` is the source body over `location`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Passage {
+    pub chunk_id: i64,
+    pub text: String,
+    pub location: Location,
+}
+
+/// Neighbouring passages in document order: `before` ends where the hit starts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EvidenceContext {
+    pub before: Vec<Passage>,
+    pub after: Vec<Passage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateRef {
+    pub source_id: String,
+    pub chunk_id: i64,
+}
+
+/// A chunk of the current version of a source with its neighbours (the `context` operation).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContextPage {
+    pub source_id: String,
+    pub kind: String,
+    pub revision: u64,
+    pub title: String,
+    pub project: String,
+    pub tags: Vec<String>,
+    pub chunk: Passage,
+    pub before: Vec<Passage>,
+    pub after: Vec<Passage>,
+    /// Further chunks exist before the first or after the last returned passage.
+    pub more_before: bool,
+    pub more_after: bool,
+}
+
+/// `vector_index` in `index_status`. Build parameters are null until the IVF index exists.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VectorIndexStatus {
+    pub rows_at_build: Option<usize>,
+    pub partitions: Option<u32>,
+    pub nprobes: Option<usize>,
+    pub rows_now: usize,
+    /// UTC Unix milliseconds when the index was last built.
+    pub last_build_ms: Option<i64>,
+    /// Why it was last built: missing, unrecorded, growth, shrink or recall.
+    pub last_build_reason: Option<String>,
+    /// Share of the exact 20 nearest neighbours that the index returned for sampled chunks.
+    pub sampled_recall_at_20: Option<f64>,
+    pub build_duration_ms: Option<u64>,
+    pub recall_checked_at_ms: Option<i64>,
+    /// Why the next maintenance rebuilds the index; null when no rebuild is due.
+    pub rebuild_pending: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

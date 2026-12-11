@@ -49,7 +49,8 @@ RPC 请求和响应沿用协议版本 1：
 
 | command | 主要字段 | data |
 |---|---|---|
-| `retrieve` | `request.query/filter/kind/limit/keyword/exact` | `hits, elapsed_ms, indexing_pending, policy, degraded, degraded_reason` |
+| `retrieve` | `request.query/filter/kind/limit/keyword/exact/context` | `hits, elapsed_ms, indexing_pending, policy, degraded, degraded_reason` |
+| `context` | `chunk_id, before, after` | 分块所在来源的元数据、`chunk`、`before`、`after`、`more_before`、`more_after`；只读 |
 | `documents` | `filter, offset, limit` | 文档元数据数组，limit 1–100 |
 | `experience_summaries` | `filter, offset, limit` | 经验列表摘要，不传输整篇正文；正文仍通过 `get` 获取 |
 | `document` | `id, offset` | 元数据、正文窗口、位置、`next_offset` |
@@ -60,11 +61,17 @@ RPC 请求和响应沿用协议版本 1：
 | `delete_conversation` | `id` | 删除确认；运行中的会话须先停止回答 |
 | `settings` | 无 | 模型配置，密钥仅返回 `has_api_key` |
 | `save_settings` | `settings, clear_api_key` | 更新后的脱敏配置 |
-| `index_status` | 无 | 文档/分块数、待处理工作、全文与向量重建进度、后台错误、索引维护状态及维护失败信息 |
+| `index_status` | 无 | 文档/分块数、待处理工作、全文与向量重建进度、后台错误、索引维护状态及维护失败信息、向量索引参数和自检结果（`vector_index`） |
 | `optimize_index` | 无 | `queued=true`；实际完成状态另查 |
 | `query_log` | `request.before/limit/zero_hits/command`（均可省略） | `settings, total, entries, next_before`；只读 |
 
 `retrieve.kind` 为 `document`、`experience` 或空；limit 为 1–50。每条证据含 `source_id/kind/revision/title/project/tags/excerpt/location`、排名值及可用时的向量相似度和人工评分。`location.start/end` 是标准化完整正文的 UTF-8 字节范围，PDF 另有 1 开始的 `page`，Markdown 可以附带 `section`。以下字段为新增的可选字段，旧版服务的响应和已保存的问答引用中没有，应按 `null` 处理：`applicability`（经验的适用条件，文档或为空时为 `null`）、`score_reason`（经验评分理由，同上）、`updated_at_ms`（经验当前修订或文档当前版本的更新时间，UTC 毫秒）、`section_path`（Markdown 片段从最外层到所在小节的标题列表，没有标题时为 `null`）。引用和排序分数不代表内容已验证。
+
+`excerpt` 是命中的分块本身，不再自动拼接下一个分块。同一来源中与已有命中重叠达到较短一段 10% 的分块（同一章节相邻的分块重叠 64 token，至少占 1/7）并入该命中，`excerpt` 和 `location` 扩展为两者的并集，合并后不超过 8192 字节。需要前后文时传 `context`（0–2，默认 0）：每条证据附带 `context.before` 和 `context.after`，各含至多 `context` 个相邻分块（`chunk_id/text/location`，按正文顺序），只取同一来源的同一版本，到正文开头或结尾为止。相邻分块与命中及彼此重叠的部分会被裁掉，不重复返回命中正文。`context=0` 时没有 `context` 字段。
+
+不同来源的内容相同（去掉 Markdown 标题行、空白、标点并忽略大小写后文本相同，或一段至少 64 个字符的文本包含在另一段中）或向量余弦相似度大于 0.97 时视为重复，只保留排名最高的一条，其余列在它的 `duplicates` 中（`source_id/chunk_id`，按排名）。没有重复时省略该字段。被合并或列为重复的分块不占用 `limit` 名额，也不计入每个来源最多 3 条的上限。
+
+`context` 操作按 `chunk_id`（证据中的 `chunk_id` 或相邻分块的 `chunk_id`）读取一个分块及其前后分块，`before`、`after` 默认 1，范围 0–10，裁剪规则与 `retrieve.context` 相同。`more_before`、`more_after` 表示更远处是否还有分块。分块不属于来源的当前版本（已被新修订替换或已删除）时返回 `not_found`，不会读到旧版本或跨版本的内容。
 
 `retrieve` 在部分检索无法执行时降级而不是失败，并返回 `degraded=true` 和说明原因的 `degraded_reason`（正常时分别为 `false` 和 `null`；旧版服务的响应没有这两个字段，应按未降级处理）。原因以下列代码开头，多个原因用 `; ` 连接：
 
@@ -77,6 +84,8 @@ RPC 请求和响应沿用协议版本 1：
 `retrieve` 的 `indexing_pending` 统计尚未反映到检索结果的工作：导入任务、未同步的经验修改、未进入索引的已发布片段、排队或进行中的索引维护，以及按旧策略写入、等待后台重写的全文行和向量。`index_status` 分别给出 `index_rebuild_pending`（等待按当前分词与索引字段重写的全文行，词典更新未应用时另加 1）、`vector_rebuild_pending`（按旧前缀计算、等待重新向量化的已发布片段）和 `vector_rebuild_waiting_for_model`（上一轮后台处理没有可用模型，重新向量化暂停；模型安装后自动继续，暂停期间不算后台工作）。重写完成前，这些片段仍按原有全文行和向量参与检索。
 
 `index_status` 的 `index_maintenance` 为 `idle/queued/running/failed`。维护失败后按指数退避自动重试：首次 1 分钟后，每次失败加倍，最长 1 小时；等待重试期间不算后台工作，按需启动的后台进程可以空闲退出。`index_maintenance_error` 是最近一次维护错误，`index_maintenance_failures` 是连续失败次数，`index_maintenance_retry_at_ms` 是下次重试的 UTC 毫秒时间（未处于失败状态时为 `null`）。`optimize_index` 会立即排队重试。维护成功后错误和重试时间清空，失败次数归零。
+
+`index_status.vector_index` 描述向量的 IVF 索引：`rows_at_build`、`partitions`、`nprobes`、`last_build_ms`、`last_build_reason`（建索引的原因，取值同 `rebuild_pending`）和 `build_duration_ms` 来自最近一次建索引，`rows_now` 是当前已入索引的分块数，`sampled_recall_at_20` 和 `recall_checked_at_ms` 来自最近一次自检，`rebuild_pending` 是下次维护要重建索引的原因（`missing/unrecorded/growth/shrink/recall`），不需要时为 `null`。尚未建索引时这些字段为 `null`。分块达到 1024 个时建索引，按约 √行数 个分区（16–1024）训练，并在索引中记录目标分区大小（行数 ÷ 分区数）；Lance 优化索引时会合并小于目标四分之一、拆分大于目标四倍的分区，所以 `partitions` 是从索引读出的实际分区数。查询探测 1/8 的分区且至少 16 个（不超过分区数）。后台维护在行数增长到建索引时的 4 倍、删除后行数只需不到一半的分区，或自检召回不足时重建索引。自检在重建后、每天一次或行数变化超过十分之一时进行：抽取 32 个分块作为查询，比较近似检索与精确扫描的前 20 条，召回率低于 0.95 即在下次维护重建；重建后仍不足时加倍探测分区数，直到达标或探测全部分区。旧版本建立的索引没有这些记录，升级后首次维护会按当前行数重建一次。
 
 `document` 每次读取最多 64 KiB 正文，按实际返回的 `next_offset` 继续读取。无需把长文塞进经验条目的 1 MiB 正文限制。
 
@@ -94,7 +103,7 @@ RPC 请求和响应沿用协议版本 1：
 }
 ```
 
-替换已有文件时必须同时提供 `document_id` 与最新 `if_revision`。导入返回持久化任务 ID；之后查询 `jobs`，只有 `ready` 才表示已发布。重复文件可能复用已有文档，最终 `document_id` 以 ready 任务为准。重试只允许针对 `failed` 任务。文件名、原文件和校验值来自实际上传内容，不由模型生成。
+替换已有文件时必须同时提供 `document_id` 与最新 `if_revision`。导入返回持久化任务 ID；之后查询 `jobs`，只有 `ready` 才表示已发布。重复文件可能复用已有文档：内容（SHA-256）、项目、标题（显式指定时）和 tags 集合都相同时不新建文档，tags 比较前去掉首尾空白、去重并排序，顺序不同仍算同一文档。最终 `document_id` 以 ready 任务为准。重试只允许针对 `failed` 任务。文件名、原文件和校验值来自实际上传内容，不由模型生成。
 
 RPC 不接受服务生命周期、任意服务器路径导入、原文件路径读取、问答内部准备/完成等内部操作。远程文件必须通过上传入口。
 
@@ -128,6 +137,8 @@ RPC 不接受服务生命周期、任意服务器路径导入、原文件路径�
 ```
 
 事件顺序为 `started`（会话/消息 ID）、`sources`（本次提供的证据）、若干 `delta`（文本增量），最后 `done` 或 `error`。无检索结果时没有 `sources`，也不调用问答模型。
+
+问答按 `retrieve` 的 `context=1` 取证据，最多 6 条，按排名装入 `context_budget_bytes`：每条证据先装摘录及其后的相邻分块，放不下时截断，不跳过排名更高的证据；所有证据装完后，剩余预算再按排名给前面的相邻分块（从开头截断）。`sources` 中的证据带实际装入的 `context`，与模型读到的内容一致。
 
 终结事件包含 `conversation_id/message_id/answer/citations/state/error`。没有收到终结事件时，不能认为回答完整；重新读取会话判断实际保存状态。状态包括 `generating/complete/failed/cancelled/interrupted`。服务重启后未完成生成标为 `interrupted`，不自动重放外部模型调用。运行中途结束的回答（客户端在回答开始前断开、内部错误等）标为 `failed`，不会一直停留在 `generating`，会话可以继续提问或删除。
 

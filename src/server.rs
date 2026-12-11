@@ -166,6 +166,7 @@ async fn rpc(State(state): State<AppState>, payload: std::result::Result<Json<Re
         | Operation::Documents { .. } | Operation::Document { .. } | Operation::DeleteDocument { .. } | Operation::Conversations
         | Operation::Conversation { .. } | Operation::DeleteConversation { .. } | Operation::Settings | Operation::SaveSettings { .. }
         | Operation::QueryLog { .. }
+        | Operation::Context { .. }
         | Operation::IndexStatus | Operation::OptimizeIndex | Operation::ExperienceSummaries { .. });
     if !allowed || request.protocol_version != crate::protocol::PROTOCOL_VERSION {
         return envelope(Response::from_result(request.request_id, Err(Error::Invalid("Operation is not available through the remote API".into()))));

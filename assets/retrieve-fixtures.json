@@ -1,5 +1,5 @@
 {
-  "description": "合成检索评测集：8 篇人工编写的中英文 Markdown/TXT 文档和 22 条经验（前 16 条复制自 retrieval-fixtures.json 的 entries，key 相同；其余与 holdout_p2_lexical 一同加入）。全部为通用技术说明，不是真实资料或现场数据，不能证明开放领域准确率。calibration 用于选择门槛，evaluation 是保留评测集，holdout_* 在相应阶段改动之前写成、只报告不调参，各集合的查询互不重复。",
+  "description": "合成检索评测集：12 篇人工编写的中英文 Markdown/TXT 文档和 23 条经验（前 16 条复制自 retrieval-fixtures.json 的 entries，key 相同；其后 6 条与 holdout_p2_lexical 一同加入；cache-penetration-copy 的正文复制自 doc-cache 的一节，与 holdout_p2_context 一同加入）。全部为通用技术说明，不是真实资料或现场数据，不能证明开放领域准确率。calibration 用于选择门槛，evaluation 是保留评测集，holdout_* 在相应阶段改动之前写成、只报告不调参（holdout_p2_context 见 p2_context_label_format），各集合的查询互不重复。",
   "synthetic": true,
   "source_tag": "synthetic:retrieve-fixtures:v1",
   "label_format": "expected 列出可接受的答案位置。source 是本文件中的 key（合成模式）或数据目录中的真实 source_id（--data-dir 模式）；section 要求命中片段的 Markdown 章节标题完全一致；anchor 要求命中片段的 excerpt 包含该原文。命中任意一项即视为该查询召回；expected 为空表示无关查询，应返回空结果。",
@@ -25,7 +25,8 @@
     {"key": "arm-build", "title": "程序在目标机器上一启动就退出", "body": "启动时报 version GLIBC_2.34 not found，原因是编译机的 glibc 比目标系统新。改用与目标系统一致的基础镜像构建，或者链接 musl 生成静态程序。", "tags": ["aarch64", "交叉编译", "rust"], "applicability": "在 x86_64 主机上为 aarch64 设备交叉编译 Rust 程序", "synthetic": true},
     {"key": "pg-replica-lag", "title": "主从延迟导致读不到新数据", "body": "副本回放主库日志存在延迟，写入后立即从副本读取可能拿不到刚提交的数据。写后读的请求发往主库，或者等副本追上提交位置后再读。", "tags": ["postgresql", "读写分离"], "applicability": "PostgreSQL 流复制只读副本；读写分离的应用", "synthetic": true},
     {"key": "win-longpath", "title": "Builds fail with paths that are too long", "body": "The build fails with 'The filename or extension is too long' when the checkout directory is nested deeply. Enable long path support in the operating system and set core.longpaths in Git, or move the checkout closer to the drive root.", "tags": ["windows", "ci"], "applicability": "Windows 10 and 11 build agents; repositories with deeply nested dependency folders", "synthetic": true},
-    {"key": "gray-rollback", "title": "放量中出现新错误码要立即切回", "body": "日志里出现此前没有的错误码时，不要等错误率升高再处理，先把流量切回旧版本并保留新版本实例。确认原因并修复后，从最小比例重新开始放量。", "project": "发布平台", "tags": ["灰度发布", "回滚"], "applicability": "按流量比例逐步放量的灰度发布", "synthetic": true}
+    {"key": "gray-rollback", "title": "放量中出现新错误码要立即切回", "body": "日志里出现此前没有的错误码时，不要等错误率升高再处理，先把流量切回旧版本并保留新版本实例。确认原因并修复后，从最小比例重新开始放量。", "project": "发布平台", "tags": ["灰度发布", "回滚"], "applicability": "按流量比例逐步放量的灰度发布", "synthetic": true},
+    {"key": "cache-penetration-copy", "title": "缓存穿透的处理办法", "body": "缓存穿透是指请求的键在缓存和数据库里都不存在，每次请求都会落到数据库上。恶意请求或者程序错误生成的随机 ID 会让数据库压力迅速升高。常见做法是对查询结果为空的键也写入一个短期的空值缓存，过期时间设为三十秒到两分钟；对于 ID 空间很大的场景，在缓存前面加一层布隆过滤器，先判断键是否可能存在，不存在的请求直接返回。布隆过滤器有误判率，需要按照预期元素数量和可接受的误判率计算位数组大小，并在数据新增时同步更新。"}
   ],
   "documents": [
     {"key": "doc-sqlite", "path": "retrieve-fixtures/sqlite-operations.zh.md", "title": "SQLite 运维手册（合成样本）"},
@@ -35,7 +36,11 @@
     {"key": "doc-mq", "path": "retrieve-fixtures/message-queue-consumers.zh.txt", "title": "消息队列消费者设计说明（合成样本）"},
     {"key": "doc-rust", "path": "retrieve-fixtures/rust-async-and-strings.zh.md", "title": "Rust 异步与字符串实践（合成样本）"},
     {"key": "doc-release", "path": "retrieve-fixtures/release-operations.zh.md", "title": "发布与变更操作手册（合成样本）", "synthetic": true},
-    {"key": "doc-gateway", "path": "retrieve-fixtures/edge-gateway-notes.en.md", "title": "Edge gateway operations notes (synthetic)", "synthetic": true}
+    {"key": "doc-gateway", "path": "retrieve-fixtures/edge-gateway-notes.en.md", "title": "Edge gateway operations notes (synthetic)", "synthetic": true},
+    {"key": "doc-restore", "path": "retrieve-fixtures/database-restore-drill.zh.md", "title": "数据库备份恢复演练手册（合成样本）"},
+    {"key": "doc-deploy", "path": "retrieve-fixtures/blue-green-deployment.en.md", "title": "Blue-green deployment runbook (synthetic)"},
+    {"key": "doc-cache", "path": "retrieve-fixtures/redis-cache-notes.zh.md", "title": "Redis 缓存运维笔记（合成样本）"},
+    {"key": "doc-cache-reprint", "path": "retrieve-fixtures/redis-cache-notes-reprint.zh.md", "title": "Redis 缓存实践整理（转载改写，合成样本）"}
   ],
   "calibration": [
     {"id": "c01", "query": "WAL 文件为什么一直变大，检查点不起作用", "categories": ["section"], "expected": [{"source": "doc-sqlite", "section": "WAL 模式与检查点"}]},
@@ -206,5 +211,26 @@
     {"id": "lx64", "query": "客户端发布的版本号规则是什么", "categories": ["section_path"], "expected": [{"source": "doc-release", "anchor": "只修复缺陷时递增修订号"}]},
     {"id": "lx65", "query": "配置中心回退配置时版本号怎么处理", "categories": ["section_path"], "expected": [{"source": "doc-release", "anchor": "版本号只增不减"}]},
     {"id": "lx66", "query": "Git 的 core.longpaths 有什么用", "categories": ["identifier", "cross_lingual", "experience_only"], "expected": [{"source": "win-longpath"}]}
-  ]
+  ],
+  "holdout_p2_context": [
+    {"id": "hc01", "query": "恢复演练里检查完网络带宽之后，下一步具体做什么", "categories": ["context", "next_step"], "expected": [{"source": "doc-restore", "anchor": "经验上带宽低于每秒两百兆字节"}], "adjacent": [{"source": "doc-restore", "anchor": "任何一个文件不一致都要停止演练并上报"}]},
+    {"id": "hc02", "query": "演练的实际恢复时间超过四十五分钟时，要拆分哪些阶段的耗时", "categories": ["context", "previous_steps"], "expected": [{"source": "doc-restore", "anchor": "目标恢复时间不超过四十五分钟"}], "adjacent": [{"source": "doc-restore", "anchor": "执行恢复脚本 restore.sh"}]},
+    {"id": "hc03", "query": "抽样校验发现行数不一致时，怎么排除时间点选错造成的差异，演练回放到的是哪个时间点", "categories": ["context", "previous_steps"], "expected": [{"source": "doc-restore", "anchor": "排除时间点选择造成的差异"}], "adjacent": [{"source": "doc-restore", "anchor": "直到演练申请单里约定的目标时间点"}]},
+    {"id": "hc04", "query": "冻结配置变更时要登记哪些版本号，之后的解密密钥怎么获取和保管", "categories": ["context", "next_step"], "expected": [{"source": "doc-restore", "anchor": "备份任务版本、密钥版本和存储策略版本"}], "adjacent": [{"source": "doc-restore", "anchor": "密钥只在恢复主机的内存中使用"}]},
+    {"id": "hc05", "query": "After migrate-check passes and the migration job has completed, how long must the idle environment be warmed before the switch?", "categories": ["context", "next_step"], "expected": [{"source": "doc-deploy", "anchor": "migrate-check --mode expand-only"}], "adjacent": [{"source": "doc-deploy", "anchor": "at least ten minutes so that connection pools are filled"}]},
+    {"id": "hc06", "query": "What must the rollback summary contain, and which conditions should have triggered the rollback in the first place?", "categories": ["context", "previous_steps"], "expected": [{"source": "doc-deploy", "anchor": "names the stage at which the problem appeared"}], "adjacent": [{"source": "doc-deploy", "anchor": "cannot explain within ten minutes"}]},
+    {"id": "hd01", "query": "缓存穿透有哪些常见的解决办法", "categories": ["near_duplicate", "cross_type"], "expected": [{"source": "doc-cache", "section": "缓存穿透"}, {"source": "doc-cache-reprint", "section": "缓存穿透"}, {"source": "cache-penetration-copy"}]},
+    {"id": "hd02", "query": "批量写缓存时怎样避免大量键在同一时刻过期", "categories": ["near_duplicate"], "expected": [{"source": "doc-cache", "section": "缓存雪崩"}, {"source": "doc-cache-reprint", "section": "缓存雪崩"}]},
+    {"id": "hd03", "query": "Redis 内存写满以后纯缓存场景该用哪种淘汰策略", "categories": ["near_duplicate"], "expected": [{"source": "doc-cache", "section": "内存淘汰策略"}, {"source": "doc-cache-reprint", "section": "内存淘汰策略"}]},
+    {"id": "hd04", "query": "删除特别大的 Redis 键会不会阻塞实例，应该用什么命令", "categories": ["near_duplicate"], "expected": [{"source": "doc-cache", "section": "热点键与大键"}, {"source": "doc-cache-reprint", "section": "热点键与大键"}]},
+    {"id": "hd05", "query": "How do I stop random nonexistent IDs from hitting the database through the cache?", "categories": ["near_duplicate", "cross_type", "cross_lingual"], "expected": [{"source": "doc-cache", "section": "缓存穿透"}, {"source": "doc-cache-reprint", "section": "缓存穿透"}, {"source": "cache-penetration-copy"}]},
+    {"id": "hn01", "query": "自行车链条多久需要上一次油", "categories": ["negative"], "expected": []}
+  ],
+  "near_duplicate_groups": [
+    {"members": [{"source": "doc-cache", "section": "内存淘汰策略"}, {"source": "doc-cache-reprint", "section": "内存淘汰策略"}]},
+    {"members": [{"source": "doc-cache", "section": "缓存穿透"}, {"source": "doc-cache-reprint", "section": "缓存穿透"}, {"source": "cache-penetration-copy"}]},
+    {"members": [{"source": "doc-cache", "section": "缓存雪崩"}, {"source": "doc-cache-reprint", "section": "缓存雪崩"}]},
+    {"members": [{"source": "doc-cache", "section": "热点键与大键"}, {"source": "doc-cache-reprint", "section": "热点键与大键"}]}
+  ],
+  "p2_context_label_format": "holdout_p2_context 是阶段 2 context 任务的保留集，只用于汇报。context 类查询的答案跨两个相邻分块：expected 的 anchor 位于命中分块独有的文本中，adjacent 的 anchor 位于前一个或后一个分块独有的文本中（不在两块的重叠区里）；answer_visible 统计前 k 条命中的 excerpt 与 context 合起来是否同时包含这两处原文。near_duplicate 类查询的三个来源内容相同或近似（doc-cache-reprint 是 doc-cache 的轻度改写，cache-penetration-copy 的正文复制自 doc-cache 的“缓存穿透”一节），命中任意一个即算召回。near_duplicate_groups 列出内容重复的片段组，duplicate_slots 统计前 10 条命中里同一组被重复返回的条数，适用于所有 split。"
 }
