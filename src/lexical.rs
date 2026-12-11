@@ -231,9 +231,10 @@ pub struct Identifier { pub literal: String, pub hard: bool }
 /// of up to eight letters followed by at least four digits (E0499) or by a hyphen and at
 /// least three digits (GW-1002). Soft: other hyphenated or dotted words whose parts have at
 /// least two characters (kube-proxy, nginx.conf), letter-digit mixtures (x509, UTF-8, ERR-42)
-/// and decimals. Leading and trailing `.`, `:` and `-` are sentence punctuation.
+/// and decimals. Leading and trailing `.`, `:` and `-` are sentence punctuation, and the
+/// Chinese colon and full stop never join words (`panic：byte` is two words).
 pub fn identifiers(query: &str) -> Vec<Identifier> {
-    let normalized = crate::embedding::normalize_punctuation(query);
+    let normalized = normalize_query(query);
     let mut found: Vec<Identifier> = Vec::new();
     for word in normalized.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.'))) {
         let word = word.trim_matches(|c: char| matches!(c, '.' | ':' | '-'));
@@ -307,7 +308,7 @@ pub struct Analysis {
 }
 
 pub fn analyze(lexicon: &Lexicon, query: &str) -> Analysis {
-    let normalized = crate::embedding::normalize_punctuation(query);
+    let normalized = normalize_query(query);
     let identifiers = identifiers(&normalized);
     let mut analysis = Analysis::default();
     let push = |units: &mut Vec<Unit>, unit: Unit| if !unit.tokens.is_empty() && !units.iter().any(|known| known.tokens == unit.tokens) { units.push(unit); };
@@ -329,6 +330,13 @@ pub fn analyze(lexicon: &Lexicon, query: &str) -> Analysis {
         if !stop_token(&raw) { push(&mut analysis.units, unit); }
     });
     analysis
+}
+
+/// Query text with ASCII punctuation forms for identifier detection. The Chinese colon and
+/// full stop end a clause, so they become spaces instead of the `:` and `.` that join the
+/// parts of an identifier.
+fn normalize_query(text: &str) -> String {
+    crate::embedding::normalize_punctuation(&text.replace(['\u{FF1A}', '\u{3002}'], " "))
 }
 
 /// Stopword check of an analysed token: stems of stopwords are stopwords too.
@@ -471,6 +479,12 @@ mod tests {
         assert_eq!(found("ERR-42: max_connections."), vec![("err-42".into(), false), ("max_connections".into(), true)]);
         assert_eq!(found("error 137 at 0.5 percent"), vec![("0.5".into(), false)]);
         assert!(found("plain words, P99 is soft").iter().all(|(literal, hard)| literal == "p99" && !hard));
+        // The Chinese colon and full stop separate words; the ASCII colon still joins them.
+        assert!(found("Rust 截取中文字符串 panic：byte index is not a char boundary").is_empty());
+        assert!(found("检查 config。log 文件").is_empty());
+        assert_eq!(found("连接 localhost:8080 失败"), vec![("localhost:8080".into(), false)]);
+        let phrases: Vec<String> = analyze(&Lexicon::default(), "panic：byte index").units.iter().map(Unit::phrase).collect();
+        assert_eq!(phrases, vec!["\"panic\"", "\"byte\"", "\"index\""]);
     }
 
     #[test]
