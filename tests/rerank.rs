@@ -173,7 +173,7 @@ fn reranking_reorders_widened_candidates_and_the_gate_drops_the_rest() {
     // With the gate, everything scored below it is dropped.
     reranker.set_threshold(Some(0.0));
     let retrieval = rerank::retrieve(&mut fixture.knowledge, &mut reranker, &request("retry backoff", 3, Some(true)), Some(&vector(1.0))).unwrap();
-    assert_eq!(sources(&retrieval), [decisive.clone()]);
+    assert_eq!(sources(&retrieval), std::slice::from_ref(&decisive));
     assert_eq!(reranker.last_stats().dropped, 8);
 
     // The candidate window follows the global setting.
