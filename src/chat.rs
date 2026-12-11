@@ -8,6 +8,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{error::{Error, Result}, knowledge::{db::KnowledgeDb, types::*}, paths::Paths, protocol::Operation, server::{self, ApiFailure, AppState}};
 
 type EventResult = std::result::Result<Event, Infallible>;
+/// Appended to an excerpt that was cut to fit the context budget.
+const TRUNCATED_MARKER: &str = "…（摘录已截断）";
+/// Below this many excerpt bytes a truncated source is not worth sending; packing stops.
+const MIN_EXCERPT_BYTES: usize = 160;
 
 pub async fn ask(State(state): State<AppState>, payload: std::result::Result<Json<AskRequest>, JsonRejection>) -> std::result::Result<HttpResponse, ApiFailure> {
     let request = match payload { Ok(Json(request)) => request, Err(error) => return Ok(server::json_rejection(error)) };
@@ -35,14 +39,7 @@ pub async fn ask(State(state): State<AppState>, payload: std::result::Result<Jso
 
 async fn resolve_followup(question: &str, history: &[Message], settings: &ModelSettings) -> Result<String> {
     if settings.base_url.is_empty() || settings.model.is_empty() { return Err(Error::Unavailable("Configure the answer model before asking follow-up questions".into())); }
-    let mut context = Vec::new();
-    let mut bytes = 0;
-    for message in history.iter().rev().filter(|message| message.state == "complete").take(6) {
-        if bytes + message.body.len() > 6000 { continue; }
-        bytes += message.body.len();
-        context.push(json!({"role":message.role,"content":message.body}));
-    }
-    context.reverse();
+    let context: Vec<_> = recent_history(history, 6000, 0, 6).into_iter().map(|message| json!({"role":message.role,"content":message.body})).collect();
     let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(settings.timeout_seconds)).redirect(reqwest::redirect::Policy::none()).build()
         .map_err(|error| Error::Unavailable(error.to_string()))?;
@@ -170,26 +167,48 @@ fn prompt(request: &AskRequest, context: &AskContext, settings: &ModelSettings, 
     let clarification = if context.retrieval_query != request.question { format!("\n用于消解历史指代的检索问题（原问优先）：{}", context.retrieval_query) } else { String::new() };
     let mut remaining = settings.context_budget_bytes.saturating_sub(instruction.len() + request.question.len() + clarification.len() + 1024);
     let mut sources = String::new();
-    for evidence in &context.retrieval.hits {
+    // Evidence goes in rank order. A source that does not fit is truncated, never
+    // skipped in favour of a lower-ranked one; packing stops once the budget is spent.
+    for evidence in context.retrieval.hits.iter().take(6) {
         let mut evidence = evidence.clone();
         evidence.citation = selected.len() + 1;
-        let text = format!("\n[{}] {}（修订 {}）\n{}\n", evidence.citation, evidence.title, evidence.revision, evidence.excerpt);
-        if text.len() > remaining { continue; }
-        remaining -= text.len(); sources.push_str(&text); selected.push(evidence);
-        if selected.len() >= 6 { break; }
+        let header = format!("\n[{}] {}（修订 {}）\n", evidence.citation, evidence.title, evidence.revision);
+        if header.len() + evidence.excerpt.len() + 1 > remaining {
+            let available = remaining.saturating_sub(header.len() + TRUNCATED_MARKER.len() + 1);
+            if available < MIN_EXCERPT_BYTES { break; }
+            let mut cut = available;
+            while !evidence.excerpt.is_char_boundary(cut) { cut -= 1; }
+            evidence.excerpt.truncate(cut);
+            evidence.excerpt.push_str(TRUNCATED_MARKER);
+        }
+        let text = format!("{header}{}\n", evidence.excerpt);
+        remaining -= text.len();
+        sources.push_str(&text);
+        selected.push(evidence);
     }
     if selected.is_empty() { return Err(Error::Invalid("Context budget is too small for the retrieved evidence; increase it in settings".into())); }
-    let mut history = Vec::new();
-    for message in context.history.iter().rev().filter(|message| message.state == "complete") {
-        if message.body.len() + 64 > remaining { continue; }
-        remaining -= message.body.len() + 64;
-        history.push(json!({"role":message.role,"content":message.body}));
-    }
-    history.reverse();
+    let history: Vec<_> = recent_history(&context.history, remaining, 64, usize::MAX).into_iter()
+        .map(|message| json!({"role":message.role,"content":message.body})).collect();
     let mut messages = vec![json!({"role":"system","content":instruction})];
     messages.extend(history);
     messages.push(json!({"role":"user","content":format!("原文片段：\n{sources}\n问题：{}{clarification}", request.question)}));
     Ok(messages)
+}
+
+/// The most recent complete rounds (a user question and the replies after it) that fit
+/// in `budget`, oldest first. Packing starts from the latest round and stops at the first
+/// round that does not fit, so the history passed on is contiguous in time.
+fn recent_history(history: &[Message], budget: usize, overhead: usize, max_messages: usize) -> Vec<&Message> {
+    let complete: Vec<&Message> = history.iter().filter(|message| message.state == "complete").collect();
+    let (mut start, mut used) = (complete.len(), 0);
+    while start > 0 {
+        let begin = complete[..start].iter().rposition(|message| message.role == "user").unwrap_or(0);
+        let cost: usize = complete[begin..start].iter().map(|message| message.body.len() + overhead).sum();
+        if used + cost > budget || complete.len() - begin > max_messages { break; }
+        used += cost;
+        start = begin;
+    }
+    complete[start..].to_vec()
 }
 
 fn validate_citations(body: &str, citations: &[Evidence]) -> Result<()> {
@@ -347,5 +366,79 @@ mod tests {
             assert_eq!(numbers, expected, "{}", case["name"]);
             for marker in markers { assert_eq!(&body[marker.range], format!("[{}]", marker.number)); }
         }
+    }
+
+    fn message(role: &str, body: &str) -> Message {
+        Message { id: uuid::Uuid::now_v7().to_string(), conversation_id: "c".into(), role: role.into(), body: body.into(),
+            state: "complete".into(), citations: Vec::new(), error: None, created_at_ms: 0 }
+    }
+
+    fn context(hits: Vec<Evidence>, history: Vec<Message>) -> (AskRequest, AskContext) {
+        let request = AskRequest { question: "问题".into(), conversation_id: None, filter: Default::default(), kind: None };
+        let retrieval = Retrieval { hits, elapsed_ms: 0, indexing_pending: 0, policy: "test".into() };
+        (request.clone(), AskContext { conversation_id: "c".into(), message_id: "m".into(), history, retrieval_query: request.question, retrieval })
+    }
+
+    fn settings(budget: usize) -> ModelSettings { ModelSettings { context_budget_bytes: budget, ..Default::default() } }
+
+    #[test]
+    fn top_ranked_evidence_is_truncated_rather_than_skipped() {
+        let long = "多租户缓存键必须包含租户标识。".repeat(80);
+        let (request, ranked) = context(vec![evidence("first", &long), evidence("second", "短证据")], Vec::new());
+        let mut selected = Vec::new();
+        let messages = prompt(&request, &ranked, &settings(2048), &mut selected).unwrap();
+        assert_eq!(selected.len(), 1, "budget is exhausted after the truncated first source");
+        assert_eq!(selected[0].source_id, "first");
+        assert_eq!(selected[0].citation, 1);
+        let excerpt = &selected[0].excerpt;
+        let kept = excerpt.strip_suffix(TRUNCATED_MARKER).expect("truncation is labelled");
+        assert!(kept.len() >= MIN_EXCERPT_BYTES && long.starts_with(kept), "{excerpt}");
+        let content = messages.last().unwrap()["content"].as_str().unwrap();
+        assert!(content.contains("[1] 标题 first") && content.contains(TRUNCATED_MARKER) && !content.contains("second"), "{content}");
+        assert!(content.len() <= 2048, "{}", content.len());
+    }
+
+    #[test]
+    fn evidence_packing_stops_when_the_budget_is_too_small() {
+        let (request, ranked) = context(vec![evidence("first", "甲".repeat(200).as_str()), evidence("second", &"乙".repeat(2000)), evidence("third", "丙")], Vec::new());
+        let mut selected = Vec::new();
+        prompt(&request, &ranked, &settings(2048), &mut selected).unwrap();
+        let sources: Vec<_> = selected.iter().map(|evidence| evidence.source_id.as_str()).collect();
+        assert_eq!(sources[0], "first");
+        assert!(!sources.contains(&"third"), "lower-ranked evidence must not jump ahead: {sources:?}");
+
+        let huge_title = Evidence { title: "长".repeat(700), ..evidence("first", "甲") };
+        let (request, oversized) = context(vec![huge_title, evidence("second", "乙")], Vec::new());
+        let error = prompt(&request, &oversized, &settings(2048), &mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("Context budget is too small"), "{error}");
+    }
+
+    #[test]
+    fn history_is_taken_from_the_most_recent_round_without_gaps() {
+        let small = |role: &str, text: &str| message(role, text);
+        let large = |role: &str| message(role, &"长".repeat(1500));
+        let roles = |messages: &[Value]| messages.iter().map(|message| message["content"].as_str().unwrap().chars().take(4).collect::<String>()).collect::<Vec<_>>();
+
+        let (request, recent_large) = context(vec![evidence("a", "证据")], vec![small("user", "早问"), small("assistant", "早答"), large("user"), large("assistant")]);
+        let messages = prompt(&request, &recent_large, &settings(8000), &mut Vec::new()).unwrap();
+        assert_eq!(messages.len(), 2, "an older round must not replace a recent round that does not fit: {:?}", roles(&messages));
+
+        let (request, older_large) = context(vec![evidence("a", "证据")], vec![large("user"), large("assistant"), small("user", "近问"), small("assistant", "近答")]);
+        let messages = prompt(&request, &older_large, &settings(8000), &mut Vec::new()).unwrap();
+        assert_eq!(roles(&messages[1..3]), ["近问", "近答"], "{:?}", roles(&messages));
+        assert_eq!(messages.len(), 4, "{:?}", roles(&messages));
+    }
+
+    #[test]
+    fn follow_up_history_keeps_whole_recent_rounds_within_the_message_limit() {
+        let mut failed = message("assistant", "失败的回答");
+        failed.state = "failed".into();
+        let history = vec![message("user", "一问"), message("assistant", "一答"), message("user", "二问"), message("assistant", "二答"),
+            message("user", "三问"), failed, message("user", "四问"), message("assistant", "四答")];
+        let bodies = |budget, limit| recent_history(&history, budget, 0, limit).iter().map(|message| message.body.as_str()).collect::<Vec<_>>();
+        assert_eq!(bodies(6000, 6), ["二问", "二答", "三问", "四问", "四答"]);
+        assert_eq!(bodies(6000, 4), ["三问", "四问", "四答"]);
+        assert_eq!(bodies(12, 6), ["四问", "四答"]);
+        assert!(bodies(5, 6).is_empty());
     }
 }
