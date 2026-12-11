@@ -1,5 +1,5 @@
 {
-  "description": "合成检索评测集：6 篇人工编写的中英文 Markdown/TXT 文档和 16 条经验（复制自 retrieval-fixtures.json 的 entries，key 相同）。全部为通用技术说明，不是真实资料或现场数据，不能证明开放领域准确率。calibration 用于以后调整策略时观察，evaluation 是保留评测集，两者查询互不重复。",
+  "description": "合成检索评测集：8 篇人工编写的中英文 Markdown/TXT 文档和 22 条经验（前 16 条复制自 retrieval-fixtures.json 的 entries，key 相同；其余与 holdout_p2_lexical 一同加入）。全部为通用技术说明，不是真实资料或现场数据，不能证明开放领域准确率。calibration 用于选择门槛，evaluation 是保留评测集，holdout_* 在相应阶段改动之前写成、只报告不调参，各集合的查询互不重复。",
   "synthetic": true,
   "source_tag": "synthetic:retrieve-fixtures:v1",
   "label_format": "expected 列出可接受的答案位置。source 是本文件中的 key（合成模式）或数据目录中的真实 source_id（--data-dir 模式）；section 要求命中片段的 Markdown 章节标题完全一致；anchor 要求命中片段的 excerpt 包含该原文。命中任意一项即视为该查询召回；expected 为空表示无关查询，应返回空结果。",
