@@ -110,6 +110,21 @@ CLI 和桌面默认使用混合搜索（`--mode hybrid`），同时使用关键�
 
 阈值仅来自仓库内的模拟样本，不保证开放领域零误召回。尤其在经验很少、领域变化、跨语言或近似问题间，使用者仍需检查返回的原文与适用条件。返回条数可以少于请求条数。
 
+### 查询日志
+
+带服务器功能的构建（默认构建）会在本机数据目录的 `query-log.sqlite3` 中记录每次成功的 `search`、`retrieve` 和问答检索：时间、命令、模式、查询原文、筛选条件、kind、limit、命中的来源 ID/修订号/片段位置、命中数、耗时、策略版本和是否降级。日志默认开启，只写本机数据库，不发送到任何服务；默认保留 90 天、最多 2 万条，超出部分在下一次写入或后台启动时删除。查询原文可能包含敏感信息，可以随时关闭或清空。
+
+```sh
+# 最近 50 条；--zero-hits 只看没有结果的查询，--command search|retrieve 按命令筛选，翻页时把 next_before 传给 --before。
+zhishu query-log --zero-hits --limit 20
+# 开关、保留期和条数上限只能在本机修改；--clear 删除已有记录。
+zhishu query-log-settings --disable
+zhishu query-log-settings --enable --retention-days 30 --max-entries 5000
+zhishu query-log-settings --clear
+```
+
+远程 RPC 只开放只读的 `query_log`；字段和降级的含义见 [服务器接口](docs/api.md#查询日志)。
+
 ## 桌面端与安装
 
 桌面端支持搜索、项目/标签筛选、分页浏览、正文与 JSON 复制、新增、覆盖纠错、评分和确认删除。中文字体随程序内置；数据库和模型工作在后台，界面不等待推理。编辑后默认取消旧评分。设置中可下载或离线导入模型。

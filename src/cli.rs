@@ -77,6 +77,14 @@ pub enum Commands {
     IndexStatus,
     #[cfg(feature = "server")]
     OptimizeIndex,
+    /// Read the local query log, newest first; --before takes the previous page's next_before.
+    #[cfg(feature = "server")]
+    QueryLog { #[arg(long)] zero_hits: bool, #[arg(long)] command: Option<String>,
+        #[arg(long,default_value_t=50)] limit: usize, #[arg(long)] before: Option<i64> },
+    /// Enable, disable, bound or clear the query log. Local only; rejected by remote servers.
+    #[cfg(feature = "server")]
+    QueryLogSettings { #[arg(long,conflicts_with="disable")] enable: bool, #[arg(long)] disable: bool,
+        #[arg(long)] retention_days: Option<u32>, #[arg(long)] max_entries: Option<u32>, #[arg(long)] clear: bool },
 }
 
 #[derive(Subcommand)]
@@ -175,6 +183,11 @@ fn execute(cli: Cli) -> Result<Option<Response>> {
         Commands::IndexStatus => Operation::IndexStatus,
         #[cfg(feature = "server")]
         Commands::OptimizeIndex => Operation::OptimizeIndex,
+        #[cfg(feature = "server")]
+        Commands::QueryLog { zero_hits, command, limit, before } => Operation::QueryLog { request: crate::knowledge::types::QueryLogRequest { before, limit, zero_hits, command } },
+        #[cfg(feature = "server")]
+        Commands::QueryLogSettings { enable, disable, retention_days, max_entries, clear } => Operation::QueryLogSettings { update: crate::knowledge::types::QueryLogSettingsUpdate {
+            enabled: (enable || disable).then_some(enable), retention_days, max_entries, clear } },
     };
     #[cfg(feature = "server")]
     if let Some(remote) = remote { return Ok(Some(remote.call(operation)?)); }
