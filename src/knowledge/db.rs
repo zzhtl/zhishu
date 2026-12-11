@@ -171,7 +171,7 @@ impl KnowledgeDb {
         }
         Ok(Evidence { citation: 0, chunk_id: chunk.id, source_id: chunk.source_id, kind: chunk.kind,
             revision: chunk.revision, title: chunk.title, project: chunk.project, tags: chunk.tags, excerpt,
-            location, relevance, semantic_similarity: similarity, score, sources: serde_json::from_str(&sources)? })
+            location, relevance, semantic_similarity: similarity, score, sources: serde_json::from_str(&sources)?, rerank_score: None })
     }
 
     pub fn documents(&self, filter: &Filter, offset: usize, limit: usize) -> Result<Vec<Document>> {

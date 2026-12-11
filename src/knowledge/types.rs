@@ -90,6 +90,9 @@ pub struct RetrieveRequest {
     #[serde(default = "default_limit")] pub limit: usize,
     #[serde(default)] pub keyword: bool,
     #[serde(default)] pub exact: bool,
+    /// Rerank the fused candidates with the local cross-encoder; omitted follows the global
+    /// rerank setting. Ignored for keyword retrieval.
+    #[serde(default)] pub rerank: Option<bool>,
 }
 
 fn default_limit() -> usize { 10 }
@@ -126,6 +129,8 @@ pub struct Evidence {
     pub semantic_similarity: Option<f64>,
     pub score: Option<u8>,
     pub sources: Vec<String>,
+    /// Cross-encoder relevance in 0..1 when the retrieval was reranked; null otherwise.
+    #[serde(default)] pub rerank_score: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -138,6 +143,10 @@ pub struct Retrieval {
     /// remained (for example full-text search only). Absent in older responses.
     #[serde(default)] pub degraded: bool,
     #[serde(default)] pub degraded_reason: Option<String>,
+    /// True only when the cross-encoder scored the candidates and the hits are in its order.
+    #[serde(default)] pub rerank_applied: bool,
+    /// Why reranking did not apply (disabled, keyword, model_missing, ...); null when it did.
+    #[serde(default)] pub rerank_reason: Option<String>,
 }
 
 impl Retrieval {

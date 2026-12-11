@@ -426,7 +426,7 @@ fn execute(corpus: &mut Corpus, embedder: &mut Embedder, route: Route, case: &Ca
         return Ok(Outcome { hits, total, embedding, policy: embedding::RETRIEVAL_POLICY.into(), degraded_reason: None });
     }
     let request = RetrieveRequest { query: case.query.clone(), filter: case.filter.clone(), kind: kind.map(str::to_owned), limit,
-        keyword: route == Route::RetrieveKeyword, exact: false };
+        keyword: route == Route::RetrieveKeyword, exact: false, rerank: None };
     request.validate()?;
     let start = Instant::now();
     let query = request.query.trim();
