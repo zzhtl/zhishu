@@ -64,13 +64,22 @@ impl KnowledgeDb {
     }
 
     pub fn retry(&self, id: &str) -> Result<()> {
-        let count = self.connection.execute("UPDATE kb_jobs SET state=CASE WHEN version_id IS NULL THEN 'queued' ELSE 'embedding' END,error=NULL,updated_at_ms=?2 WHERE id=?1 AND state='failed'", params![id, now_ms()])?;
+        let transaction = self.connection.unchecked_transaction()?;
+        let count = transaction.execute("UPDATE kb_jobs SET state=CASE WHEN version_id IS NULL THEN 'queued' ELSE 'embedding' END,error=NULL,updated_at_ms=?2 WHERE id=?1 AND state='failed'", params![id, now_ms()])?;
         if count == 0 { return Err(Error::Invalid("Only failed import jobs can be retried".into())); }
+        // Chunk text and embeddings were kept; the job indexes them again before publishing.
+        transaction.execute("UPDATE kb_versions SET state='staging' WHERE id=(SELECT version_id FROM kb_jobs WHERE id=?1) AND state='failed'", [id])?;
+        transaction.commit()?;
         Ok(())
     }
 
+    /// Marks the job failed. Its unpublished version becomes `failed`, so background cleanup
+    /// removes the chunks it had already added to the vector and full-text indexes.
     pub fn fail_job(&self, id: &str, error: &str) -> Result<()> {
-        self.connection.execute("UPDATE kb_jobs SET state='failed',error=?2,updated_at_ms=?3 WHERE id=?1 AND state NOT IN ('ready','cancelled')", params![id, error, now_ms()])?;
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute("UPDATE kb_jobs SET state='failed',error=?2,updated_at_ms=?3 WHERE id=?1 AND state NOT IN ('ready','cancelled')", params![id, error, now_ms()])?;
+        transaction.execute("UPDATE kb_versions SET state='failed' WHERE id=(SELECT version_id FROM kb_jobs WHERE id=?1 AND state='failed') AND state='staging'", [id])?;
+        transaction.commit()?;
         Ok(())
     }
 

@@ -57,6 +57,20 @@ impl Fixture {
     fn retrieve(&mut self, query: &str, limit: usize) -> Value {
         serde_json::to_value(self.knowledge.retrieve(&request(query, limit), Some(&vector(1.0))).unwrap()).unwrap()
     }
+
+    /// Runs background ticks until `done` holds; panics after 60 seconds.
+    fn tick_until(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(start.elapsed() < Duration::from_secs(60), "background work did not reach the expected state");
+            self.knowledge.tick(&self.store, None);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn sql<T: rusqlite::types::FromSql>(&self, sql: &str) -> T {
+        self.knowledge.db.connection.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
 }
 
 fn sources(retrieval: &Value) -> Vec<String> {
@@ -190,6 +204,60 @@ fn missing_model_degrades_retrieve_to_full_text_search() {
     // The legacy search keeps its contract: semantic modes report the missing model.
     let search = Request::new(Operation::Search { request: SearchRequest { query: "stampede".into(), mode: SearchMode::Hybrid, limit: 5, filter: Filter::default() } });
     assert!(matches!(engine.handle(search).result, Outcome::Error { ref error } if error.code == "model_unavailable"));
+}
+
+fn lance_rows(paths: &Paths, ids: &[i64]) -> usize {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let db = lancedb::connect(paths.root.join("vectors").to_str().unwrap()).execute().await.unwrap();
+        let table = db.open_table("chunks").execute().await.unwrap();
+        let ids = ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+        table.count_rows(Some(format!("id IN ({ids})"))).await.unwrap()
+    })
+}
+
+#[test]
+fn failed_import_chunks_leave_the_indexes_and_return_on_retry() {
+    let mut fixture = Fixture::new();
+    // Something must exist in the vector index before the job runs.
+    fixture.experience("其他", &[("unrelated passage", 0.1)]);
+    let (job, version, source) = (uuid::Uuid::now_v7().to_string(), uuid::Uuid::now_v7().to_string(), uuid::Uuid::now_v7().to_string());
+    let passages: Vec<String> = (0..8).map(|i| format!("quokka handbook section {i}\n")).collect();
+    let body = passages.concat();
+    let connection = &fixture.knowledge.db.connection;
+    connection.execute("INSERT INTO kb_versions(id,source_id,kind,revision,title,project,tags,body,filename,media_type,original_path,created_at_ms,chunk_count,text_bytes)
+        VALUES(?1,?2,'document',1,'handbook','','[]',?3,'handbook.md','text/markdown',?4,0,8,?5)",
+        rusqlite::params![version, source, body, format!("sources/{job}.md"), body.len() as i64]).unwrap();
+    let mut start = 0;
+    let mut chunk_ids = Vec::new();
+    for (index, passage) in passages.iter().enumerate() {
+        let location = serde_json::json!({"page":null,"section":null,"start":start,"end":start + passage.len()}).to_string();
+        // The model is unavailable: the second batch of four passages cannot be embedded.
+        let embedding = (index < 4).then(|| zhishu::store::vector_bytes(&vector(0.9)));
+        connection.execute("INSERT INTO kb_chunks(version_id,text,location,vector) VALUES(?1,?2,?3,?4)", rusqlite::params![version, passage, location, embedding]).unwrap();
+        chunk_ids.push(connection.last_insert_rowid());
+        start += passage.len();
+    }
+    connection.execute("INSERT INTO kb_jobs(id,source_id,filename,path,options,state,total,version_id,created_at_ms,updated_at_ms) VALUES(?1,?2,'handbook.md',?3,'{}','embedding',8,?4,0,0)",
+        rusqlite::params![job, source, format!("sources/{job}.md"), version]).unwrap();
+    let list = chunk_ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+    let fts = format!("SELECT count(*) FROM kb_fts WHERE rowid IN ({list})");
+    fixture.tick_until(|f| f.knowledge.db.jobs(Some(&job)).unwrap()[0].state == "failed");
+    let job_state = fixture.knowledge.db.jobs(Some(&job)).unwrap().remove(0);
+    assert!(job_state.error.unwrap().contains("model"), "unexpected failure");
+    fixture.tick_until(|f| !f.knowledge.has_background_work().unwrap());
+    assert_eq!(lance_rows(&fixture.paths, &chunk_ids), 0, "failed import chunks remain in the vector index");
+    assert_eq!(fixture.sql::<i64>(&fts), 0, "failed import chunks remain in the full-text index");
+    assert!(sources(&fixture.retrieve("quokka", 5)).is_empty());
+    // A retry, once the embeddings are available, publishes every chunk again.
+    for id in &chunk_ids[4..] {
+        fixture.knowledge.db.connection.execute("UPDATE kb_chunks SET vector=?2 WHERE id=?1", rusqlite::params![id, zhishu::store::vector_bytes(&vector(0.9))]).unwrap();
+    }
+    fixture.knowledge.db.retry(&job).unwrap();
+    fixture.tick_until(|f| f.knowledge.db.jobs(Some(&job)).unwrap()[0].state == "ready");
+    assert_eq!(lance_rows(&fixture.paths, &chunk_ids), 8);
+    assert_eq!(fixture.sql::<i64>(&fts), 8);
+    assert_eq!(sources(&fixture.retrieve("quokka", 5)), vec![source.clone(), source.clone(), source]);
 }
 
 fn model_directory() -> std::path::PathBuf {

@@ -240,7 +240,8 @@ impl Knowledge {
 
     pub fn has_background_work(&self) -> Result<bool> {
         if self.index_dirty > 0 || self.db.pending()? > 0 { return Ok(true); }
-        Ok(self.db.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_versions WHERE state='obsolete') OR EXISTS(SELECT 1 FROM kb_jobs WHERE state='cancelled' AND path!='')", [], |row| row.get(0))?)
+        Ok(self.db.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_versions WHERE state='obsolete') OR EXISTS(SELECT 1 FROM kb_jobs WHERE state='cancelled' AND path!='')
+            OR EXISTS(SELECT 1 FROM kb_versions v JOIN kb_chunks c ON c.version_id=v.id WHERE v.state='failed' AND c.indexed=1)", [], |row| row.get(0))?)
     }
 
     pub fn tick(&mut self, store: &Store, model: Option<&mut Embedder>) {
@@ -346,11 +347,31 @@ impl Knowledge {
     }
 
     fn cleanup(&mut self) -> Result<()> {
+        // An unpublished version of a cancelled job is never needed again.
+        self.db.connection.execute("UPDATE kb_versions SET state='obsolete' WHERE state IN ('staging','failed') AND id IN (SELECT version_id FROM kb_jobs WHERE state='cancelled' AND version_id IS NOT NULL)", [])?;
         let ids: Vec<i64> = {
             let mut statement = self.db.connection.prepare("SELECT c.id FROM kb_chunks c JOIN kb_versions v ON c.version_id=v.id WHERE v.state='obsolete' LIMIT 128")?;
             statement.query_map([], |row| row.get(0))?.collect::<std::result::Result<_, _>>()?
         };
         if ids.is_empty() {
+            // A failed job keeps its chunk text and embeddings for a retry, but its indexed
+            // chunks must not occupy vector-search candidates.
+            let failed: Vec<i64> = {
+                let mut statement = self.db.connection.prepare("SELECT c.id FROM kb_chunks c JOIN kb_versions v ON c.version_id=v.id WHERE v.state='failed' AND c.indexed=1 LIMIT 128")?;
+                statement.query_map([], |row| row.get(0))?.collect::<std::result::Result<_, _>>()?
+            };
+            if !failed.is_empty() {
+                self.vectors()?.delete(&failed)?;
+                let transaction = self.db.connection.transaction()?;
+                for id in &failed {
+                    transaction.execute("DELETE FROM kb_fts WHERE rowid=?1", [id])?;
+                    transaction.execute("UPDATE kb_chunks SET indexed=0 WHERE id=?1", [id])?;
+                }
+                transaction.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_dirty',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [(self.index_dirty + failed.len()).to_string()])?;
+                transaction.commit()?;
+                self.index_dirty += failed.len();
+                return Ok(());
+            }
             let obsolete: Option<(String, String)> = self.db.connection.query_row("SELECT id,original_path FROM kb_versions WHERE state='obsolete' AND NOT EXISTS(SELECT 1 FROM kb_chunks WHERE version_id=kb_versions.id) LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
             if let Some((id, path)) = obsolete {
                 if !path.is_empty() {
