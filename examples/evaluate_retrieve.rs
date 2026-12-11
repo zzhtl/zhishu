@@ -40,6 +40,19 @@ struct Fixture {
     #[serde(default)] documents: Vec<FixtureDocument>,
     #[serde(default)] calibration: Vec<LabelledQuery>,
     #[serde(default)] evaluation: Vec<LabelledQuery>,
+    /// Further labelled splits: every top-level array whose key starts with `holdout_`.
+    #[serde(flatten)] extra: BTreeMap<String, Value>,
+}
+
+impl Fixture {
+    /// The `holdout_*` splits in key order; reported like calibration and evaluation.
+    fn holdouts(&self) -> Result<Vec<(&'static str, Vec<LabelledQuery>)>> {
+        self.extra.iter().filter(|(key, _)| key.starts_with("holdout_")).map(|(key, value)| {
+            let queries = serde_json::from_value(value.clone()).with_context(|| format!("Parse split {key}"))?;
+            // Split names live for the whole run, like the built-in split literals.
+            Ok((&*Box::leak(key.clone().into_boxed_str()), queries))
+        }).collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -122,6 +135,8 @@ fn main() -> Result<()> {
     let fixture_path = args.fixtures.clone().unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/retrieve-fixtures.json"));
     let fixture_bytes = std::fs::read(&fixture_path).with_context(|| format!("Read fixtures {}", fixture_path.display()))?;
     let fixture: Fixture = serde_json::from_slice(&fixture_bytes).context("Parse fixtures")?;
+    let holdouts = fixture.holdouts()?;
+    let splits: Vec<&'static str> = ["calibration", "evaluation"].into_iter().chain(holdouts.iter().map(|(name, _)| *name)).collect();
     let started = Instant::now();
     let model_load = Instant::now();
     let mut embedder = Embedder::load(&args.model_dir).context("Load the pinned embedding model")?;
@@ -142,7 +157,7 @@ fn main() -> Result<()> {
         None => build(&fixture, &fixture_path, directory, &mut embedder)?,
     };
     let ingest_seconds = ingest_started.elapsed().as_secs_f64();
-    let cases = resolve(&fixture, &keys, &mut corpus)?;
+    let cases = resolve(&fixture, &holdouts, &keys, &mut corpus)?;
     ensure!(!cases.is_empty(), "The fixture contains no calibration or evaluation queries");
     let corpus_report = corpus_statistics(&corpus, documents)?;
 
@@ -215,17 +230,17 @@ fn main() -> Result<()> {
         value.insert("latency_ms".into(), json!({"samples":totals.len(),"first_query":first_query_ms.get(route.name()),
             "total":summary(&totals),"query_embedding":(!embeddings.is_empty()).then(|| summary(&embeddings))}));
         value.insert("unstable_results".into(), json!(unstable.get(route.name()).copied().unwrap_or(0)));
-        for split in ["calibration", "evaluation"] {
+        for &split in &splits {
             if let Some(groups) = tallies.get(&(route, split)) { value.insert(split.into(), groups.report(route.is_search())); }
         }
         if !route.is_search() {
             let mut kinds = serde_json::Map::new();
             for kind in ["document", "experience"] {
-                let mut splits = serde_json::Map::new();
-                for split in ["calibration", "evaluation"] {
-                    if let Some(tally) = filtered.get(&(route, kind, split)) { splits.insert(split.into(), json!({"positives":tally.positives(),"negatives":tally.negatives()})); }
+                let mut per_split = serde_json::Map::new();
+                for &split in &splits {
+                    if let Some(tally) = filtered.get(&(route, kind, split)) { per_split.insert(split.into(), json!({"positives":tally.positives(),"negatives":tally.negatives()})); }
                 }
-                kinds.insert(kind.into(), Value::Object(splits));
+                kinds.insert(kind.into(), Value::Object(per_split));
             }
             value.insert("kind_filter".into(), Value::Object(kinds));
         }
@@ -241,7 +256,8 @@ fn main() -> Result<()> {
         "scope":if args.data_dir.is_some() { "Snapshot of an existing data directory with the supplied labels." } else { "Synthetic, manually written corpus and labels; a regression baseline, not an open-domain accuracy guarantee." },
         "environment":provenance::environment(),"source":provenance::source(),
         "fixtures":{"path":provenance::display_path(&fixture_path),"sha256":provenance::sha256(&fixture_bytes),"synthetic":fixture.synthetic,"source_tag":fixture.source_tag,"description":fixture.description,
-            "calibration_queries":count("calibration"),"evaluation_queries":count("evaluation")},
+            "calibration_queries":count("calibration"),"evaluation_queries":count("evaluation"),
+            "holdout_queries":holdouts.iter().map(|(name, _)| (name.to_string(), json!(count(*name)))).collect::<serde_json::Map<_, _>>(),"splits":splits},
         "corpus":corpus_report,
         "model":{"fingerprint":embedding::FINGERPRINT,"load_ms":millis(model_load)},
         "method":{"limit":args.limit,"timed_passes":args.repeat,"warmup":"3 queries per route before timing, reported as first_query",
@@ -360,12 +376,13 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
     Ok(bytes)
 }
 
-fn resolve(fixture: &Fixture, keys: &HashMap<String, String>, corpus: &mut Corpus) -> Result<Vec<Case>> {
+fn resolve(fixture: &Fixture, holdouts: &[(&'static str, Vec<LabelledQuery>)], keys: &HashMap<String, String>, corpus: &mut Corpus) -> Result<Vec<Case>> {
     let mut cases = Vec::new();
     let mut seen = BTreeSet::new();
-    for (split, queries) in [("calibration", &fixture.calibration), ("evaluation", &fixture.evaluation)] {
+    let builtin = [("calibration", &fixture.calibration), ("evaluation", &fixture.evaluation)];
+    for (split, queries) in builtin.into_iter().chain(holdouts.iter().map(|(name, queries)| (*name, queries))) {
         for query in queries {
-            ensure!(seen.insert(query.query.trim().to_owned()), "Query {} is repeated; calibration and evaluation must be distinct", query.id);
+            ensure!(seen.insert(query.query.trim().to_owned()), "Query {} is repeated; queries must be distinct across all splits", query.id);
             let mut targets = Vec::new();
             for expectation in &query.expected {
                 let source_id = keys.get(&expectation.source).cloned().unwrap_or_else(|| expectation.source.clone());
@@ -547,14 +564,14 @@ fn round(value: f64) -> f64 { (value * 10000.0).round() / 10000.0 }
 
 fn print_summary(report: &Value) {
     println!("corpus: {} documents, {} experiences, {} unified chunks", report["corpus"]["documents"], report["corpus"]["experiences"], report["corpus"]["unified_chunks"]);
-    println!("{:<18} {:<12} {:>9} {:>7} {:>7} {:>7} {:>9} {:>8} {:>8}", "route", "split", "positives", "R@5", "R@10", "MRR", "neg empty", "P50 ms", "P95 ms");
+    println!("{:<18} {:<20} {:>9} {:>7} {:>7} {:>7} {:>9} {:>8} {:>8}", "route", "split", "positives", "R@5", "R@10", "MRR", "neg empty", "P50 ms", "P95 ms");
     for (path, name) in [("retrieve", "default"), ("retrieve", "keyword"), ("search", "hybrid"), ("search", "keyword")] {
         let route = &report[path][name];
-        for split in ["calibration", "evaluation"] {
+        for split in report["fixtures"]["splits"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             let positives = &route[split]["positives"];
             let negatives = &route[split]["negatives"];
             let cell = |value: &Value| match value { Value::Null => "-".to_owned(), Value::Number(number) => number.as_f64().map_or_else(|| number.to_string(), |x| if x.fract() == 0.0 { format!("{x}") } else { format!("{x:.3}") }), other => other.to_string() };
-            println!("{:<18} {:<12} {:>9} {:>7} {:>7} {:>7} {:>9} {:>8} {:>8}", format!("{path}.{name}"), split, cell(&positives["queries"]), cell(&positives["recall_at_5"]), cell(&positives["recall_at_10"]),
+            println!("{:<18} {:<20} {:>9} {:>7} {:>7} {:>7} {:>9} {:>8} {:>8}", format!("{path}.{name}"), split, cell(&positives["queries"]), cell(&positives["recall_at_5"]), cell(&positives["recall_at_10"]),
                 cell(&positives["mrr"]), format!("{}/{}", cell(&negatives["empty"]), cell(&negatives["queries"])), cell(&route["latency_ms"]["total"]["p50"]), cell(&route["latency_ms"]["total"]["p95"]));
         }
     }
