@@ -37,7 +37,43 @@ impl IntoResponse for ApiFailure {
     fn into_response(self) -> HttpResponse { envelope(Response::from_result(String::new(), Err(self.0))) }
 }
 
+/// A web service started by [`start`]. Dropping it shuts down HTTP and its worker.
+pub struct RunningServer {
+    pub address: SocketAddr,
+    pub token_path: PathBuf,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl RunningServer {
+    /// Requests shutdown and waits for the HTTP server and worker to stop.
+    pub fn stop(mut self) -> Result<()> {
+        if let Some(shutdown) = self.shutdown.take() { let _ = shutdown.send(()); }
+        self.join()
+    }
+
+    fn join(&mut self) -> Result<()> {
+        match self.thread.take() { Some(thread) => thread.join().map_err(|_| Error::Internal("Web service thread panicked".into()))?, None => Ok(()) }
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() { let _ = shutdown.send(()); }
+        let _ = self.join();
+    }
+}
+
 pub fn run(paths: Paths, args: ServeArgs) -> Result<()> {
+    let mut server = launch(paths, args, true)?;
+    server.join()
+}
+
+/// Starts the web service and its worker without handling process signals.
+/// Bind to port 0 to let the system choose a free port; read it from `address`.
+pub fn start(paths: Paths, args: ServeArgs) -> Result<RunningServer> { launch(paths, args, false) }
+
+fn launch(paths: Paths, args: ServeArgs, signals: bool) -> Result<RunningServer> {
     if args.tls_cert.is_some() != args.tls_key.is_some() { return Err(Error::Invalid("Supply both --tls-cert and --tls-key".into())); }
     if !args.bind.ip().is_loopback() && args.tls_cert.is_none() { return Err(Error::Invalid("Remote access requires --tls-cert and --tls-key; HTTP is restricted to loopback".into())); }
     let token_path = args.access_token_file.clone().unwrap_or_else(|| paths.root.join("access-token"));
@@ -50,20 +86,32 @@ pub fn run(paths: Paths, args: ServeArgs) -> Result<()> {
     let token = std::fs::read_to_string(&token_path)?;
     if token.trim().len() < 32 { return Err(Error::Invalid("Access token must contain at least 32 characters".into())); }
     let state = AppState { paths: paths.clone(), token_hash: digest(token.trim()), sessions: Default::default(), login_attempts: Default::default(), cancellations: Default::default(), generation_slots: Arc::new(tokio::sync::Semaphore::new(2)), secure: args.tls_cert.is_some() };
+    let listener = std::net::TcpListener::bind(args.bind)?;
+    listener.set_nonblocking(true)?;
+    let address = listener.local_addr()?;
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
     let worker_paths = paths.clone();
-    std::thread::spawn(move || { let result = crate::daemon::run_service(worker_paths, ready_tx); let _ = finished_tx.send(result); });
+    let worker = std::thread::spawn(move || { let result = crate::daemon::run_service(worker_paths, ready_tx); let _ = finished_tx.send(result); });
     ready_rx.recv_timeout(Duration::from_secs(60)).map_err(|error| Error::Unavailable(format!("Worker startup failed: {error}")))?
         .map_err(Error::Unavailable)?;
-    eprintln!("知书服务：http{}://{}；登录令牌文件：{}", if state.secure { "s" } else { "" }, args.bind, token_path.display());
+    eprintln!("知书服务：http{}://{}；登录令牌文件：{}", if state.secure { "s" } else { "" }, address, token_path.display());
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    let result = runtime.block_on(serve(state, args, finished_rx));
-    let _ = client::call(&paths, Operation::Stop);
-    result
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let thread = std::thread::spawn(move || {
+        let result = runtime.block_on(serve(state, listener, args, finished_rx, shutdown_rx, signals));
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        let _ = client::call(&paths, Operation::Stop);
+        // Release the data directory before returning, but never hang shutdown on a stuck worker.
+        let until = Instant::now() + Duration::from_secs(10);
+        while !worker.is_finished() && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
+        if worker.is_finished() { let _ = worker.join(); }
+        result
+    });
+    Ok(RunningServer { address, token_path, shutdown: Some(shutdown_tx), thread: Some(thread) })
 }
 
-async fn serve(state: AppState, args: ServeArgs, mut worker: tokio::sync::oneshot::Receiver<Result<()>>) -> Result<()> {
+async fn serve(state: AppState, listener: std::net::TcpListener, args: ServeArgs, mut worker: tokio::sync::oneshot::Receiver<Result<()>>, shutdown: tokio::sync::oneshot::Receiver<()>, signals: bool) -> Result<()> {
     let protected = Router::new()
         .route("/rpc", post(rpc).layer(DefaultBodyLimit::max(crate::protocol::MAX_MESSAGE_BYTES as usize)))
         .route("/imports", post(upload))
@@ -83,13 +131,14 @@ async fn serve(state: AppState, args: ServeArgs, mut worker: tokio::sync::onesho
     let future: std::pin::Pin<Box<dyn std::future::Future<Output=std::io::Result<()>> + Send>> = if let (Some(cert), Some(key)) = (args.tls_cert, args.tls_key) {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
-        Box::pin(axum_server::bind_rustls(args.bind, config).handle(handle.clone()).serve(service))
-    } else { Box::pin(axum_server::bind(args.bind).handle(handle.clone()).serve(service)) };
+        Box::pin(axum_server::tls_rustls::from_tcp_rustls(listener, config)?.handle(handle.clone()).serve(service))
+    } else { Box::pin(axum_server::from_tcp(listener)?.handle(handle.clone()).serve(service)) };
     tokio::pin!(future);
     let (result, http_finished) = tokio::select! {
         result = &mut future => (result.map_err(Error::from), true),
         result = &mut worker => (result.map_err(|error| Error::Unavailable(error.to_string())).and_then(|result| result), false),
-        signal = tokio::signal::ctrl_c() => (signal.map_err(Error::from), false),
+        signal = async { if signals { tokio::signal::ctrl_c().await } else { std::future::pending().await } } => (signal.map_err(Error::from), false),
+        _ = shutdown => (Ok(()), false),
     };
     if let Ok(cancellations) = state.cancellations.lock() { for token in cancellations.values() { token.cancel(); } }
     handle.graceful_shutdown(Some(Duration::from_secs(5)));
