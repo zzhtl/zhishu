@@ -161,9 +161,12 @@ Windows 打包需要 NSIS，macOS 打包需要系统 `hdiutil`。macOS 使用本
 ```sh
 cargo test --workspace --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+(cd web && bun test)
 # 真实模型长正文验证：先初始化本项目的专用验证目录。
 ./target/release/zhishu --data-dir .local/validation init
 cargo test --test embedding -- --ignored
+# 网页服务的导入与问答（本地模拟 Chat Completions 流式接口）；模型目录也可用 ZHISHU_TEST_MODEL_DIR 指定。
+cargo test --test server -- --ignored
 # 通过实际 CLI 验证写入、检索、纠错、评分和删除，验证数据会清理。
 cargo xtask smoke --binary target/release/zhishu --data-dir .local/validation --model-dir .local/validation/model --output .local/cli-smoke.json
 # 在项目内的隔离目录验证部署及重复部署保留数据，不修改正式安装。
@@ -174,7 +177,7 @@ cargo run --release --example evaluate -- --model-dir .local/validation/model --
 cargo run --release --example benchmark -- --data-dir .local/benchmark --model-dir .local/validation/model --entries 100000 --queries 30 --output .local/benchmark.json
 ```
 
-测试覆盖持久化、索引替换/删除、注入失败后的回滚、修订冲突、评分顺序、过滤与分块去重、关键词漏召回与错误码误匹配、摘要字节边界、缓存对本地及外部写入的可见性、余弦结果与 SQLite 的数值对照、协议边界、并发启动、进程终止后的持久化及空闲退出。真实模型测试与普通存储测试分开，模型缺失时不会伪造语义测试通过。
+测试覆盖持久化、索引替换/删除、注入失败后的回滚、修订冲突、评分顺序、过滤与分块去重、关键词漏召回与错误码误匹配、摘要字节边界、缓存对本地及外部写入的可见性、余弦结果与 SQLite 的数值对照、协议边界、并发启动、进程终止后的持久化及空闲退出。`tests/server.rs` 在进程内启动网页服务（本机回环地址、临时数据目录），覆盖令牌与会话鉴权、跨来源写入、`--trusted-proxy`、RPC 白名单、统一错误结构与远程 CLI 错误码、v2→v3 迁移、无模型的关键词检索；导入及问答（正常完成、代码中的方括号、取消、模型报错、客户端中途断开）需要真实模型。网页引用规则与服务端共用 `web/src/citation-cases.json`，由 `bun test` 检查。真实模型测试与普通存储测试分开，模型缺失时不会伪造语义测试通过。
 
 检索样本在 [assets/retrieval-fixtures.json](assets/retrieval-fixtures.json)，由人工编写的技术经验和标注组成；评估查询与标定查询不同，评估集在调试过程中已被观察过，因此属于回归集，不作为独立泛化能力证明。性能目标为十万向量热查询 P95 ≤500 ms、后台稳定 RSS ≤1.5 GiB、空闲 CPU <1%，实测报告须同时记录硬件、数据构造和运行方式。
 

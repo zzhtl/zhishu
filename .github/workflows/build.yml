@@ -43,6 +43,8 @@ jobs:
         run: |
           target/release/zhishu --data-dir .local/validation init
           cargo test --locked --test embedding -- --ignored
+          # Web service import and question answering (mock Chat Completions server) with the real model.
+          cargo test --locked --test server -- --ignored
           cargo run --locked --release --example evaluate -- --model-dir .local/validation/model --output .local/retrieval-report.json
           cargo xtask smoke --binary target/release/zhishu --data-dir .local/validation --model-dir .local/validation/model --output .local/cli-smoke.json
           cargo test --locked -p xtask deployment_preserves_data_and_uses_isolated_desktop_locations -- --ignored
