@@ -60,6 +60,7 @@ RPC 请求和响应沿用协议版本 1：
 | `save_settings` | `settings, clear_api_key` | 更新后的脱敏配置 |
 | `index_status` | 无 | 文档/分块数、待处理工作、后台错误、索引维护状态 |
 | `optimize_index` | 无 | `queued=true`；实际完成状态另查 |
+| `query_log` | `request.before/limit/zero_hits/command`（均可省略） | `settings, total, entries, next_before`；只读 |
 
 `retrieve.kind` 为 `document`、`experience` 或空；limit 为 1–50。每条证据含 `source_id/kind/revision/title/project/tags/excerpt/location`、排名值及可用时的向量相似度和人工评分。`location.start/end` 是标准化完整正文的 UTF-8 字节范围，PDF 另有 1 开始的 `page`，Markdown 可以附带 `section`。引用和排序分数不代表内容已验证。
 
@@ -82,6 +83,23 @@ RPC 请求和响应沿用协议版本 1：
 替换已有文件时必须同时提供 `document_id` 与最新 `if_revision`。导入返回持久化任务 ID；之后查询 `jobs`，只有 `ready` 才表示已发布。重复文件可能复用已有文档，最终 `document_id` 以 ready 任务为准。重试只允许针对 `failed` 任务。文件名、原文件和校验值来自实际上传内容，不由模型生成。
 
 RPC 不接受服务生命周期、任意服务器路径导入、原文件路径读取、问答内部准备/完成等内部操作。远程文件必须通过上传入口。
+
+## 查询日志
+
+知书进程每次成功执行 `search`、`retrieve` 或问答检索后，在数据目录的独立 SQLite 文件 `query-log.sqlite3`（表 `kb_query_log`）中写入一行，失败的请求和读取日志本身不记录。日志不写入主库 `knowledge.sqlite3`：主库每次提交都会让旧 `search` 的内存索引在下一次查询时整体重建。写入失败只输出诊断，不影响检索结果。日志不离开本机，默认开启、保留 90 天、最多 2 万条；新写入和后台启动时删除过期及超出上限的记录。
+
+| 字段 | 含义 |
+|---|---|
+| `id`, `created_at_ms` | 递增编号、UTC 毫秒时间 |
+| `command`, `mode` | `search`：`hybrid/semantic/keyword`；`retrieve`：`default/keyword/exact`，问答检索记为 `retrieve` + `ask` |
+| `query`, `filter`, `kind`, `limit` | 请求原文与参数；`search` 只查经验，`kind` 为空 |
+| `hits`, `hit_count` | 返回顺序的 `source_id/kind/revision/chunk_id/start/end`；`search` 没有片段 ID，位置是摘要的字节范围 |
+| `elapsed_ms`, `policy` | 与响应相同的耗时；`search` 记录 `e5-hybrid-exact-v2`，`retrieve` 记录响应中的策略 |
+| `degraded` | 仅 `retrieve`：有已提交的经验修改或已发布片段尚未进入统一索引，结果可能缺少当前内容；导入排队和索引维护不算降级 |
+
+`query_log` 按 `id` 倒序分页：`limit` 为 1–200，默认 50；`before` 传上一页返回的 `next_before`；`zero_hits=true` 只返回零命中查询；`command` 可选 `search` 或 `retrieve`。`total` 是符合筛选条件的总条数，`settings` 返回当前开关、保留天数和条数上限。
+
+开关、保留天数（1–3650）、条数上限（1–1,000,000）和清空使用本机操作 `query_log_settings`（CLI：`zhishu query-log-settings`）。远程 RPC 不接受这个操作。开关和上限保存在主库 `metadata` 表，删除日志文件不会重新开启日志。日志文件在打开数据库时以 `CREATE TABLE IF NOT EXISTS` 方式创建，主库 schema 版本不变，旧程序可以继续打开同一数据目录。
 
 ## 问答流
 

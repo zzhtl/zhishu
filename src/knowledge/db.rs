@@ -46,9 +46,18 @@ impl KnowledgeDb {
         }
         // State polls must not visit the overflow pages of every long document.
         connection.execute_batch("CREATE INDEX IF NOT EXISTS kb_versions_state ON kb_versions(state,id);")?;
+        // The query log lives in its own file: commits to the main database change its
+        // data_version and would invalidate the legacy search index cache on every query.
+        let log = paths.root.join("query-log.sqlite3");
+        connection.execute("ATTACH DATABASE ?1 AS query_log", [log.to_str().ok_or_else(|| Error::Invalid("Data directory path must be UTF-8".into()))?])?;
+        // Bounded diagnostic data: WAL without a per-commit fsync; a crash may lose its tail.
+        connection.execute_batch("PRAGMA query_log.journal_mode=WAL; PRAGMA query_log.synchronous=NORMAL;")?;
+        connection.execute_batch(QUERY_LOG_SCHEMA)?;
         connection.execute("UPDATE kb_jobs SET state='queued',error=NULL WHERE state='parsing'", [])?;
         connection.execute("UPDATE kb_messages SET state='interrupted',error='Service restarted before generation completed' WHERE state='generating'", [])?;
         connection.execute("UPDATE metadata SET value='queued' WHERE key='knowledge_index_maintenance' AND value='running'", [])?;
+        let settings = query_log_settings(&connection)?;
+        prune_query_log(&connection, &settings)?;
         Ok(Self { connection })
     }
 
@@ -301,4 +310,134 @@ fn read_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
 
 pub fn unsigned(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
     u64::try_from(row.get::<_, i64>(column)?).map_err(|error| rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Integer, Box::new(error)))
+}
+
+// Additive and idempotent, like the index migration in open(): no schema version change.
+const QUERY_LOG_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS query_log.kb_query_log(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,created_at_ms INTEGER NOT NULL,command TEXT NOT NULL,mode TEXT NOT NULL,
+ query TEXT NOT NULL,filter TEXT NOT NULL,kind TEXT,request_limit INTEGER NOT NULL,hit_count INTEGER NOT NULL,
+ hits TEXT NOT NULL,elapsed_ms INTEGER NOT NULL,policy TEXT NOT NULL,degraded INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS query_log.kb_query_log_time ON kb_query_log(created_at_ms);";
+
+/// A completed search or retrieve call. Only successful calls are recorded.
+struct QueryRecord<'a> {
+    command: &'static str,
+    mode: &'a str,
+    query: &'a str,
+    filter: &'a Filter,
+    kind: Option<&'a str>,
+    limit: usize,
+    hits: Vec<QueryLogHit>,
+    elapsed_ms: u64,
+    policy: &'a str,
+    degraded: bool,
+}
+
+impl KnowledgeDb {
+    /// Records a legacy experience search. Returns false when the log is disabled.
+    pub fn log_search(&self, request: &crate::model::SearchRequest, result: &crate::model::SearchResult) -> Result<bool> {
+        let settings = query_log_settings(&self.connection)?;
+        if !settings.enabled { return Ok(false); }
+        let mode = match request.mode { crate::model::SearchMode::Hybrid => "hybrid", crate::model::SearchMode::Semantic => "semantic", crate::model::SearchMode::Keyword => "keyword" };
+        let hits = result.hits.iter().map(|hit| QueryLogHit { source_id: hit.experience.id.clone(), kind: "experience".into(),
+            revision: hit.experience.revision, chunk_id: None, start: hit.excerpt_start, end: hit.excerpt_end }).collect();
+        self.write_query_log(&QueryRecord { command: "search", mode, query: &request.query, filter: &request.filter, kind: None, limit: request.limit,
+            hits, elapsed_ms: result.elapsed_ms, policy: crate::embedding::RETRIEVAL_POLICY, degraded: false }, &settings)?;
+        Ok(true)
+    }
+
+    /// Records a unified retrieval. `mode` names internal callers (question answering);
+    /// otherwise it is keyword, exact or default from the request.
+    pub fn log_retrieval(&self, request: &RetrieveRequest, retrieval: &Retrieval, mode: Option<&str>) -> Result<bool> {
+        let settings = query_log_settings(&self.connection)?;
+        if !settings.enabled { return Ok(false); }
+        let mode = mode.unwrap_or(if request.keyword { "keyword" } else if request.exact { "exact" } else { "default" });
+        let hits = retrieval.hits.iter().map(|hit| QueryLogHit { source_id: hit.source_id.clone(), kind: hit.kind.clone(),
+            revision: hit.revision, chunk_id: Some(hit.chunk_id), start: hit.location.start, end: hit.location.end }).collect();
+        // Degraded: published content is waiting for the unified index, so it could not
+        // be returned. Pending imports and routine index maintenance are not degradation.
+        let degraded = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_changes)
+            OR EXISTS(SELECT 1 FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.indexed=0 AND v.state='ready')", [], |row| row.get(0))?;
+        self.write_query_log(&QueryRecord { command: "retrieve", mode, query: &request.query, filter: &request.filter, kind: request.kind.as_deref(),
+            limit: request.limit, hits, elapsed_ms: retrieval.elapsed_ms, policy: &retrieval.policy, degraded }, &settings)?;
+        Ok(true)
+    }
+
+    fn write_query_log(&self, record: &QueryRecord<'_>, settings: &QueryLogSettings) -> Result<()> {
+        // Touches only the attached log database, never the main knowledge database.
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute("INSERT INTO query_log.kb_query_log(created_at_ms,command,mode,query,filter,kind,request_limit,hit_count,hits,elapsed_ms,policy,degraded) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![now_ms(), record.command, record.mode, record.query, serde_json::to_string(record.filter)?, record.kind, record.limit as i64,
+                record.hits.len() as i64, serde_json::to_string(&record.hits)?, i64::try_from(record.elapsed_ms).unwrap_or(i64::MAX), record.policy, record.degraded])?;
+        prune_query_log(&transaction, settings)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Newest first. Reading never prunes or otherwise modifies the log.
+    pub fn query_log(&self, request: &QueryLogRequest) -> Result<QueryLogPage> {
+        request.validate()?;
+        let filter = "(?1=0 OR hit_count=0) AND (?2 IS NULL OR command=?2)";
+        let total: i64 = self.connection.query_row(&format!("SELECT count(*) FROM query_log.kb_query_log WHERE {filter}"), params![request.zero_hits, request.command], |row| row.get(0))?;
+        let mut statement = self.connection.prepare(&format!("SELECT id,created_at_ms,command,mode,query,filter,kind,request_limit,hit_count,hits,elapsed_ms,policy,degraded
+            FROM query_log.kb_query_log WHERE {filter} AND (?3 IS NULL OR id<?3) ORDER BY id DESC LIMIT ?4"))?;
+        let mut entries = statement.query_map(params![request.zero_hits, request.command, request.before, request.limit as i64 + 1], read_query_log)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let next_before = if entries.len() > request.limit { entries.truncate(request.limit); entries.last().map(|entry| entry.id) } else { None };
+        Ok(QueryLogPage { settings: query_log_settings(&self.connection)?, total: total as usize, entries, next_before })
+    }
+
+    /// Local-only settings change; shrinking limits takes effect immediately. Settings are
+    /// kept in the main metadata table so that deleting the log file never re-enables it.
+    pub fn update_query_log_settings(&self, update: &QueryLogSettingsUpdate) -> Result<QueryLogStatus> {
+        update.validate()?;
+        let mut settings = query_log_settings(&self.connection)?;
+        if let Some(enabled) = update.enabled { settings.enabled = enabled; }
+        if let Some(days) = update.retention_days { settings.retention_days = days; }
+        if let Some(count) = update.max_entries { settings.max_entries = count; }
+        let transaction = self.connection.unchecked_transaction()?;
+        for (key, value) in [("query_log_enabled", u8::from(settings.enabled).to_string()), ("query_log_retention_days", settings.retention_days.to_string()),
+            ("query_log_max_entries", settings.max_entries.to_string())] {
+            transaction.execute("INSERT INTO main.metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value])?;
+        }
+        let mut removed = if update.clear { transaction.execute("DELETE FROM query_log.kb_query_log", [])? } else { 0 };
+        removed += prune_query_log(&transaction, &settings)?;
+        let stored: i64 = transaction.query_row("SELECT count(*) FROM query_log.kb_query_log", [], |row| row.get(0))?;
+        transaction.commit()?;
+        Ok(QueryLogStatus { settings, stored_entries: stored as usize, removed_entries: removed })
+    }
+}
+
+fn query_log_settings(connection: &Connection) -> Result<QueryLogSettings> {
+    let mut settings = QueryLogSettings::default();
+    let mut statement = connection.prepare_cached("SELECT key,value FROM main.metadata WHERE key IN ('query_log_enabled','query_log_retention_days','query_log_max_entries')")?;
+    let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (key, value) = row?;
+        let invalid = || Error::Internal(format!("Invalid query log setting {key}={value}"));
+        match key.as_str() {
+            "query_log_enabled" => settings.enabled = match value.as_str() { "1" => true, "0" => false, _ => return Err(invalid()) },
+            "query_log_retention_days" => settings.retention_days = value.parse().map_err(|_| invalid())?,
+            _ => settings.max_entries = value.parse().map_err(|_| invalid())?,
+        }
+    }
+    Ok(settings)
+}
+
+fn prune_query_log(connection: &Connection, settings: &QueryLogSettings) -> Result<usize> {
+    let cutoff = now_ms().saturating_sub(i64::from(settings.retention_days) * 86_400_000);
+    let expired = connection.execute("DELETE FROM query_log.kb_query_log WHERE created_at_ms<?1", [cutoff])?;
+    // Ids have gaps after retention or clearing, so the bound is the newest id beyond the cap, not max(id)-cap.
+    // With fewer rows the subquery is NULL and nothing is removed.
+    let excess = connection.execute("DELETE FROM query_log.kb_query_log WHERE id<=(SELECT id FROM query_log.kb_query_log ORDER BY id DESC LIMIT 1 OFFSET ?1)", [i64::from(settings.max_entries)])?;
+    Ok(expired + excess)
+}
+
+fn read_query_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueryLogEntry> {
+    let filter: String = row.get(5)?;
+    let hits: String = row.get(9)?;
+    Ok(QueryLogEntry { id: row.get(0)?, created_at_ms: row.get(1)?, command: row.get(2)?, mode: row.get(3)?, query: row.get(4)?,
+        filter: parse_json(&filter)?, kind: row.get(6)?, limit: unsigned(row, 7)? as usize, hit_count: unsigned(row, 8)? as usize,
+        hits: parse_json(&hits)?, elapsed_ms: unsigned(row, 10)?, policy: row.get(11)?, degraded: row.get(12)? })
 }
