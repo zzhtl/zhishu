@@ -424,6 +424,19 @@ fn real_model_answer_completes_with_valid_citations() {
 
 #[test]
 #[ignore = "requires the pinned model at .local/validation/model; run after zhishu init"]
+fn real_model_answer_with_code_brackets_is_not_a_citation_error() {
+    let service = model_service();
+    seed_answerable(&service);
+    let model = mock_model(completed(&["缓存键需要包含租户标识 [1]。读取首个元素用 `arr[0]`：\n\n```rust\nlet years = [2024];\nlet first = arr[0];\n```\n"]));
+    configure(&service, &model);
+    let (event, result) = ask(&service, "缓存键为什么要包含租户标识？", |_, _| {});
+    assert_eq!(event, "done", "{result}");
+    assert_eq!(result["state"], "complete", "{result}");
+    assert_eq!(assistant_state(&service, result["conversation_id"].as_str().unwrap()), "complete");
+}
+
+#[test]
+#[ignore = "requires the pinned model at .local/validation/model; run after zhishu init"]
 fn real_model_answer_can_be_cancelled() {
     let service = model_service();
     seed_answerable(&service);

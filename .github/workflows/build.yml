@@ -20,6 +20,9 @@ jobs:
           version: '36.2'
       - run: bun install --cwd web --frozen-lockfile
       - run: bun --bun run --cwd web build
+      - name: Web citation rule (shared cases with src/chat.rs)
+        run: bun test
+        working-directory: web
       - name: Linux native dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libgl1-mesa-dev xvfb

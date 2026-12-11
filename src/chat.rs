@@ -195,18 +195,99 @@ fn prompt(request: &AskRequest, context: &AskContext, settings: &ModelSettings, 
 fn validate_citations(body: &str, citations: &[Evidence]) -> Result<()> {
     if body.trim().is_empty() { return Err(Error::Unavailable("Model returned an empty answer".into())); }
     let mut referenced = HashSet::new();
-    for tail in body.split('[').skip(1) {
-        let Some((number, _)) = tail.split_once(']') else { continue; };
-        if number.chars().all(|character| character.is_ascii_digit()) && !number.is_empty() {
-            let number = number.parse::<usize>().map_err(|_| Error::Unavailable("Model returned an invalid citation".into()))?;
-            if number == 0 || number > citations.len() { return Err(Error::Unavailable("Model cited a source outside the supplied evidence; answer requires review".into())); }
-            referenced.insert(number);
+    for marker in citation_markers(body) {
+        match marker.number.parse::<usize>() {
+            Ok(number) if (1..=citations.len()).contains(&number) => { referenced.insert(number); }
+            _ => return Err(Error::Unavailable(format!("Model returned an invalid citation [{}]; only [1] to [{}] were supplied; answer requires review", marker.number, citations.len()))),
         }
     }
     if referenced.is_empty() && !body.trim_start().starts_with("未找到足够依据") {
         return Err(Error::Unavailable("Model answer has no source citations; answer requires review".into()));
     }
     Ok(())
+}
+
+/// A `[n]` citation marker found outside Markdown code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CitationMarker<'a> { pub range: std::ops::Range<usize>, pub number: &'a str }
+
+/// Finds `[n]` markers outside fenced code blocks (``` or ~~~, also when indented or quoted)
+/// and inline code spans. The web client applies the same rule (web/src/citations.ts);
+/// both are checked against web/src/citation-cases.json.
+pub fn citation_markers(body: &str) -> Vec<CitationMarker<'_>> {
+    let mut markers = Vec::new();
+    let mut open: Option<(u8, usize)> = None;
+    let (mut prose, mut line_start) = (0, 0);
+    while line_start < body.len() {
+        let line_end = body[line_start..].find('\n').map_or(body.len(), |offset| line_start + offset);
+        let next = (line_end + 1).min(body.len());
+        let fence = fence(&body[line_start..line_end]);
+        match (open, fence) {
+            (Some((character, count)), Some((closing, length, rest))) if closing == character && length >= count && rest.trim().is_empty() => {
+                open = None;
+                prose = next;
+            }
+            (None, Some((character, count, rest))) if count >= 3 && (character == b'~' || !rest.contains('`')) => {
+                scan_prose(body, prose, line_start, &mut markers);
+                open = Some((character, count));
+            }
+            _ => {}
+        }
+        line_start = next;
+    }
+    if open.is_none() { scan_prose(body, prose, body.len(), &mut markers); }
+    markers
+}
+
+/// A fence run after leading blanks and blockquote markers: (character, length, rest of line).
+fn fence(line: &str) -> Option<(u8, usize, &str)> {
+    let line = line.trim_start_matches([' ', '\t', '\r', '>']);
+    let character = *line.as_bytes().first().filter(|byte| matches!(byte, b'`' | b'~'))?;
+    let count = line.bytes().take_while(|byte| *byte == character).count();
+    Some((character, count, &line[count..]))
+}
+
+fn scan_prose<'a>(body: &'a str, start: usize, end: usize, markers: &mut Vec<CitationMarker<'a>>) {
+    let bytes = body.as_bytes();
+    let mut index = start;
+    while index < end {
+        match bytes[index] {
+            b'`' => {
+                let run = bytes[index..end].iter().take_while(|byte| **byte == b'`').count();
+                index = closing_run(bytes, index + run, end, run).unwrap_or(index + run);
+            }
+            b'[' => {
+                let digits = index + 1 + bytes[index + 1..end].iter().take_while(|byte| byte.is_ascii_digit()).count();
+                if digits > index + 1 && digits < end && bytes[digits] == b']' {
+                    markers.push(CitationMarker { range: index..digits + 1, number: &body[index + 1..digits] });
+                    index = digits + 1;
+                } else { index += 1; }
+            }
+            _ => index += 1,
+        }
+    }
+}
+
+/// End of the backtick run of exactly `run` characters that closes a code span.
+/// A code span never crosses a blank line (paragraph boundary).
+fn closing_run(bytes: &[u8], from: usize, end: usize, run: usize) -> Option<usize> {
+    let mut index = from;
+    while index < end {
+        match bytes[index] {
+            b'`' => {
+                let count = bytes[index..end].iter().take_while(|byte| **byte == b'`').count();
+                if count == run { return Some(index + count); }
+                index += count;
+            }
+            b'\n' => {
+                let next = index + 1 + bytes[index + 1..end].iter().take_while(|byte| matches!(byte, b' ' | b'\t' | b'\r')).count();
+                if next >= end || bytes[next] == b'\n' { return None; }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
 }
 
 async fn emit(sender: &mpsc::Sender<EventResult>, name: &str, value: &Value, cancel: &CancellationToken) -> Result<()> {
@@ -222,3 +303,49 @@ impl<S: Stream + Unpin> Stream for CancelStream<S> {
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> { Pin::new(&mut self.get_mut().inner).poll_next(context) }
 }
 impl<S> Drop for CancelStream<S> { fn drop(&mut self) { self.cancel.cancel(); } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evidence(source: &str, excerpt: &str) -> Evidence {
+        Evidence { citation: 0, chunk_id: 1, source_id: source.into(), kind: "document".into(), revision: 1, title: format!("标题 {source}"),
+            project: String::new(), tags: Vec::new(), excerpt: excerpt.into(), location: Location::default(), relevance: 1.0,
+            semantic_similarity: None, score: None, sources: Vec::new() }
+    }
+
+    #[test]
+    fn brackets_inside_code_are_not_citations() {
+        let sources = [evidence("a", "x")];
+        let body = "缓存键需要包含租户标识 [1]。读取首个元素用 `arr[0]`：\n\n```rust\nlet years = [2024];\nlet first = arr[0];\n```\n";
+        validate_citations(body, &sources).unwrap();
+        validate_citations("依据 [1]。``a[7] ` [8]``，以及\n~~~\n[9]\n~~~\n", &sources).unwrap();
+        validate_citations("依据 [1]。\n   ```\n   [5] 列表里的代码块\n   ```\n", &sources).unwrap();
+        validate_citations("依据 [1]。\n```\n[3] 未闭合的代码块延伸到结尾", &sources).unwrap();
+    }
+
+    #[test]
+    fn citations_outside_code_must_name_supplied_sources() {
+        let sources = [evidence("a", "x"), evidence("b", "y")];
+        validate_citations("结论 [2]。", &sources).unwrap();
+        for body in ["结论 [3]。", "结论 [0]。", "结论 [1]，另见 [2024]。", "单个反引号 ` 不构成代码 [5]。", "结论 [99999999999999999999999]。"] {
+            assert!(validate_citations(body, &sources).is_err(), "{body}");
+        }
+        assert!(validate_citations("只有代码 `[1]`。", &sources).is_err(), "a citation inside code does not count");
+        validate_citations("未找到足够依据。", &sources).unwrap();
+    }
+
+    #[test]
+    fn citation_rule_matches_the_web_client_cases() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!("../web/src/citation-cases.json")).unwrap();
+        assert!(cases.len() >= 10);
+        for case in cases {
+            let body = case["body"].as_str().unwrap();
+            let markers = citation_markers(body);
+            let numbers: Vec<_> = markers.iter().map(|marker| marker.number).collect();
+            let expected: Vec<_> = case["markers"].as_array().unwrap().iter().map(|number| number.as_str().unwrap()).collect();
+            assert_eq!(numbers, expected, "{}", case["name"]);
+            for marker in markers { assert_eq!(&body[marker.range], format!("[{}]", marker.number)); }
+        }
+    }
+}
