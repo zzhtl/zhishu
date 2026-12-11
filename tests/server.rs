@@ -2,11 +2,12 @@
 //! In-process web service tests: loopback HTTP, a temporary data directory,
 //! and a local mock of the Chat Completions streaming API.
 
-use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, path::{Path, PathBuf},
+use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, path::{Path, PathBuf}, process::Command,
     sync::{Arc, Mutex}, time::{Duration, Instant}};
 use reqwest::{StatusCode, blocking::{Client, RequestBuilder}, header};
 use serde_json::{Value, json};
-use zhishu::{embedding, model::*, paths::Paths, server::{self, RunningServer, ServeArgs}, store::Store};
+use zhishu::{embedding, error::ApiError, knowledge::types::AskRequest, model::*, paths::Paths, protocol::{Operation, Outcome},
+    remote::Remote, server::{self, RunningServer, ServeArgs}, store::Store};
 
 const TOKEN: &str = "server-test-token-0123456789abcdef0123456789";
 
@@ -88,6 +89,13 @@ fn assert_envelope(body: &Value, code: &str) {
     assert_eq!(body["status"], "error", "{body}");
     assert_eq!(body["error"]["code"], code, "{body}");
     assert!(body["error"]["message"].as_str().is_some_and(|message| !message.is_empty()), "{body}");
+}
+
+fn remote_error(result: zhishu::error::Result<zhishu::protocol::Response>) -> ApiError {
+    match result {
+        Ok(response) => match response.result { Outcome::Error { error } => error, Outcome::Ok { data } => panic!("unexpected success: {data}") },
+        Err(error) => error.into(),
+    }
 }
 
 fn experience(title: &str, body: &str) -> ExperienceInput {
@@ -196,6 +204,52 @@ fn rpc_allows_only_remote_commands() {
     assert_eq!(body["request_id"], "old-client");
     // The service is still healthy after the rejected stop request.
     assert_eq!(service.data(json!({"command":"status"}))["entries"], 0);
+}
+
+#[test]
+fn every_error_response_uses_the_protocol_envelope() {
+    let service = Service::new();
+    let response = service.post("/api/v1/rpc").json(&json!({"protocol_version":1,"request_id":"x","operation":{"command":"status"}})).send().unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_envelope(&response.json().unwrap(), "unauthorized");
+    let response = service.http.get(format!("{}/api/v1/session", service.base)).send().unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_envelope(&response.json().unwrap(), "unauthorized");
+    let response = service.post("/api/v1/rpc").bearer_auth(TOKEN).header(header::ORIGIN, "http://evil.example")
+        .json(&json!({"protocol_version":1,"request_id":"x","operation":{"command":"status"}})).send().unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_envelope(&response.json().unwrap(), "forbidden");
+    let response = service.login(&[("origin", "http://evil.example")]);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_envelope(&response.json().unwrap(), "forbidden");
+    let response = service.post("/api/v1/session").json(&json!({"token":"x".repeat(16 * 1024)})).send().unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_envelope(&response.json().unwrap(), "too_large");
+    let response = service.post("/api/v1/nothing-here").bearer_auth(TOKEN).send().unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_envelope(&response.json().unwrap(), "not_found");
+    let response = service.http.get(format!("{}/api/v1/rpc", service.base)).bearer_auth(TOKEN).send().unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_envelope(&response.json().unwrap(), "method_not_allowed");
+}
+
+#[test]
+fn remote_cli_reports_http_auth_and_size_errors_by_status() {
+    let service = Service::new();
+    let wrong = service.paths.root.join("wrong-token");
+    std::fs::write(&wrong, "wrong-token-0123456789abcdef0123456789").unwrap();
+    let remote = Remote::from_options(Some(&service.base), Some(&wrong)).unwrap().unwrap();
+    assert_eq!(remote_error(remote.call(Operation::Status)).code, "unauthorized");
+    let good = service.paths.root.join("test-access-token");
+    let remote = Remote::from_options(Some(&service.base), Some(&good)).unwrap().unwrap();
+    let question = AskRequest { question: "大".repeat(30 * 1024), conversation_id: None, filter: Filter::default(), kind: None };
+    assert_eq!(remote_error(remote.ask(&question)).code, "too_large");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_zhishu")).env_remove("ZHISHU_SERVER").env_remove("ZHISHU_TOKEN")
+        .args(["--server", &service.base, "--token-file"]).arg(&wrong).arg("status").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_envelope(&body, "unauthorized");
 }
 
 #[test]
