@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use zhishu::{embedding::{self, Embedder}, knowledge::{Knowledge, ingest, types::{ImportOptions, Location, RetrieveRequest}},
+use zhishu::{embedding::{self, Embedder}, knowledge::{CandidateSignal, GATE, Gate, Knowledge, ingest, types::{ImportOptions, Location, RetrieveRequest}},
     model::*, paths::Paths, store::Store};
 
 #[path = "support/provenance.rs"]
@@ -31,6 +31,13 @@ struct Args {
     #[arg(long, default_value_t = 10)] limit: usize,
     /// Indexes and queries without the light English stemming, to measure what it adds.
     #[arg(long)] no_stemming: bool,
+    /// Derives the retrieve admission rules (zhishu::knowledge::GATE) from the calibration
+    /// split instead of evaluating: prints them, compares them with the compiled values and
+    /// writes the per-query signals to --output.
+    #[arg(long)] calibrate: bool,
+    /// With --calibrate: evaluate with the derived rules instead of exiting, to check a
+    /// calibration before it is compiled in. The calibration is written next to --output.
+    #[arg(long, requires = "calibrate")] apply_calibration: bool,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +170,12 @@ fn main() -> Result<()> {
     let cases = resolve(&fixture, &holdouts, &keys, &mut corpus)?;
     ensure!(!cases.is_empty(), "The fixture contains no calibration or evaluation queries");
     let corpus_report = corpus_statistics(&corpus, documents)?;
+    if args.calibrate {
+        let target = args.output.as_ref().map(|path| if args.apply_calibration { path.with_extension("calibration.json") } else { path.clone() });
+        let gate = calibrate(&mut corpus, &mut embedder, &cases, target.as_deref())?;
+        if !args.apply_calibration { return Ok(()); }
+        corpus.knowledge.set_gate(gate);
+    }
 
     // Warm lazily initialized indexes (LanceDB table, legacy vector cache) before timing.
     let mut first_query_ms = BTreeMap::new();
@@ -460,6 +473,108 @@ fn execute(corpus: &mut Corpus, embedder: &mut Embedder, route: Route, case: &Ca
     let total = start.elapsed();
     let hits = result.hits.into_iter().map(|hit| Hit { source_id: hit.source_id, kind: hit.kind, section: hit.location.section, start: hit.location.start, excerpt: hit.excerpt }).collect();
     Ok(Outcome { hits, total, embedding, policy: result.policy, degraded_reason: result.degraded_reason })
+}
+
+/// Grid steps of the calibrated values: each is the smallest grid value above every
+/// calibration negative, so the result is reproducible from the fixtures alone.
+const SIMILARITY_STEP: f64 = 0.001;
+const COVERAGE_STEP: f64 = 0.01;
+
+fn above(value: f64, step: f64) -> f64 { (((value / step + 1e-9).floor() + 1.0) * step * 1e6).round() / 1e6 }
+
+/// Derives `Gate` from the calibration split:
+/// 1. the semantic threshold of each passage kind and query script lies just above the most
+///    similar passage of that kind for any negative query of that script;
+/// 2. the coverage floor lies just above the best-covered full-text candidate of any
+///    negative query that has no semantic support under those thresholds.
+///
+/// Positives are then checked: a positive is admitted when a passage matching one of its
+/// expectations passes either rule. The rules before this gate (one threshold per script,
+/// every full-text candidate admitted) are reported alongside.
+fn calibrate(corpus: &mut Corpus, embedder: &mut Embedder, cases: &[Case], output: Option<&Path>) -> Result<Gate> {
+    let mut rows: Vec<(&Case, bool, Vec<CandidateSignal>)> = Vec::new();
+    for case in cases.iter().filter(|case| case.split == "calibration") {
+        let request = RetrieveRequest { query: case.query.clone(), filter: case.filter.clone(), kind: None, limit: 10, keyword: false, exact: false };
+        let (vector, _) = embedder.query_prefix(case.query.trim())?;
+        let signals = corpus.knowledge.candidate_signals(&request, &vector, 1000)?;
+        rows.push((case, embedding::latin(&case.query), signals));
+    }
+    let script = |latin: bool| if latin { "latin" } else { "other" };
+    // Semantic thresholds: one per passage kind, query script and passage script.
+    let mut similarity_worst: BTreeMap<(String, bool, bool), (f64, String)> = BTreeMap::new();
+    for (case, latin, signals) in rows.iter().filter(|(case, _, _)| case.targets.is_empty()) {
+        for signal in signals {
+            let Some(similarity) = signal.similarity else { continue; };
+            let worst = similarity_worst.entry((signal.kind.clone(), *latin, embedding::latin(&signal.text))).or_insert((f64::MIN, String::new()));
+            if similarity > worst.0 { *worst = (similarity, case.id.clone()); }
+        }
+    }
+    let threshold = |kind: &str, query: bool, passage: bool| similarity_worst.get(&(kind.to_owned(), query, passage)).map_or(1.0, |(value, _)| above(*value, SIMILARITY_STEP));
+    let table = |kind: &str| [[threshold(kind, false, false), threshold(kind, false, true)], [threshold(kind, true, false), threshold(kind, true, true)]];
+    let mut gate = Gate { coverage: 0.0, document: table("document"), experience: table("experience") };
+    let supported = |gate: &Gate, signal: &CandidateSignal, latin: bool| signal.similarity.is_some_and(|similarity| similarity >= gate.similarity(&signal.kind, latin, embedding::latin(&signal.text)));
+    // Coverage: above every negative's full-text candidate without semantic support or anchors.
+    let mut coverage_worst = (0.0_f64, String::new());
+    for (case, latin, signals) in rows.iter().filter(|(case, _, _)| case.targets.is_empty()) {
+        for signal in signals {
+            let Some((_, coverage)) = signal.lexical else { continue; };
+            if signal.anchored || supported(&gate, signal, *latin) { continue; }
+            if coverage > coverage_worst.0 { coverage_worst = (coverage, case.id.clone()); }
+        }
+    }
+    gate.coverage = if coverage_worst.1.is_empty() { 0.0 } else { above(coverage_worst.0, COVERAGE_STEP) };
+    // The rules before this gate: one threshold per query script, every full-text candidate admitted.
+    let before = Gate { coverage: 0.0, document: [[embedding::THRESHOLD; 2], [embedding::ASCII_THRESHOLD; 2]], experience: [[embedding::THRESHOLD; 2], [embedding::ASCII_THRESHOLD; 2]] };
+    let admits = |gate: &Gate, signal: &CandidateSignal, latin: bool| supported(gate, signal, latin)
+        || signal.lexical.is_some_and(|(_, coverage)| signal.anchored || coverage >= gate.coverage);
+    let mut details = Vec::new();
+    let (mut lost, mut negatives_open) = (Vec::new(), Vec::new());
+    for (case, latin, signals) in &rows {
+        let hit = |signal: &CandidateSignal| Hit { source_id: signal.source_id.clone(), kind: signal.kind.clone(), section: signal.section.clone(), start: signal.start, excerpt: signal.text.clone() };
+        let matching: Vec<&CandidateSignal> = signals.iter().filter(|signal| case.targets.iter().any(|target| target.matches(&hit(signal)))).collect();
+        let mut by_similarity: Vec<&CandidateSignal> = signals.iter().filter(|signal| signal.similarity.is_some()).collect();
+        by_similarity.sort_by(|a, b| b.similarity.unwrap_or(0.0).total_cmp(&a.similarity.unwrap_or(0.0)));
+        let best = |kind: Option<&str>, targets: bool| -> Value {
+            let pool: Vec<&&CandidateSignal> = if targets { matching.iter().collect() } else { by_similarity.iter().filter(|signal| !matching.iter().any(|m| m.chunk_id == signal.chunk_id)).collect() };
+            pool.iter().filter(|signal| kind.is_none_or(|kind| signal.kind == kind)).filter_map(|signal| signal.similarity).fold(None, |best: Option<f64>, value| Some(best.map_or(value, |best| best.max(value))))
+                .map_or(Value::Null, |value| json!(round(value)))
+        };
+        let identifiers: Vec<String> = zhishu::lexical::identifiers(&case.query).into_iter().map(|identifier| identifier.literal).collect();
+        let target_rank = by_similarity.iter().position(|signal| matching.iter().any(|m| m.chunk_id == signal.chunk_id)).map(|rank| rank + 1);
+        let target_coverage = matching.iter().filter_map(|signal| signal.lexical.map(|(_, coverage)| coverage)).fold(None, |best: Option<f64>, value| Some(best.map_or(value, |best| best.max(value))));
+        let admitted_before = signals.iter().filter(|signal| admits(&before, signal, *latin)).count();
+        let admitted_after = signals.iter().filter(|signal| admits(&gate, signal, *latin)).count();
+        if case.targets.is_empty() {
+            if admitted_after > 0 { negatives_open.push(case.id.clone()); }
+        } else if !matching.iter().any(|signal| admits(&gate, signal, *latin)) {
+            lost.push(json!({"id":case.id,"query":case.query,"admitted_before":matching.iter().any(|signal| admits(&before, signal, *latin)),"target_best_similarity":best(None, true),"target_best_coverage":target_coverage.map(round)}));
+        }
+        details.push(json!({"id":case.id,"query":case.query,"script":script(*latin),"categories":case.categories,"negative":case.targets.is_empty(),
+            "target_best_similarity":best(None, true),"target_similarity_rank":target_rank,"target_best_coverage":target_coverage.map(round),
+            "other_best_similarity":{"document":best(Some("document"), false),"experience":best(Some("experience"), false)},
+            "admitted_passages":{"before":admitted_before,"after":admitted_after},
+            "units":corpus.knowledge.db.unit_frequencies(&case.query)?,"identifiers":identifiers,
+            // Raw signals of the full-text candidates and of passages with similarity >= 0.7.
+            "signals":signals.iter().filter(|signal| signal.lexical.is_some() || signal.similarity.is_some_and(|value| value >= 0.7)).map(|signal| json!({
+                "passage":label(corpus, &hit(signal)),"kind":signal.kind,"script":script(embedding::latin(&signal.text)),"similarity":signal.similarity.map(round),
+                "lexical_position":signal.lexical.map(|(position, _)| position),"coverage":signal.lexical.map(|(_, coverage)| round(coverage)),
+                "target":matching.iter().any(|m| m.chunk_id == signal.chunk_id),"anchored":signal.anchored,
+                "identifiers_contained":!identifiers.is_empty() && identifiers.iter().all(|literal| signal.text.to_ascii_lowercase().contains(literal.as_str()))})).collect::<Vec<_>>()}));
+    }
+    let gate_json = |gate: &Gate| {
+        let table = |values: [[f64; 2]; 2]| json!({"other_query":{"other_passage":values[0][0],"latin_passage":values[0][1]},"latin_query":{"other_passage":values[1][0],"latin_passage":values[1][1]}});
+        json!({"coverage":gate.coverage,"document":table(gate.document),"experience":table(gate.experience)})
+    };
+    let report = json!({
+        "calibrated":gate_json(&gate),"compiled":gate_json(&GATE),"matches_compiled":gate == GATE,
+        "determined_by":{"similarity":similarity_worst.iter().map(|((kind, query, passage), (value, id))| json!({"kind":kind,"query":script(*query),"passage":script(*passage),"negative":id,"similarity":round(*value)})).collect::<Vec<_>>(),
+            "coverage":{"negative":coverage_worst.1,"coverage":round(coverage_worst.0)}},
+        "positives_lost":lost,"negatives_with_admitted_passages":negatives_open,"queries":details,
+    });
+    println!("{}", serde_json::to_string_pretty(&json!({"calibrated":report["calibrated"],"compiled":report["compiled"],"matches_compiled":report["matches_compiled"],
+        "determined_by":report["determined_by"],"positives_lost":report["positives_lost"],"negatives_with_admitted_passages":report["negatives_with_admitted_passages"]}))?);
+    if let Some(path) = output { std::fs::write(path, serde_json::to_vec_pretty(&report)?)?; }
+    Ok(gate)
 }
 
 fn label(corpus: &Corpus, hit: &Hit) -> String {

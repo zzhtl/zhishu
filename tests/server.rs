@@ -304,7 +304,7 @@ fn v2_library_migrates_on_start_and_keyword_retrieve_needs_no_model() {
     let degraded = service.data(json!({"command":"retrieve","request":{"query":"zhishuprobe42"}}));
     assert_eq!(degraded["hits"].as_array().unwrap().len(), 1, "{degraded}");
     assert_eq!(degraded["hits"][0]["source_id"].as_str(), Some(rated.as_str()));
-    assert_eq!(degraded["policy"], "chunk-rrf-v1");
+    assert_eq!(degraded["policy"], "chunk-rrf-v2");
     assert_eq!(degraded["degraded"], true, "{degraded}");
     assert!(degraded["degraded_reason"].as_str().is_some_and(|reason| reason.starts_with("model_unavailable")), "{degraded}");
     // The legacy search keeps its contract: semantic modes report the missing model.

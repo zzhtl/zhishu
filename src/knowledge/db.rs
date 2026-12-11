@@ -191,17 +191,51 @@ impl KnowledgeDb {
         Ok(statement.query_map(params![version, limit as i64], read_chunk)?.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    pub fn lexical(&self, request: &RetrieveRequest, limit: usize) -> Result<Vec<i64>> {
+    /// Full-text candidates in BM25 order with the IDF-weighted share of the query's
+    /// content units each one contains (title and text). In keyword mode every candidate
+    /// contains every word.
+    pub fn lexical(&self, request: &RetrieveRequest, limit: usize) -> Result<Vec<LexicalCandidate>> {
         let analysis = lexical::analyze(&*self.lexicon()?, &request.query);
-        let expression = if request.keyword { analysis.literal_expression() } else { analysis.any_expression() };
+        let (expression, units) = if request.keyword { (analysis.literal_expression(), &analysis.literal_units) } else { (analysis.any_expression(), &analysis.units) };
         if expression.is_empty() { return Ok(Vec::new()); }
-        let mut statement = self.connection.prepare("SELECT c.id FROM kb_fts JOIN kb_chunks c ON c.id=kb_fts.rowid JOIN kb_versions v ON v.id=c.version_id
+        let mut statement = self.connection.prepare("SELECT c.id,kb_fts.title,kb_fts.body FROM kb_fts JOIN kb_chunks c ON c.id=kb_fts.rowid JOIN kb_versions v ON v.id=c.version_id
             WHERE kb_fts MATCH ?1 AND v.state='ready' AND (?2 IS NULL OR v.project=?2) AND (?3 IS NULL OR v.kind=?3)
             AND NOT EXISTS(SELECT 1 FROM json_each(?4) t WHERE t.value NOT IN (SELECT value FROM json_each(v.tags)))
             AND ((v.kind='document' AND EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id))
               OR (v.kind='experience' AND EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)))
             ORDER BY bm25(kb_fts,3.0,1.0),c.id LIMIT ?5")?;
-        Ok(statement.query_map(params![expression, request.filter.project, request.kind, serde_json::to_string(&request.filter.tags)?, limit as i64], |row| row.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?)
+        let rows = statement.query_map(params![expression, request.filter.project, request.kind, serde_json::to_string(&request.filter.tags)?, limit as i64],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        if rows.is_empty() { return Ok(Vec::new()); }
+        let anchors = lexical::identifier_anchors(&request.query);
+        let anchor_units: Vec<&lexical::Unit> = units.iter().filter(|unit| unit.identifier && anchors.contains(&unit.literal)).collect();
+        let weights = self.unit_weights(units)?;
+        let total: f64 = weights.iter().sum();
+        Ok(rows.into_iter().map(|(id, title, body)| {
+            // The separator keeps phrases from spanning the title and the text.
+            let tokens: Vec<&str> = title.split(' ').chain(std::iter::once("\u{1}")).chain(body.split(' ')).collect();
+            let matched: f64 = units.iter().zip(&weights).filter(|(unit, _)| lexical::contains_phrase(&tokens, &unit.tokens)).map(|(_, weight)| weight).sum();
+            let anchored = !anchor_units.is_empty() && anchor_units.iter().all(|unit| lexical::contains_phrase(&tokens, &unit.tokens));
+            LexicalCandidate { id, coverage: if total > 0.0 { matched / total } else { 0.0 }, anchored }
+        }).collect())
+    }
+
+    /// Content units of a query with the number of indexed passages containing each one.
+    #[doc(hidden)]
+    pub fn unit_frequencies(&self, query: &str) -> Result<Vec<(String, i64)>> {
+        let analysis = lexical::analyze(&*self.lexicon()?, query);
+        let mut statement = self.connection.prepare_cached("SELECT count(*) FROM kb_fts WHERE kb_fts MATCH ?1")?;
+        analysis.units.iter().map(|unit| Ok((unit.phrase(), statement.query_row([unit.phrase()], |row| row.get(0))?))).collect()
+    }
+
+    /// BM25 inverse document frequency of each unit over the indexed passages.
+    fn unit_weights(&self, units: &[lexical::Unit]) -> Result<Vec<f64>> {
+        let passages = self.connection.query_row("SELECT chunks FROM kb_stats WHERE id=1", [], |row| row.get::<_, i64>(0)).optional()?.unwrap_or(0).max(1) as f64;
+        let mut statement = self.connection.prepare_cached("SELECT count(*) FROM kb_fts WHERE kb_fts MATCH ?1")?;
+        units.iter().map(|unit| {
+            let frequency = (statement.query_row([unit.phrase()], |row| row.get::<_, i64>(0))? as f64).min(passages);
+            Ok((1.0 + (passages - frequency + 0.5) / (frequency + 0.5)).ln())
+        }).collect()
     }
 
     pub fn evidence(&self, chunk: Chunk, relevance: f64, similarity: Option<f64>) -> Result<Evidence> {
@@ -395,6 +429,11 @@ pub fn unsigned(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64>
 }
 
 const KB_FTS_LEXICON: &str = "kb_fts_lexicon";
+
+/// A full-text candidate passage, the weighted share of query units it contains and
+/// whether it contains every hard identifier of the query.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LexicalCandidate { pub id: i64, pub coverage: f64, pub anchored: bool }
 
 /// Adds the per-chunk index policy columns. Additive and idempotent like the query log
 /// migration; the defaults mark existing rows for a background rebuild. The upgrade

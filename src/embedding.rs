@@ -18,11 +18,15 @@ pub const NON_LATIN_SHARE: f64 = 0.3;
 /// Chooses the semantic gate from the query's script mix, not from whether every byte is
 /// ASCII: one curly apostrophe, full-width question mark or dash must not move an English
 /// question onto the stricter gate calibrated for Chinese text.
-pub fn threshold(query: &str) -> f64 {
-    let normalized = normalize_punctuation(query);
+pub fn threshold(query: &str) -> f64 { if latin(query) { ASCII_THRESHOLD } else { THRESHOLD } }
+
+/// Whether text counts as Latin script for threshold selection: non-Latin units stay
+/// below `NON_LATIN_SHARE`; text without letters is Latin when it is ASCII.
+pub fn latin(text: &str) -> bool {
+    let normalized = normalize_punctuation(text);
     let (latin, other) = script_units(&normalized);
-    if latin + other == 0 { return if normalized.is_ascii() { ASCII_THRESHOLD } else { THRESHOLD }; }
-    if other as f64 / (latin + other) as f64 >= NON_LATIN_SHARE { THRESHOLD } else { ASCII_THRESHOLD }
+    if latin + other == 0 { return normalized.is_ascii(); }
+    (other as f64 / (latin + other) as f64) < NON_LATIN_SHARE
 }
 
 /// Maps full-width ASCII forms, curly quotes, dashes and common CJK punctuation to ASCII.

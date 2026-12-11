@@ -25,6 +25,58 @@ pub struct Knowledge {
     maintenance_backoff: bool,
     pub background_error: Option<String>,
     last_retrieve: RetrieveStats,
+    gate: Gate,
+}
+
+/// Admission rules of `retrieve`. Every value is reproduced from the calibration split of
+/// assets/retrieve-fixtures.json by `examples/evaluate_retrieve --calibrate`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gate {
+    /// Minimum IDF-weighted share of the query's content units that a full-text candidate
+    /// needs when it has neither semantic support nor every hard identifier of the query.
+    pub coverage: f64,
+    /// Semantic thresholds of document passages, indexed by [Latin query][Latin passage].
+    pub document: [[f64; 2]; 2],
+    /// Semantic thresholds of experience passages, indexed like `document`.
+    pub experience: [[f64; 2]; 2],
+}
+
+/// Each value lies just above the highest value any calibration negative reaches (see
+/// docs/architecture.md, ADR-005).
+pub const GATE: Gate = Gate { coverage: 0.64,
+    document: [[0.887, 0.818], [0.783, 0.863]],
+    experience: [[0.904, 0.785], [0.784, 0.791]] };
+
+impl Gate {
+    /// Semantic threshold of a passage kind for a query and passage script. Similarities
+    /// across scripts run lower for related and unrelated text alike, so every pair of
+    /// scripts has its own threshold.
+    pub fn similarity(&self, kind: &str, latin_query: bool, latin_passage: bool) -> f64 {
+        let table = if kind == "experience" { self.experience } else { self.document };
+        table[usize::from(latin_query)][usize::from(latin_passage)]
+    }
+
+    fn lowest(&self, latin_query: bool) -> f64 {
+        let row = usize::from(latin_query);
+        self.document[row].into_iter().chain(self.experience[row]).fold(f64::INFINITY, f64::min)
+    }
+}
+
+/// One candidate passage of a query before any gate or fusion, for calibration.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct CandidateSignal {
+    pub chunk_id: i64,
+    pub source_id: String,
+    pub kind: String,
+    pub section: Option<String>,
+    pub start: usize,
+    pub text: String,
+    /// Position in the BM25 order and IDF-weighted unit coverage; None if not a full-text candidate.
+    pub lexical: Option<(usize, f64)>,
+    /// A full-text candidate containing every hard identifier of the query.
+    pub anchored: bool,
+    pub similarity: Option<f64>,
 }
 
 /// First retry delay after a failed index maintenance; doubles per failure up to the maximum.
@@ -44,7 +96,7 @@ impl Knowledge {
         let index_dirty = db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key='knowledge_index_dirty'", [], |row| db::unsigned(row, 0)).optional()?.unwrap_or(0) as usize;
         let last_maintenance_ms = db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key='knowledge_index_maintained_at'", [], |row| row.get(0)).optional()?.unwrap_or_else(now_ms);
         Ok(Self { db, paths: paths.clone(), vectors: None,
-            parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default() })
+            parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default(), gate: GATE })
     }
 
     fn vectors(&mut self) -> Result<&mut Vectors> {
@@ -61,6 +113,35 @@ impl Knowledge {
     /// Counters from the most recent `retrieve`, for diagnostics and regression tests.
     pub fn last_retrieve_stats(&self) -> RetrieveStats { self.last_retrieve }
 
+    /// Replaces the admission rules; only calibration runs use other rules than `GATE`.
+    #[doc(hidden)]
+    pub fn set_gate(&mut self, gate: Gate) { self.gate = gate; }
+
+    /// Every full-text candidate and the `limit` nearest passages of a query with their raw
+    /// signals, before thresholds, the coverage gate, anchors and fusion.
+    #[doc(hidden)]
+    pub fn candidate_signals(&mut self, request: &RetrieveRequest, vector: &[f32], limit: usize) -> Result<Vec<CandidateSignal>> {
+        request.validate()?;
+        let lexical = self.db.lexical(request, 100)?;
+        let mut similarities: HashMap<i64, f64> = self.vectors()?.search(vector, request, limit)?.into_iter().collect();
+        let missing: Vec<i64> = lexical.iter().map(|candidate| candidate.id).filter(|id| !similarities.contains_key(id)).collect();
+        similarities.extend(self.vectors()?.similarities(vector, request, &missing)?);
+        let mut ids: Vec<i64> = similarities.keys().copied().collect();
+        ids.extend(lexical.iter().map(|candidate| candidate.id));
+        ids.sort_unstable(); ids.dedup();
+        let mut chunks = self.db.chunks(&ids, true)?;
+        let mut signals = Vec::new();
+        for id in ids {
+            let Some((chunk, true)) = chunks.remove(&id) else { continue; };
+            if !request.filter.tags.iter().all(|tag| chunk.tags.contains(tag)) { continue; }
+            signals.push(CandidateSignal { chunk_id: id, source_id: chunk.source_id, kind: chunk.kind, section: chunk.location.section, start: chunk.location.start,
+                text: chunk.text, lexical: lexical.iter().position(|candidate| candidate.id == id).map(|position| (position, lexical[position].coverage)),
+                anchored: lexical.iter().any(|candidate| candidate.id == id && candidate.anchored),
+                similarity: similarities.get(&id).copied() });
+        }
+        Ok(signals)
+    }
+
     /// Full-text and vector candidates fused by RRF. If the vector index cannot be opened or
     /// queried, the full-text results are returned and the response is marked degraded.
     pub fn retrieve(&mut self, request: &RetrieveRequest, vector: Option<&[f32]>) -> Result<Retrieval> {
@@ -68,19 +149,27 @@ impl Knowledge {
         let start = Instant::now();
         self.last_retrieve = RetrieveStats::default();
         let lexical = self.db.lexical(request, 100)?;
-        let mut ranks: HashMap<i64, (f64, Option<f64>)> = HashMap::new();
-        for (index, id) in lexical.iter().enumerate() { ranks.insert(*id, (1.0 / (61 + index) as f64, None)); }
         let mut degraded = None;
+        let mut semantic = Vec::new();
         if let Some(vector) = vector {
-            match self.semantic(request, vector, &lexical) {
-                Ok(semantic) => for (position, (id, similarity)) in semantic.into_iter().enumerate() {
-                    let rank = ranks.entry(id).or_insert((0.0, None));
-                    rank.0 += 1.0 / (61 + position) as f64;
-                    rank.1 = Some(similarity);
-                },
+            match self.semantic(request, vector, &lexical.iter().map(|candidate| candidate.id).collect::<Vec<_>>()) {
+                Ok(found) => semantic = found,
                 Err(Error::Unavailable(reason)) => degraded = Some(format!("vector_index_unavailable: {reason}; results use full-text search only")),
                 Err(error) => return Err(error),
             }
+        }
+        // A full-text candidate without semantic support must contain enough of the query.
+        let supported: HashSet<i64> = semantic.iter().filter(|(_, _, above)| *above).map(|(id, _, _)| *id).collect();
+        let admitted: Vec<i64> = lexical.iter().filter(|candidate| candidate.coverage >= self.gate.coverage || candidate.anchored || supported.contains(&candidate.id))
+            .map(|candidate| candidate.id).collect();
+        let mut ranks: HashMap<i64, (f64, Option<f64>)> = HashMap::new();
+        for (index, id) in admitted.iter().enumerate() { ranks.insert(*id, (1.0 / (61 + index) as f64, None)); }
+        let admitted: HashSet<i64> = admitted.into_iter().collect();
+        let semantic = semantic.into_iter().filter(|(id, _, above)| *above || admitted.contains(id));
+        for (position, (id, similarity, _)) in semantic.enumerate() {
+            let rank = ranks.entry(id).or_insert((0.0, None));
+            rank.0 += 1.0 / (61 + position) as f64;
+            rank.1 = Some(similarity);
         }
         let mut ranked: Vec<_> = ranks.into_iter().collect();
         ranked.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
@@ -111,20 +200,23 @@ impl Knowledge {
             if hits.len() >= request.limit { break; }
         }
         let mut retrieval = Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()? + self.db.rebuild_pending()?,
-            policy: if request.keyword { "chunk-keyword-v1" } else { "chunk-rrf-v1" }.into(), degraded: false, degraded_reason: None };
+            policy: if request.keyword { "chunk-keyword-v1" } else { "chunk-rrf-v2" }.into(), degraded: false, degraded_reason: None };
         if let Some(reason) = degraded { retrieval.degrade(reason); }
         Ok(retrieval)
     }
 
-    /// Vector candidates in similarity order. Lance errors are returned as `Unavailable`.
-    fn semantic(&mut self, request: &RetrieveRequest, vector: &[f32], lexical: &[i64]) -> Result<Vec<(i64, f64)>> {
-        let threshold = crate::embedding::threshold(&request.query);
+    /// Vector candidates in similarity order with whether they reach their kind's threshold;
+    /// below it only full-text candidates are kept. Lance errors are returned as `Unavailable`.
+    fn semantic(&mut self, request: &RetrieveRequest, vector: &[f32], lexical: &[i64]) -> Result<Vec<(i64, f64, bool)>> {
+        let latin = crate::embedding::latin(&request.query);
+        let lowest = self.gate.lowest(latin);
         let lexical: HashSet<i64> = lexical.iter().copied().collect();
         let mut limit = 100;
         loop {
             self.last_retrieve.vector_rounds += 1;
             let found = self.vectors()?.search(vector, request, limit)?;
-            let candidates = self.db.chunks(&found.iter().map(|(id, _)| *id).collect::<Vec<_>>(), false)?;
+            // The passage text decides its script, and with it the threshold.
+            let candidates = self.db.chunks(&found.iter().map(|(id, _)| *id).collect::<Vec<_>>(), true)?;
             self.last_retrieve.chunk_queries += 1;
             let mut semantic = Vec::new();
             let mut below_threshold = false;
@@ -133,11 +225,10 @@ impl Knowledge {
                 if !request.filter.tags.iter().all(|tag| chunk.tags.contains(tag)) { continue; }
                 // Unlike the legacy search, independent relevant passages are not
                 // discarded just because another passage has a higher score.
-                if *similarity < threshold {
-                    below_threshold = true;
-                    if !lexical.contains(id) { continue; }
-                }
-                semantic.push((*id, *similarity));
+                let above = *similarity >= self.gate.similarity(&chunk.kind, latin, crate::embedding::latin(&chunk.text));
+                if *similarity < lowest { below_threshold = true; }
+                if !above && !lexical.contains(id) { continue; }
+                semantic.push((*id, *similarity, above));
                 if semantic.len() >= 100 { break; }
             }
             let exhausted = found.len() < limit || limit >= 3200;
@@ -150,7 +241,7 @@ impl Knowledge {
                 let missing: Vec<i64> = lexical.iter().copied().filter(|id| !seen.contains(id)).collect();
                 let mut rest = self.vectors()?.similarities(vector, request, &missing)?;
                 rest.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                semantic.extend(rest.into_iter().take(100 - semantic.len()));
+                semantic.extend(rest.into_iter().take(100 - semantic.len()).map(|(id, similarity)| (id, similarity, false)));
                 return Ok(semantic);
             }
             // Only filtered passages (stale versions, unmatched tags) left the window short.
@@ -468,7 +559,7 @@ impl Knowledge {
         Ok(serde_json::json!({"documents":count("SELECT documents FROM kb_stats WHERE id=1")?,
             "indexed_chunks":count("SELECT chunks FROM kb_stats WHERE id=1")?,
             "pending":self.db.pending()?,"index_rebuild_pending":self.db.rebuild_pending()?,"failed_jobs":count("SELECT count(*) FROM kb_jobs WHERE state='failed'")?,
-            "background_error":self.background_error.as_ref().or(maintenance_error.as_ref()),"index_dirty_chunks":self.index_dirty,"index_maintenance":maintenance.unwrap_or_else(|| "idle".into()),"retrieval_policy":"chunk-rrf-v1",
+            "background_error":self.background_error.as_ref().or(maintenance_error.as_ref()),"index_dirty_chunks":self.index_dirty,"index_maintenance":maintenance.unwrap_or_else(|| "idle".into()),"retrieval_policy":"chunk-rrf-v2",
             "index_maintenance_error":maintenance_error,"index_maintenance_failures":failures,"index_maintenance_retry_at_ms":retry_at}))
     }
 }

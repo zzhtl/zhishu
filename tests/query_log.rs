@@ -148,7 +148,7 @@ fn degraded_retrievals_are_logged_with_the_reason_from_the_response() {
 
     let page = log(&mut engine, QueryLogRequest::default());
     let [keyword_entry, degraded] = &page.entries[..] else { panic!("expected two entries") };
-    assert_eq!((degraded.mode.as_str(), degraded.policy.as_str(), degraded.hit_count), ("default", "chunk-rrf-v1", 1));
+    assert_eq!((degraded.mode.as_str(), degraded.policy.as_str(), degraded.hit_count), ("default", "chunk-rrf-v2", 1));
     assert_eq!((degraded.degraded, degraded.degraded_reason.as_deref(), degraded.index_stale), (true, Some(reason), false));
     assert_eq!((keyword_entry.mode.as_str(), keyword_entry.degraded, keyword_entry.degraded_reason.as_deref()), ("keyword", false, None));
 }
