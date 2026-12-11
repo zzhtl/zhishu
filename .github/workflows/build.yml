@@ -20,6 +20,9 @@ jobs:
           version: '36.2'
       - run: bun install --cwd web --frozen-lockfile
       - run: bun --bun run --cwd web build
+      - name: Web citation rule (shared cases with src/chat.rs)
+        run: bun test
+        working-directory: web
       - name: Linux native dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libgl1-mesa-dev xvfb
@@ -40,6 +43,8 @@ jobs:
         run: |
           target/release/zhishu --data-dir .local/validation init
           cargo test --locked --test embedding -- --ignored
+          # Web service import and question answering (mock Chat Completions server) with the real model.
+          cargo test --locked --test server -- --ignored
           cargo run --locked --release --example evaluate -- --model-dir .local/validation/model --output .local/retrieval-report.json
           cargo xtask smoke --binary target/release/zhishu --data-dir .local/validation --model-dir .local/validation/model --output .local/cli-smoke.json
           cargo test --locked -p xtask deployment_preserves_data_and_uses_isolated_desktop_locations -- --ignored

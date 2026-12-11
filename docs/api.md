@@ -37,7 +37,9 @@ RPC 请求和响应沿用协议版本 1：
 
 响应为 `status=ok,data=...` 或 `status=error,error={code,message}`。空检索结果属于成功；运行错误不是“没有相关资料”。HTTP 分别使用 400、401、403、404、409、503 和 500 表示参数、认证、访问限制、不存在、修订冲突、暂不可用及内部错误。
 
-请求体解析还可能返回 413（过大）、415（媒体类型不支持）或 422（字段类型不符），同样返回 JSON 错误结构。
+所有 API 错误（包括认证失败、跨来源拒绝、请求体过大、未知路径和方法不匹配）都使用同一结构，带 `protocol_version` 和 `request_id`（无法关联请求时为空字符串）。HTTP 状态与错误码的对应：401 `unauthorized`，403 `forbidden`，404 `not_found`，405 `method_not_allowed`，413 `too_large`，429 `rate_limited`；请求体解析失败（415、422）为 `invalid_input`。
+
+远程 CLI 优先按 HTTP 状态判断：401、403、413、429 分别输出 `unauthorized`、`forbidden`、`too_large`、`rate_limited`，即使反向代理返回的不是上述 JSON 结构；其他状态使用服务端返回的错误码，无法解析时才报 `unavailable`。这些错误的退出码均为 1。
 
 ## 可远程调用的操作
 
@@ -106,6 +108,6 @@ RPC 不接受服务生命周期、任意服务器路径导入、原文件路径�
 
 事件顺序为 `started`（会话/消息 ID）、`sources`（本次提供的证据）、若干 `delta`（文本增量），最后 `done` 或 `error`。无检索结果时没有 `sources`，也不调用问答模型。
 
-终结事件包含 `conversation_id/message_id/answer/citations/state/error`。没有收到终结事件时，不能认为回答完整；重新读取会话判断实际保存状态。状态包括 `generating/complete/failed/cancelled/interrupted`。服务重启后未完成生成标为 `interrupted`，不自动重放外部模型调用。
+终结事件包含 `conversation_id/message_id/answer/citations/state/error`。没有收到终结事件时，不能认为回答完整；重新读取会话判断实际保存状态。状态包括 `generating/complete/failed/cancelled/interrupted`。服务重启后未完成生成标为 `interrupted`，不自动重放外部模型调用。运行中途结束的回答（客户端在回答开始前断开、内部错误等）标为 `failed`，不会一直停留在 `generating`，会话可以继续提问或删除。
 
 模型配置中的 `context_budget_bytes` 控制输入字节预算，`max_output_tokens` 在问答和追问改写中均映射为兼容接口的 `max_completion_tokens`，`timeout_seconds` 控制单次模型请求超时。保存配置时，同源 API 的空密钥保留已有值；更换协议、域名或端口时必须提供新密钥或显式 `clear_api_key=true`，防止把旧密钥发给另一个服务。一次最多两路生成，同一个会话只允许一个正在生成的回答。

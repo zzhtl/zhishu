@@ -1,6 +1,6 @@
 use std::{io::{BufRead, Read}, path::Path, time::Duration};
 use serde_json::Value;
-use crate::{error::{Error, Result}, knowledge::types::{AskRequest, MAX_UPLOAD_BYTES}, protocol::{MAX_MESSAGE_BYTES, Operation, Request, Response}};
+use crate::{error::{ApiError, Error, Result}, knowledge::types::{AskRequest, MAX_UPLOAD_BYTES}, protocol::{MAX_MESSAGE_BYTES, Operation, Outcome, Request, Response}};
 
 pub struct Remote { base: String, token: String, client: reqwest::blocking::Client }
 
@@ -74,7 +74,19 @@ fn read_response(response: reqwest::blocking::Response) -> Result<Response> {
     let mut bytes = Vec::new();
     response.take(MAX_MESSAGE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_MESSAGE_BYTES { return Err(Error::Unavailable("Server response exceeds 8 MiB".into())); }
-    if let Ok(response) = serde_json::from_slice::<Response>(&bytes) { return Ok(response); }
-    let message = serde_json::from_slice::<Value>(&bytes).ok().and_then(|value| value["error"]["message"].as_str().map(str::to_owned));
+    let parsed = serde_json::from_slice::<Response>(&bytes).ok();
+    let message = match parsed.as_ref().map(|response| &response.result) {
+        Some(Outcome::Error { error }) => Some(error.message.clone()),
+        _ => serde_json::from_slice::<Value>(&bytes).ok().and_then(|value| value["error"]["message"].as_str().map(str::to_owned)),
+    };
+    // Authentication and transport limits are reported by status, even from an older
+    // server or a reverse proxy whose error body is not a protocol envelope.
+    let code = match status.as_u16() { 401 => Some("unauthorized"), 403 => Some("forbidden"), 413 => Some("too_large"), 429 => Some("rate_limited"), _ => None };
+    if let Some(code) = code {
+        let message = message.unwrap_or_else(|| format!("Remote server returned HTTP {}", status.as_u16()));
+        let request_id = parsed.map(|response| response.request_id).unwrap_or_default();
+        return Ok(Response::from_result(request_id, Err(Error::Remote(ApiError { code: code.into(), message }))));
+    }
+    if let Some(response) = parsed { return Ok(response); }
     Err(Error::Unavailable(format!("Remote server returned HTTP {}: {}", status.as_u16(), message.as_deref().unwrap_or("Invalid protocol response"))))
 }
