@@ -185,6 +185,8 @@ cargo xtask smoke --binary target/release/zhishu --data-dir .local/validation --
 cargo test -p xtask deployment_preserves_data_and_uses_isolated_desktop_locations -- --ignored
 # 真实模型标注检索评估；--calibrate 只在标定集上选择门槛。
 cargo run --release --example evaluate -- --model-dir .local/validation/model --output .local/retrieval-report.json
+# 统一检索 retrieve（默认与 keyword=true）和旧 search 的标注评测：合成中英文文档 + 经验，在临时目录建库。
+cargo run --release --example evaluate_retrieve -- --model-dir .local/validation/model --output .local/retrieve-report.json
 # 合成规模性能测试：包含查询向量化，不使用查询向量缓存。模板正文 + 独立扰动向量，不冒充真实经验。
 cargo run --release --example benchmark -- --data-dir .local/benchmark --model-dir .local/validation/model --entries 100000 --queries 30 --output .local/benchmark.json
 ```
@@ -192,6 +194,12 @@ cargo run --release --example benchmark -- --data-dir .local/benchmark --model-d
 测试覆盖持久化、索引替换/删除、注入失败后的回滚、修订冲突、评分顺序、过滤与分块去重、关键词漏召回与错误码误匹配、摘要字节边界、缓存对本地及外部写入的可见性、余弦结果与 SQLite 的数值对照、协议边界、并发启动、进程终止后的持久化及空闲退出。真实模型测试与普通存储测试分开，模型缺失时不会伪造语义测试通过。
 
 检索样本在 [assets/retrieval-fixtures.json](assets/retrieval-fixtures.json)，由人工编写的技术经验和标注组成；评估查询与标定查询不同，评估集在调试过程中已被观察过，因此属于回归集，不作为独立泛化能力证明。性能目标为十万向量热查询 P95 ≤500 ms、后台稳定 RSS ≤1.5 GiB、空闲 CPU <1%，实测报告须同时记录硬件、数据构造和运行方式。
+
+统一检索样本在 [assets/retrieve-fixtures.json](assets/retrieve-fixtures.json) 和 [assets/retrieve-fixtures/](assets/retrieve-fixtures/)，全部为合成资料：6 篇中英文 Markdown/TXT 文档（含章节，每篇切成多个片段）和上述 16 条经验。标注写明期望的来源，以及期望的章节（`section`）或必须出现在命中片段里的原文（`anchor`），运行前会先核对标注确实存在于索引位置中；标定集和评测集的查询互不重复。`evaluate_retrieve` 报告 Recall@5/@10、MRR（按期望类型、查询类别、语言分组，另用 `kind=document|experience` 筛选各跑一遍）、无关查询的空结果率、P50/P95 延迟（含查询向量化，不含 IPC）及多轮结果是否一致，并记录硬件、样本规模、策略版本和源码提交。`--fixtures` 换用其他标注文件；`--data-dir` 先复制已有数据目录的 `knowledge.sqlite3` 和 `vectors/` 再评测，不写入原目录，后台进程运行时拒绝执行。此时标注文件只写 `calibration`/`evaluation` 查询，`source` 填真实的来源 ID：
+
+```sh
+cargo run --release --example evaluate_retrieve -- --model-dir .local/validation/model --data-dir ~/.local/share/zhishu --fixtures my-labels.json --output .local/retrieve-real.json
+```
 
 字体使用 Droid Sans Fallback，授权及归属见 `assets/FONT-LICENSE.txt`、`assets/FONT-NOTICE.txt`；模型文件遵循其上游 MIT 授权。
 
@@ -236,3 +244,18 @@ cargo run --release --example benchmark_cli -- --binary target/release/zhishu --
 ```
 
 以上为本机模拟数据验证；未验证生产知识库、并发压力和原生跨平台运行。缓存以额外内存换取热查询速度，首次加载和内容变更后重建索引仍有开销。本机已于 2026-10-22 更新 `/home/qingteng/APP/zhishu`，原有 5 条经验、22 个分块及经验内容保持不变；实际 `qtmcp.zhishu_search` 的旧 `semantic` 调用已验证混合检索命中及不存在标识符返回空结果。部署记录见上述搜索验证报告。
+
+### 检索评测基线（2026-12-10）
+
+环境：Linux x86_64、Intel i5-13400（16 逻辑核，31.1 GiB）、Ubuntu 24.04.1、rustc 1.100.1、release 构建，CPU 推理 2 线程，固定 multilingual-e5-small 模型。被测分支只新增查询日志，检索与排序逻辑同 main `37d6e84`。样本全部为合成：6 篇文档（27,115 字节）+ 16 条经验，统一索引 48 个片段（文档 32、经验 16）；标定集 36 条、评测集 47 条查询，各含 7 条无关查询。延迟为进程内单次调用，含查询向量化，不含 IPC；两个集合的查询各跑 3 轮后合并统计，3 轮结果完全一致。完整数字见 [assets/retrieve-baseline-report.json](assets/retrieve-baseline-report.json)；同一提交上旧 `evaluate` 的门槛与断言不变且全部通过，见 [assets/search-baseline-report.json](assets/search-baseline-report.json)。
+
+| 路径 | 正例（标定/评测） | R@5 | R@10 | MRR | 无关查询返回空 | P50 / P95 |
+|---|---:|---:|---:|---:|---:|---:|
+| `retrieve` 默认 | 29 / 40 | 0.931 / 0.925 | 0.966 / 0.950 | 0.900 / 0.916 | 1/7、4/7 | 14.1 / 19.9 ms |
+| `retrieve` `keyword=true` | 29 / 40 | 0.069 / 0.100 | 0.069 / 0.100 | 0.069 / 0.100 | 7/7、7/7 | 3.5 / 5.7 ms |
+| `search` 混合（仅经验） | 13 / 18 | 0.846 / 0.889 | 0.846 / 0.889 | 0.846 / 0.889 | 5/7、7/7 | 8.1 / 9.9 ms |
+| `search` 关键词（仅经验） | 13 / 18 | 0 / 0 | 0 / 0 | 0 / 0 | 7/7、7/7 | 0.11 / 0.13 ms |
+
+`retrieve` 默认模式评测集按期望类型：只期望文档 22 条 R@10 0.909、MRR 0.886；只期望经验 5 条 R@5 0.8、R@10 1.0、MRR 0.829；同时期望文档和经验 13 条 R@10 1.0、MRR 1.0，两类来源覆盖 0.962。用 `kind` 筛选时，评测集 `document` 35 条 R@10 0.943、MRR 0.905，`experience` 18 条 R@10 1.0、MRR 0.963。
+
+基线暴露的现有问题（本次未修改）：标识符后紧跟句末英文句点的 3 条查询全部返回空（如 `Explain SQLite busy_timeout.`、`Default value of max_connections.`），句末为全角问号或无标点的其他标识符查询都命中；无关查询的空结果率低，英文无关查询全部返回了结果；`keyword=true` 和关键词 `search` 对自然语言问句基本无结果；英文问中文经验时，排序落在英文文档之后（第 7、9 名）。以上只针对合成回归样本，不代表真实知识库的准确率。
