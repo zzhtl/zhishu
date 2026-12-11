@@ -68,3 +68,42 @@ fn legacy_search_keeps_semantic_hits_for_english_queries_with_curly_quotes() {
         assert_eq!(ids(&hits), vec![id.as_str()], "{query}");
     }
 }
+
+#[test]
+fn hybrid_ranks_relevance_before_rating() {
+    let dir = directory();
+    let mut store = Store::open(&dir.path().join("db")).unwrap();
+    // Both contain the exact query word, so both pass the gate independently.
+    let relevant = add(&mut store, "队列", "kafkaconsumer 消费延迟：增加分区并调整拉取批量", None, 0.97);
+    let rated = add(&mut store, "其他", "kafkaconsumer 日志格式说明", Some(100), 0.70);
+    let hits = store.ranked_search(&request("kafkaconsumer", SearchMode::Hybrid), &vector(1.0), 0.88).unwrap();
+    assert_eq!(ids(&hits), vec![relevant.as_str(), rated.as_str()]);
+}
+
+#[test]
+fn low_ratings_rank_after_unrated_entries_of_equal_relevance() {
+    let dir = directory();
+    let mut store = Store::open(&dir.path().join("db")).unwrap();
+    let wrong = add(&mut store, "缓存", "缓存击穿时加互斥锁", Some(0), 0.95);
+    let doubtful = add(&mut store, "缓存", "缓存击穿时加互斥锁", Some(29), 0.95);
+    let unrated = add(&mut store, "缓存", "缓存击穿时加互斥锁", None, 0.95);
+    let verified = add(&mut store, "缓存", "缓存击穿时加互斥锁", Some(30), 0.95);
+    let expected = vec![verified.as_str(), unrated.as_str(), doubtful.as_str(), wrong.as_str()];
+    for mode in [SearchMode::Hybrid, SearchMode::Semantic] {
+        let hits = store.ranked_search(&request("缓存击穿", mode), &vector(1.0), 0.88).unwrap();
+        assert_eq!(ids(&hits), expected, "{mode:?}");
+    }
+    assert_eq!(ids(&store.semantic_search(&request("缓存击穿", SearchMode::Semantic), &vector(1.0), 0.88).unwrap()), expected);
+    assert_eq!(ids(&store.keyword_search(&request("缓存击穿", SearchMode::Keyword)).unwrap()), expected);
+}
+
+#[test]
+fn keyword_mode_ranks_relevance_before_rating() {
+    let dir = directory();
+    let mut store = Store::open(&dir.path().join("db")).unwrap();
+    let relevant = add(&mut store, "zookeeper 会话超时", "zookeeper 会话超时：检查 tickTime 与 zookeeper 心跳", None, 0.1);
+    let padding = "无关背景说明。".repeat(80);
+    let rated = add(&mut store, "运维记录", &format!("{padding} 顺带提到 zookeeper"), Some(100), 0.1);
+    let hits = store.keyword_search(&request("zookeeper", SearchMode::Keyword)).unwrap();
+    assert_eq!(ids(&hits), vec![relevant.as_str(), rated.as_str()]);
+}

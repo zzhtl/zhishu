@@ -179,7 +179,7 @@ fn initial_vec0_format_migrates_without_losing_vectors_or_metadata() {
 }
 
 #[test]
-fn exact_keywords_survive_semantic_threshold_and_sort_by_rating() {
+fn exact_keywords_survive_semantic_threshold_and_rank_by_relevance_before_rating() {
     let dir = directory();
     let mut store = Store::open(&dir.path().join("db")).unwrap();
     let mut ids = Vec::new();
@@ -190,14 +190,15 @@ fn exact_keywords_survive_semantic_threshold_and_sort_by_rating() {
         ids.push(id);
     }
     for mode in [SearchMode::Keyword,SearchMode::Hybrid] {
-        let mut request = query("ERR_CONN_42",mode);
-        request.limit = 1;
+        let request = query("ERR_CONN_42",mode);
         let hits = match mode {
             SearchMode::Keyword => store.keyword_search(&request).unwrap(),
             SearchMode::Hybrid => store.ranked_search(&request,&vector(1.0),0.88).unwrap(),
             SearchMode::Semantic => unreachable!(),
         };
-        assert_eq!(hits[0].experience.id,ids[1],"mode {mode:?}");
+        // The low-similarity exact match survives the threshold. The more relevant entry ranks
+        // first even though its rating is lower: ratings only order one relevance band.
+        assert_eq!(hits.iter().map(|h| &h.experience.id).collect::<Vec<_>>(),vec![&ids[0],&ids[1]],"mode {mode:?}");
     }
 }
 

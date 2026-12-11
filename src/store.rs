@@ -209,19 +209,29 @@ impl Store {
         request.validate()?;
         let expression = keyword_expression(&request.query);
         if expression.is_empty() { return Ok(Vec::new()); }
-        let sql = format!("SELECT {COLUMNS},bm25(experience_fts,3.0,1.0) AS rank FROM experience_fts
-            JOIN experiences e ON e.seq=experience_fts.rowid
-            WHERE experience_fts MATCH ?1 AND {FILTER}
-            ORDER BY e.score IS NULL ASC,e.score DESC,rank ASC,e.created_at_ms DESC,e.id LIMIT ?4");
-        let mut statement = self.connection.prepare_cached(&sql)?;
-        let rows = statement.query_map(params![expression,request.filter.project,serde_json::to_string(&request.filter.tags)?,request.limit as i64], |r| Ok((row_entry(r)?,r.get::<_,f64>(12)?)))?;
+        // Rank every literal match by BM25 before reading full bodies; only the returned
+        // entries are loaded. Ratings order entries only within one relevance band.
+        let tx = self.connection.unchecked_transaction()?;
+        let sql = format!("SELECT e.id,e.score,e.created_at_ms,-bm25(experience_fts,3.0,1.0) FROM experience_fts
+            JOIN experiences e ON e.seq=experience_fts.rowid WHERE experience_fts MATCH ?1 AND {FILTER}");
+        let mut candidates = {
+            let mut statement = self.connection.prepare_cached(&sql)?;
+            let rows = statement.query_map(params![expression,request.filter.project,serde_json::to_string(&request.filter.tags)?],
+                |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<u8>>(1)?,r.get::<_,i64>(2)?,r.get::<_,f64>(3)?)))?;
+            rows.collect::<std::result::Result<Vec<_>,_>>()?
+        };
+        // BM25 has no fixed scale; bands use scores relative to the best match.
+        let best = candidates.iter().map(|c| c.3).fold(0.0,f64::max);
+        let scale = if best > 0.0 { best } else { 1.0 };
+        rank_by_relevance_then_rating(&mut candidates, |c| (c.3/scale,c.1,c.2,c.0.as_str()));
         let mut hits = Vec::new();
-        for row in rows {
-            let (experience, rank) = row?;
+        for (id,_,_,relevance) in candidates.into_iter().take(request.limit) {
+            let experience = self.get(&id)?;
             let (start,end) = keyword_excerpt(&experience.content.body,&request.query);
             hits.push(SearchHit { excerpt: experience.content.body[start..end].to_owned(), excerpt_start: start, excerpt_end: end,
-                experience, mode: SearchMode::Keyword, relevance: -rank, semantic_similarity:None });
+                experience, mode: SearchMode::Keyword, relevance, semantic_similarity:None });
         }
+        tx.commit()?;
         Ok(hits)
     }
 
@@ -308,13 +318,7 @@ impl Store {
         candidates.retain(|c| c.4 || (c.3 >= threshold && (!hybrid || c.3 >= best-crate::embedding::CANDIDATE_WINDOW)));
         // Apply the relevance gate before ratings and LIMIT. Exact keyword matches
         // qualify independently, including identifiers the embedding model does not know.
-        candidates.sort_unstable_by(|a,b| {
-            let band = if hybrid { std::cmp::Ordering::Equal }
-                else { ((b.3/RELEVANCE_BAND) as i64).cmp(&((a.3/RELEVANCE_BAND) as i64)) };
-            band.then_with(|| b.0.score.cmp(&a.0.score))
-                .then_with(|| if hybrid { b.3.total_cmp(&a.3) } else { std::cmp::Ordering::Equal })
-                .then_with(|| b.0.created_at_ms.cmp(&a.0.created_at_ms)).then_with(|| a.0.id.cmp(&b.0.id))
-        });
+        rank_by_relevance_then_rating(&mut candidates, |c| (c.3,c.0.score,c.0.created_at_ms,c.0.id.as_str()));
         let mut hits = Vec::new();
         for (document,chunk,similarity,relevance,exact) in candidates.into_iter().take(request.limit) {
             let experience = self.get(&document.id)?;
@@ -432,6 +436,37 @@ fn keyword_terms(text: &str) -> Vec<String> {
     terms.sort_unstable();
     terms.dedup();
     terms
+}
+
+/// Ratings below this value rank after unrated entries of the same relevance band.
+pub const LOW_SCORE: u8 = 30;
+
+fn rating_tier(score: Option<u8>) -> (u8,u8) {
+    match score { Some(score) if score >= LOW_SCORE => (2,score), None => (1,0), Some(score) => (0,score) }
+}
+
+/// Sorts by relevance first. Entries within RELEVANCE_BAND of the most relevant entry of
+/// their band form one band; only inside a band do ratings order entries, then relevance,
+/// insertion time (newest first) and ID.
+fn rank_by_relevance_then_rating<T>(items: &mut Vec<T>, key: impl Fn(&T) -> (f64,Option<u8>,i64,&str)) {
+    items.sort_by(|a,b| { let (a,b) = (key(a),key(b)); b.0.total_cmp(&a.0).then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(b.3)) });
+    let mut keyed: Vec<(usize,T)> = Vec::with_capacity(items.len());
+    let mut band = 0;
+    let mut leader = f64::INFINITY;
+    for item in items.drain(..) {
+        let relevance = key(&item).0;
+        if relevance < leader - RELEVANCE_BAND {
+            if leader.is_finite() { band += 1; }
+            leader = relevance;
+        }
+        keyed.push((band,item));
+    }
+    keyed.sort_by(|(band_a,a),(band_b,b)| {
+        let (a,b) = (key(a),key(b));
+        band_a.cmp(band_b).then_with(|| rating_tier(b.1).cmp(&rating_tier(a.1))).then_with(|| b.0.total_cmp(&a.0))
+            .then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(b.3))
+    });
+    items.extend(keyed.into_iter().map(|(_,item)| item));
 }
 
 pub(crate) fn keyword_expression(text: &str) -> String {

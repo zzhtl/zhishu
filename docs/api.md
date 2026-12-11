@@ -41,7 +41,7 @@ RPC 请求和响应沿用协议版本 1：
 
 ## 可远程调用的操作
 
-原有 `add/get/update/rate/delete/search/list/status` 保留；`search` 的返回、筛选、评分排序和 `semantic` 兼容语义不变。新操作如下：
+原有 `add/get/update/rate/delete/search/list/status` 保留；`search` 的返回、筛选和 `semantic` 兼容语义不变。`search` 按相关度优先排序，评分只在同一相关度档位内起作用，低于 30 分的结果排在未评分结果之后，规则见 README 的搜索说明。新操作如下：
 
 经验写入先提交权威 SQLite 记录，再同步统一检索索引。若索引同步失败，接口会报错，但正文可能已保存；应先按原 ID 获取最新修订并查看 `index_status`，不要换一个 ID 重复添加。未同步的新修订不会让旧内容冒充当前证据。
 
