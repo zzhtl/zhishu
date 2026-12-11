@@ -42,7 +42,9 @@ pub const BGE_RERANKER_BASE: ModelSpec = ModelSpec {
         ModelFile { path: "special_tokens_map.json", sha256: "d5469a60db23249c7f8945013d78df30b44b6bf686c6bb4740f4223f77b1b535" },
         ModelFile { path: "tokenizer_config.json", sha256: "a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b" },
     ],
-    threshold: None,
+    // `evaluate_retrieve --rerank-calibrate` on the calibration split: the midpoint between the
+    // lowest positive (c14, -3.725) and the highest negative below it (c31, -8.051).
+    threshold: Some(-5.888),
 };
 
 /// jinaai/jina-reranker-v2-base-multilingual (fp32): CC-BY-NC-4.0, evaluated for comparison only.
@@ -111,6 +113,8 @@ pub const RELEASE_IDLE: Duration = Duration::from_secs(300);
 /// A model that failed to load is not retried (and re-hashed) before this delay.
 pub const RETRY_AFTER: Duration = Duration::from_secs(60);
 
+/// Off by default: on two cores the P95 increment of every evaluated model is seconds, far over
+/// the 300 ms budget (see the retrieve evaluation in the README).
 pub const DEFAULT_ENABLED: bool = false;
 pub const DEFAULT_CANDIDATES: usize = 30;
 /// `Knowledge::retrieve` accepts at most 50 results; the candidate window stays within it.
@@ -514,6 +518,7 @@ mod tests {
         assert_eq!(manifest["model"], MODEL.repository);
         assert_eq!(manifest["revision"], MODEL.revision);
         assert_eq!(manifest["license"], MODEL.license);
+        assert_eq!(manifest["relevance_gate_logit"].as_f64().map(|gate| gate as f32), MODEL.threshold);
         let files = manifest["files"].as_object().unwrap();
         assert_eq!(files.len(), MODEL.files.len());
         for file in MODEL.files { assert_eq!(files[file.path], file.sha256, "{}", file.path); }

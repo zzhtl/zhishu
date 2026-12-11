@@ -2,6 +2,8 @@
   "model": "BAAI/bge-reranker-base",
   "revision": "2cfc18c9415c912f9d8155881c133215df768a70",
   "license": "MIT",
+  "relevance_gate_logit": -5.888,
+  "relevance_gate_source": "examples/evaluate_retrieve.rs --rerank-calibrate on the calibration split of assets/retrieve-fixtures.json",
   "source": "https://huggingface.co/BAAI/bge-reranker-base",
   "purpose": "Optional cross-encoder reranking of retrieve results; installed by `zhishu init --rerank-model` or `--offline-rerank-model DIR`",
   "files": {
