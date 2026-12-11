@@ -173,6 +173,97 @@ fn passages_containing_every_identifier_rank_first() {
     assert!(sources(&fixture.retrieve("3.11.0 修复了什么", 5)).is_empty());
 }
 
+/// Puts and indexes an experience with applicability, tags and a score. Its passage is
+/// semantically unrelated to the test query vector, so only full-text matches find it.
+fn rated_experience(fixture: &mut Fixture) -> String {
+    let id = uuid::Uuid::now_v7().to_string();
+    let body = "重启前先排空连接".to_owned();
+    let chunks = vec![EmbeddedChunk { start: 0, end: body.len(), vector: vector(0.1) }];
+    let input = ExperienceInput { title: "滚动发布".into(), body, applicability: "仅适用于 wombat 集群".into(), tags: vec!["GW-1002".into(), "kangaroo".into()],
+        score: Some(80), score_reason: "线上验证".into(), ..Default::default() };
+    fixture.store.put(&id, &input, None, &chunks, embedding::FINGERPRINT).unwrap();
+    fixture.knowledge.refresh_experience(&id, &fixture.store).unwrap();
+    id
+}
+
+/// Publishes a Markdown document through an import job whose passages already have their
+/// embeddings (as a retried job does): a top section and its subsection. Returns the source ID.
+fn markdown_document(fixture: &mut Fixture) -> String {
+    let (job, version, source) = (uuid::Uuid::now_v7().to_string(), uuid::Uuid::now_v7().to_string(), uuid::Uuid::now_v7().to_string());
+    let parts = ["# Wombat 手册\n概述\n", "## 安装\n执行 setup 脚本\n"];
+    let body = parts.concat();
+    let sections = [("Wombat 手册", 0, parts[0].len()), ("安装", parts[0].len(), body.len())];
+    let locations: Vec<Value> = sections.iter().map(|(section, start, end)| serde_json::json!({"page":null,"section":section,"start":start,"end":end})).collect();
+    let connection = &fixture.knowledge.db.connection;
+    connection.execute("INSERT INTO kb_versions(id,source_id,kind,revision,title,project,tags,body,filename,media_type,original_path,locations,created_at_ms,chunk_count,text_bytes)
+        VALUES(?1,?2,'document',1,'handbook','','[]',?3,'handbook.md','text/markdown',?4,?5,0,2,?6)",
+        rusqlite::params![version, source, body, format!("sources/{job}.md"), Value::from(locations.clone()).to_string(), body.len() as i64]).unwrap();
+    for (location, path) in locations.iter().zip([vec!["Wombat 手册"], vec!["Wombat 手册", "安装"]]) {
+        let (start, end) = (location["start"].as_u64().unwrap() as usize, location["end"].as_u64().unwrap() as usize);
+        connection.execute("INSERT INTO kb_chunks(version_id,text,location,vector,section_path) VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![version, &body[start..end], location.to_string(), zhishu::store::vector_bytes(&vector(0.1)), serde_json::to_string(&path).unwrap()]).unwrap();
+    }
+    connection.execute("INSERT INTO kb_jobs(id,source_id,filename,path,options,state,total,version_id,created_at_ms,updated_at_ms) VALUES(?1,?2,'handbook.md',?3,'{}','embedding',2,?4,0,0)",
+        rusqlite::params![job, source, format!("sources/{job}.md"), version]).unwrap();
+    fixture.tick_until(|f| f.knowledge.db.jobs(Some(&job)).unwrap()[0].state == "ready");
+    source
+}
+
+#[test]
+fn applicability_tags_and_heading_paths_are_indexed_and_cited() {
+    let mut fixture = Fixture::new();
+    let id = rated_experience(&mut fixture);
+    // Words only in the applicability or the tags find the passage; a hard identifier may
+    // occur only in the tags.
+    for query in ["wombat 集群", "kangaroo", "GW-1002 怎么办"] { assert_eq!(sources(&fixture.retrieve(query, 5)), vec![id.clone()], "{query}"); }
+    let retrieval = fixture.retrieve("kangaroo", 5);
+    let hit = &retrieval["hits"][0];
+    assert_eq!(hit["applicability"], "仅适用于 wombat 集群");
+    assert_eq!(hit["score_reason"], "线上验证");
+    assert_eq!(hit["updated_at_ms"], fixture.store.get(&id).unwrap().updated_at_ms);
+    assert!(hit["section_path"].is_null(), "{hit}");
+    // The subsection is found through the heading of its parent section.
+    let document = markdown_document(&mut fixture);
+    let retrieval = fixture.retrieve("wombat setup", 5);
+    assert_eq!(sources(&retrieval), vec![document], "{retrieval}");
+    let hit = &retrieval["hits"][0];
+    assert_eq!(hit["section_path"], serde_json::json!(["Wombat 手册", "安装"]));
+    assert!(hit["applicability"].is_null() && hit["score_reason"].is_null() && hit["updated_at_ms"].is_i64(), "{hit}");
+}
+
+#[test]
+fn upgrade_fills_index_fields_and_rebuilds_in_the_background() {
+    let mut fixture = Fixture::new();
+    let id = rated_experience(&mut fixture);
+    markdown_document(&mut fixture);
+    // The database as the previous release left it: no index field columns, full-text rows
+    // of the previous tokenizer policy.
+    fixture.knowledge.db.connection.execute_batch("DROP INDEX kb_chunks_vector_policy; ALTER TABLE kb_chunks DROP COLUMN vector_policy;
+        ALTER TABLE kb_chunks DROP COLUMN section_path; ALTER TABLE kb_versions DROP COLUMN applicability;
+        UPDATE kb_chunks SET fts_policy=2; UPDATE metadata SET value='2' WHERE key='experience_fts_policy';").unwrap();
+    let Fixture { _dir, paths, store, knowledge } = fixture;
+    drop((store, knowledge));
+    let store = Store::open(&paths.database()).unwrap();
+    let mut fixture = Fixture { _dir, knowledge: Knowledge::open(&paths).unwrap(), paths, store };
+    let backups: Vec<String> = std::fs::read_dir(fixture.paths.root.join("backups")).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert!(backups.iter().any(|name| name.starts_with("before-index-v3-")), "{backups:?}");
+    assert_eq!(fixture.sql::<String>("SELECT applicability FROM kb_versions WHERE kind='experience'"), "仅适用于 wombat 集群");
+    assert_eq!(fixture.sql::<String>("SELECT group_concat(section_path,'|') FROM (SELECT section_path FROM kb_chunks WHERE section_path IS NOT NULL ORDER BY id)"),
+        r#"["Wombat 手册"]|["Wombat 手册","安装"]"#);
+    // Every passage waits for its full-text row and embedding; both count as pending.
+    let pending = fixture.knowledge.retrieve(&request("kangaroo", 5), Some(&vector(1.0))).unwrap().indexing_pending;
+    assert!(pending >= 6, "{pending}");
+    assert_eq!(fixture.knowledge.statistics().unwrap()["vector_rebuild_pending"], 3);
+    fixture.tick_until(|f| !f.knowledge.has_background_work().unwrap());
+    assert_eq!(fixture.knowledge.db.rebuild_pending().unwrap(), 0);
+    assert_eq!(sources(&fixture.retrieve("kangaroo", 5)), vec![id]);
+    // Without the model the embeddings wait instead of keeping the daemon busy.
+    let statistics = fixture.knowledge.statistics().unwrap();
+    assert_eq!(statistics["vector_rebuild_pending"], 3, "{statistics}");
+    assert_eq!(statistics["vector_rebuild_waiting_for_model"], true, "{statistics}");
+    assert!(!fixture.knowledge.needs_model().unwrap());
+}
+
 #[test]
 fn unusable_vector_index_degrades_to_full_text_search() {
     let mut fixture = Fixture::new();

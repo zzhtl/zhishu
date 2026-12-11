@@ -17,6 +17,10 @@ pub struct Chunk {
     pub text: String,
     pub location: Location,
     pub vector: Option<Vec<f32>>,
+    /// Experience applicability; empty for documents.
+    pub applicability: String,
+    /// Markdown heading path, outermost first; None for other sources.
+    pub section_path: Option<Vec<String>>,
 }
 
 impl KnowledgeDb {
@@ -94,7 +98,8 @@ impl KnowledgeDb {
         let terms = lexical::terms_since(&self.connection, applied)?;
         let transaction = self.connection.unchecked_transaction()?;
         transaction.execute("UPDATE kb_chunks SET fts_policy=0 WHERE fts_policy!=0 AND id IN (SELECT c.id FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id, json_each(?1) t
-            WHERE instr(c.text,t.value)>0 OR instr(v.title,t.value)>0 OR instr(v.tags,t.value)>0 OR instr(c.location,t.value)>0)", [serde_json::to_string(&terms)?])?;
+            WHERE instr(c.text,t.value)>0 OR instr(v.title,t.value)>0 OR instr(v.tags,t.value)>0 OR instr(c.location,t.value)>0
+              OR instr(v.applicability,t.value)>0 OR instr(coalesce(c.section_path,''),t.value)>0)", [serde_json::to_string(&terms)?])?;
         lexical::set_applied(&transaction, KB_FTS_LEXICON, generation)?;
         transaction.commit()?;
         Ok(true)
@@ -102,15 +107,39 @@ impl KnowledgeDb {
 
     /// Published chunks whose full-text row must be rewritten, oldest first.
     pub fn stale_fts_chunks(&self, limit: usize) -> Result<Vec<Chunk>> {
-        let mut statement = self.connection.prepare("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,c.text,c.location,NULL
+        let mut statement = self.connection.prepare("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,c.text,c.location,NULL,v.applicability,c.section_path
             FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.fts_policy<?1 AND c.indexed=1 AND v.state='ready' ORDER BY c.id LIMIT ?2")?;
         Ok(statement.query_map(params![lexical::TOKENIZER_POLICY, limit as i64], read_chunk)?.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// Writes the analysed full-text row of a chunk and records the tokenizer policy.
+    /// Published chunks whose embedding was computed with an older passage prefix. They are
+    /// still found by their old embedding until the background embeds them again.
+    pub fn vector_rebuild_pending(&self) -> Result<usize> {
+        let count: i64 = self.connection.query_row("SELECT count(*) FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id
+            WHERE c.vector_policy<?1 AND c.indexed=1 AND v.state='ready'", [crate::embedding::VECTOR_POLICY], |row| row.get(0))?;
+        Ok(count as usize)
+    }
+
+    /// Published chunks to embed again with the current passage prefix, oldest first.
+    pub fn stale_vector_chunks(&self, limit: usize) -> Result<Vec<Chunk>> {
+        let mut statement = self.connection.prepare("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,c.text,c.location,c.vector,v.applicability,c.section_path
+            FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.vector_policy<?1 AND c.indexed=1 AND v.state='ready' ORDER BY c.id LIMIT ?2")?;
+        Ok(statement.query_map(params![crate::embedding::VECTOR_POLICY, limit as i64], read_chunk)?.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Writes the analysed full-text row of a chunk and records the tokenizer policy. The
+    /// title field also holds the passage's metadata: the applicability and tags of an
+    /// experience, the heading path of a document section.
     pub fn write_fts(connection: &Connection, lexicon: &Lexicon, chunk: &Chunk) -> Result<()> {
+        let mut fields = vec![chunk.title.as_str()];
+        if chunk.kind == "experience" {
+            fields.push(&chunk.applicability);
+            fields.extend(chunk.tags.iter().map(String::as_str));
+        } else if let Some(path) = &chunk.section_path { fields.extend(path.iter().map(String::as_str)); }
+        // The separator is no token to FTS5 but keeps coverage phrases inside one field.
+        let title = fields.into_iter().map(|field| lexical::index_text(lexicon, field)).filter(|field| !field.is_empty()).collect::<Vec<_>>().join(" \u{1} ");
         connection.execute("INSERT OR REPLACE INTO kb_fts(rowid,title,body) VALUES(?1,?2,?3)",
-            params![chunk.id, lexical::index_text(lexicon, &chunk.title), lexical::index_text(lexicon, &chunk.text)])?;
+            params![chunk.id, title, lexical::index_text(lexicon, &chunk.text)])?;
         connection.execute("UPDATE kb_chunks SET fts_policy=?2 WHERE id=?1", params![chunk.id, lexical::TOKENIZER_POLICY])?;
         Ok(())
     }
@@ -160,34 +189,36 @@ impl KnowledgeDb {
     }
 
     pub fn chunk(&self, id: i64) -> Result<Option<Chunk>> {
-        self.connection.query_row("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,c.text,c.location,c.vector FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.id=?1 AND v.state='ready'", [id], read_chunk).optional().map_err(Error::from)
+        self.connection.query_row("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,c.text,c.location,c.vector,v.applicability,c.section_path FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.id=?1 AND v.state='ready'", [id], read_chunk).optional().map_err(Error::from)
     }
 
     /// Loads published chunks with their current-version status in one query. Embeddings are
     /// not read; chunk text is read only when `text` is set.
     pub fn chunks(&self, ids: &[i64], text: bool) -> Result<std::collections::HashMap<i64, (Chunk, bool)>> {
         if ids.is_empty() { return Ok(Default::default()); }
-        let sql = format!("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,{},c.location,NULL,
+        let sql = format!("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,{},c.location,NULL,v.applicability,c.section_path,
             CASE v.kind WHEN 'experience' THEN EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)
               ELSE EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id) END
             FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.id IN (SELECT value FROM json_each(?1)) AND v.state='ready'",
             if text { "c.text" } else { "''" });
         let mut statement = self.connection.prepare_cached(&sql)?;
-        let rows = statement.query_map([serde_json::to_string(ids)?], |row| Ok((read_chunk(row)?, row.get::<_, bool>(11)?)))?;
+        let rows = statement.query_map([serde_json::to_string(ids)?], |row| Ok((read_chunk(row)?, row.get::<_, bool>(13)?)))?;
         let mut chunks = std::collections::HashMap::with_capacity(ids.len());
         for row in rows { let (chunk, active) = row?; chunks.insert(chunk.id, (chunk, active)); }
         Ok(chunks)
     }
 
-    /// Whether the title or complete text of a source version contains every lowercase ASCII anchor.
+    /// Whether the title, complete text, applicability or tags of a source version contain
+    /// every lowercase ASCII anchor.
     pub fn version_contains(&self, version: &str, anchors: &[String]) -> Result<bool> {
         // SQLite lower() folds ASCII only, matching the anchors' ASCII case folding.
-        Ok(self.connection.query_row("SELECT NOT EXISTS(SELECT 1 FROM json_each(?2) a WHERE instr(lower(v.title),a.value)=0 AND instr(lower(v.body),a.value)=0) FROM kb_versions v WHERE v.id=?1",
+        Ok(self.connection.query_row("SELECT NOT EXISTS(SELECT 1 FROM json_each(?2) a WHERE instr(lower(v.title),a.value)=0 AND instr(lower(v.body),a.value)=0
+            AND instr(lower(v.applicability),a.value)=0 AND instr(lower(v.tags),a.value)=0) FROM kb_versions v WHERE v.id=?1",
             params![version, serde_json::to_string(anchors)?], |row| row.get(0)).optional()?.unwrap_or(false))
     }
 
     pub fn pending_chunks(&self, version: &str, limit: usize) -> Result<Vec<Chunk>> {
-        let mut statement = self.connection.prepare("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,c.text,c.location,c.vector FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.version_id=?1 AND c.indexed=0 ORDER BY c.id LIMIT ?2")?;
+        let mut statement = self.connection.prepare("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,c.text,c.location,c.vector,v.applicability,c.section_path FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.version_id=?1 AND c.indexed=0 ORDER BY c.id LIMIT ?2")?;
         Ok(statement.query_map(params![version, limit as i64], read_chunk)?.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -241,9 +272,14 @@ impl KnowledgeDb {
     }
 
     pub fn evidence(&self, chunk: Chunk, relevance: f64, similarity: Option<f64>) -> Result<Evidence> {
-        let (score, sources) = if chunk.kind == "experience" {
-            self.connection.query_row("SELECT score,sources FROM experiences WHERE id=?1", [&chunk.source_id], |row| Ok((row.get::<_, Option<u8>>(0)?, row.get::<_, String>(1)?))).optional()?.unwrap_or((None, "[]".into()))
-        } else { (None, "[]".into()) };
+        let (score, sources, score_reason, updated_at_ms) = if chunk.kind == "experience" {
+            self.connection.query_row("SELECT score,sources,score_reason,updated_at_ms FROM experiences WHERE id=?1", [&chunk.source_id],
+                |row| Ok((row.get::<_, Option<u8>>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<i64>>(3)?))).optional()?
+                .unwrap_or((None, "[]".into(), String::new(), None))
+        } else {
+            let updated: Option<i64> = self.connection.query_row("SELECT updated_at_ms FROM kb_documents WHERE id=?1", [&chunk.source_id], |row| row.get(0)).optional()?;
+            (None, "[]".into(), String::new(), updated)
+        };
         // Adjacent text is taken only from the same published source version.
         let mut excerpt = chunk.text.clone();
         let mut location = chunk.location.clone();
@@ -256,7 +292,9 @@ impl KnowledgeDb {
         }
         Ok(Evidence { citation: 0, chunk_id: chunk.id, source_id: chunk.source_id, kind: chunk.kind,
             revision: chunk.revision, title: chunk.title, project: chunk.project, tags: chunk.tags, excerpt,
-            location, relevance, semantic_similarity: similarity, score, sources: serde_json::from_str(&sources)? })
+            location, relevance, semantic_similarity: similarity, score, sources: serde_json::from_str(&sources)?,
+            applicability: Some(chunk.applicability).filter(|text| !text.is_empty()), score_reason: Some(score_reason).filter(|text| !text.is_empty()),
+            updated_at_ms, section_path: chunk.section_path.filter(|path| !path.is_empty()) })
     }
 
     pub fn documents(&self, filter: &Filter, offset: usize, limit: usize) -> Result<Vec<Document>> {
@@ -410,13 +448,15 @@ fn read_chunk(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chunk> {
     let tags: String = row.get(7)?;
     let location: String = row.get(9)?;
     let vector: Option<Vec<u8>> = row.get(10)?;
+    let section_path: Option<String> = row.get(12)?;
     if vector.as_ref().is_some_and(|bytes| bytes.len() != crate::model::DIMENSIONS * 4) {
         return Err(rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Blob,
             Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, "Corrupt embedding byte length"))));
     }
     Ok(Chunk { id: row.get(0)?, version: row.get(1)?, source_id: row.get(2)?, kind: row.get(3)?, revision: unsigned(row,4)?,
         title: row.get(5)?, project: row.get(6)?, tags: parse_json(&tags)?, text: row.get(8)?, location: parse_json(&location)?,
-        vector: vector.map(|bytes| bytes.as_chunks::<4>().0.iter().map(|part| f32::from_le_bytes(*part)).collect()) })
+        vector: vector.map(|bytes| bytes.as_chunks::<4>().0.iter().map(|part| f32::from_le_bytes(*part)).collect()),
+        applicability: row.get(11)?, section_path: section_path.map(|path| parse_json(&path)).transpose()? })
 }
 
 fn read_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
@@ -437,19 +477,53 @@ const KB_FTS_LEXICON: &str = "kb_fts_lexicon";
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LexicalCandidate { pub id: i64, pub coverage: f64, pub anchored: bool }
 
-/// Adds the per-chunk index policy columns. Additive and idempotent like the query log
-/// migration; the defaults mark existing rows for a background rebuild. The upgrade
-/// snapshot is taken by the legacy store, which opens the database first.
+/// Adds the per-chunk index policy and metadata columns. Additive and idempotent like the
+/// query log migration; the policy defaults mark existing rows for a background rebuild of
+/// their full-text row and embedding. Applicability and heading paths of existing versions
+/// are filled here, once. The upgrade snapshot is taken by the legacy store, which opens
+/// the database first.
 fn migrate_index_columns(connection: &Connection) -> Result<()> {
-    let mut statement = connection.prepare("SELECT name FROM pragma_table_info('kb_chunks')")?;
-    let columns = statement.query_map([], |row| row.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    let columns = |table: &str| -> Result<Vec<String>> {
+        let mut statement = connection.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
+        Ok(statement.query_map([], |row| row.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?)
+    };
+    let (chunk_columns, version_columns) = (columns("kb_chunks")?, columns("kb_versions")?);
     let transaction = connection.unchecked_transaction()?;
-    for (column, definition) in [("fts_policy", "INTEGER NOT NULL DEFAULT 0")] {
-        if !columns.iter().any(|name| name == column) {
-            transaction.execute_batch(&format!("ALTER TABLE kb_chunks ADD COLUMN {column} {definition}"))?;
+    for (table, existing, column, definition) in [("kb_chunks", &chunk_columns, "fts_policy", "INTEGER NOT NULL DEFAULT 0"),
+        ("kb_chunks", &chunk_columns, "vector_policy", "INTEGER NOT NULL DEFAULT 1"), ("kb_chunks", &chunk_columns, "section_path", "TEXT"),
+        ("kb_versions", &version_columns, "applicability", "TEXT NOT NULL DEFAULT ''")] {
+        if !existing.iter().any(|name| name == column) {
+            transaction.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))?;
         }
     }
-    transaction.execute_batch("CREATE INDEX IF NOT EXISTS kb_chunks_fts_policy ON kb_chunks(fts_policy);")?;
+    transaction.execute_batch("CREATE INDEX IF NOT EXISTS kb_chunks_fts_policy ON kb_chunks(fts_policy);
+        CREATE INDEX IF NOT EXISTS kb_chunks_vector_policy ON kb_chunks(vector_policy);")?;
+    if !version_columns.iter().any(|name| name == "applicability") {
+        // Versions of earlier revisions are never published again; only current ones matter.
+        transaction.execute("UPDATE kb_versions SET applicability=coalesce((SELECT e.applicability FROM experiences e
+            WHERE e.id=kb_versions.source_id AND e.revision=kb_versions.revision),'') WHERE kind='experience'", [])?;
+    }
+    if !chunk_columns.iter().any(|name| name == "section_path") {
+        let versions: Vec<String> = {
+            let mut statement = transaction.prepare("SELECT id FROM kb_versions WHERE kind='document' AND media_type='text/markdown' AND state!='obsolete'")?;
+            statement.query_map([], |row| row.get(0))?.collect::<std::result::Result<_, _>>()?
+        };
+        for version in versions {
+            let (body, locations): (String, String) = transaction.query_row("SELECT body,locations FROM kb_versions WHERE id=?1", [&version], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let locations: Vec<Location> = serde_json::from_str(&locations)?;
+            let paths = super::ingest::section_paths(&body, &locations);
+            let chunks: Vec<(i64, String)> = {
+                let mut statement = transaction.prepare("SELECT id,location FROM kb_chunks WHERE version_id=?1")?;
+                statement.query_map([&version], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<std::result::Result<_, _>>()?
+            };
+            for (id, location) in chunks {
+                let location: Location = serde_json::from_str(&location)?;
+                let index = locations.partition_point(|section| section.start <= location.start).saturating_sub(1);
+                let path = paths.get(index).cloned().unwrap_or_default();
+                transaction.execute("UPDATE kb_chunks SET section_path=?2 WHERE id=?1", params![id, serde_json::to_string(&path)?])?;
+            }
+        }
+    }
     transaction.commit()?;
     Ok(())
 }

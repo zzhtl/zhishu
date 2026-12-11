@@ -26,6 +26,9 @@ pub struct Knowledge {
     pub background_error: Option<String>,
     last_retrieve: RetrieveStats,
     gate: Gate,
+    /// Embeddings wait for the next prefix policy but the last background step ran without
+    /// the model; the rebuild then does not keep the daemon busy.
+    vector_waiting: bool,
 }
 
 /// Admission rules of `retrieve`. Every value is reproduced from the calibration split of
@@ -96,7 +99,7 @@ impl Knowledge {
         let index_dirty = db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key='knowledge_index_dirty'", [], |row| db::unsigned(row, 0)).optional()?.unwrap_or(0) as usize;
         let last_maintenance_ms = db.connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key='knowledge_index_maintained_at'", [], |row| row.get(0)).optional()?.unwrap_or_else(now_ms);
         Ok(Self { db, paths: paths.clone(), vectors: None,
-            parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default(), gate: GATE })
+            parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default(), gate: GATE, vector_waiting: false })
     }
 
     fn vectors(&mut self) -> Result<&mut Vectors> {
@@ -214,7 +217,7 @@ impl Knowledge {
             hits.push(evidence);
             if hits.len() >= request.limit { break; }
         }
-        let mut retrieval = Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()? + self.db.rebuild_pending()?,
+        let mut retrieval = Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()? + self.db.rebuild_pending()? + self.db.vector_rebuild_pending()?,
             policy: if request.keyword { "chunk-keyword-v2" } else { "chunk-rrf-v2" }.into(), degraded: false, degraded_reason: None };
         if let Some(reason) = degraded { retrieval.degrade(reason); }
         Ok(retrieval)
@@ -297,7 +300,7 @@ impl Knowledge {
         }
         let version = uuid::Uuid::now_v7().to_string();
         let transaction = self.db.connection.transaction()?;
-        transaction.execute("INSERT INTO kb_versions(id,source_id,kind,revision,title,project,tags,body,created_at_ms) VALUES(?1,?2,'experience',?3,?4,?5,?6,?7,?8)", params![version, entry.id, entry.revision as i64, entry.content.title, entry.content.project, serde_json::to_string(&entry.content.tags)?, entry.content.body, now_ms()])?;
+        transaction.execute("INSERT INTO kb_versions(id,source_id,kind,revision,title,project,tags,body,applicability,created_at_ms) VALUES(?1,?2,'experience',?3,?4,?5,?6,?7,?8,?9)", params![version, entry.id, entry.revision as i64, entry.content.title, entry.content.project, serde_json::to_string(&entry.content.tags)?, entry.content.body, entry.content.applicability, now_ms()])?;
         {
             let mut statement = transaction.prepare("SELECT c.start_byte,c.end_byte,v.embedding FROM chunks c JOIN vec_chunks v ON v.rowid=c.id WHERE c.entry_id=?1 ORDER BY c.id")?;
             let rows = statement.query_map([&entry.id], |row| Ok((db::unsigned(row,0)? as usize,db::unsigned(row,1)? as usize,row.get::<_, Vec<u8>>(2)?)))?;
@@ -344,8 +347,11 @@ impl Knowledge {
         Ok(())
     }
 
+    /// Whether background work needs the embedding model. Embeddings of an older prefix
+    /// policy ask for it only when the model is installed; otherwise they wait.
     pub fn needs_model(&self) -> Result<bool> {
-        Ok(self.db.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_jobs WHERE state IN ('queued','parsing','embedding'))", [], |row| row.get(0))?)
+        Ok(self.db.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_jobs WHERE state IN ('queued','parsing','embedding'))", [], |row| row.get(0))?
+            || (self.db.vector_rebuild_pending()? > 0 && crate::embedding::model_present(&self.paths.model())))
     }
 
     pub fn background_due(&self) -> bool { Instant::now() >= self.next_background }
@@ -355,7 +361,8 @@ impl Knowledge {
     fn maintenance_due(&self) -> bool { self.index_dirty > 0 && !self.maintenance_backoff }
 
     pub fn has_background_work(&self) -> Result<bool> {
-        if self.maintenance_due() || self.db.pending()? > 0 || self.db.rebuild_pending()? > 0 { return Ok(true); }
+        if self.maintenance_due() || self.db.pending()? > 0 || self.db.rebuild_pending()? > 0
+            || (!self.vector_waiting && self.db.vector_rebuild_pending()? > 0) { return Ok(true); }
         Ok(self.db.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_versions WHERE state='obsolete') OR EXISTS(SELECT 1 FROM kb_jobs WHERE state='cancelled' AND path!='')
             OR EXISTS(SELECT 1 FROM kb_versions v JOIN kb_chunks c ON c.version_id=v.id WHERE v.state='failed' AND c.indexed=1)", [], |row| row.get(0))?)
     }
@@ -452,6 +459,7 @@ impl Knowledge {
             return Ok(());
         }
         if self.rebuild_text_index()? { return Ok(()); }
+        if self.rebuild_vectors(model)? { return Ok(()); }
         self.cleanup()?;
         if self.index_dirty > 0 && maintenance.as_deref() != Some("failed") { self.set_maintenance("queued")?; }
         Ok(())
@@ -470,17 +478,50 @@ impl Knowledge {
         Ok(true)
     }
 
+    /// Embeds again one batch of published chunks whose embedding has an older passage
+    /// prefix, and replaces their vector-index rows. Chunks whose prefix did not change keep
+    /// their embedding. Returns whether there was work; without the model the work waits.
+    fn rebuild_vectors(&mut self, model: Option<&mut Embedder>) -> Result<bool> {
+        let mut chunks = self.db.stale_vector_chunks(4)?;
+        if chunks.is_empty() { self.vector_waiting = false; return Ok(false); }
+        let Some(model) = model else { self.vector_waiting = true; return Ok(false); };
+        self.vector_waiting = false;
+        let mut inputs = Vec::new();
+        let mut changed = Vec::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let (input, differs) = passage_input(model, chunk)?;
+            if differs || chunk.vector.is_none() { inputs.push(input); changed.push(index); }
+        }
+        let vectors = if inputs.is_empty() { Vec::new() } else { model.passages(inputs)? };
+        let mut rows = Vec::with_capacity(changed.len());
+        for (index, vector) in changed.into_iter().zip(vectors) {
+            let chunk = &mut chunks[index];
+            rows.push(VectorRow { id: chunk.id, source_id: chunk.source_id.clone(), kind: chunk.kind.clone(), project: chunk.project.clone(), tags: chunk.tags.clone(), vector: vector.clone() });
+            chunk.vector = Some(vector);
+        }
+        if !rows.is_empty() { self.vectors()?.upsert(&rows)?; }
+        let transaction = self.db.connection.transaction()?;
+        for chunk in &chunks {
+            let vector = chunk.vector.as_ref().ok_or_else(|| Error::Internal("Chunk embedding is missing".into()))?;
+            transaction.execute("UPDATE kb_chunks SET vector=?2,vector_policy=?3 WHERE id=?1", params![chunk.id, crate::store::vector_bytes(vector), crate::embedding::VECTOR_POLICY])?;
+        }
+        transaction.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_dirty',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [(self.index_dirty + rows.len()).to_string()])?;
+        transaction.commit()?;
+        self.index_dirty += rows.len();
+        Ok(true)
+    }
+
     fn advance_job(&mut self, job: &str, version: &str, model: Option<&mut Embedder>) -> Result<()> {
         let mut chunks = self.db.pending_chunks(version, 4)?;
         if chunks.is_empty() { ingest::publish(&mut self.db, job, version)?; return Ok(()); }
         let missing: Vec<_> = chunks.iter().enumerate().filter(|(_, chunk)| chunk.vector.is_none()).map(|(index, _)| index).collect();
         if !missing.is_empty() {
             let model = model.ok_or_else(|| Error::ModelUnavailable("Local embedding model unavailable".into()))?;
-            let texts: Vec<_> = missing.iter().map(|index| chunks[*index].text.as_str()).collect();
-            let vectors = model.passages(&chunks[0].title, &texts)?;
+            let inputs = missing.iter().map(|index| Ok(passage_input(model, &chunks[*index])?.0)).collect::<Result<Vec<_>>>()?;
+            let vectors = model.passages(inputs)?;
             let transaction = self.db.connection.transaction()?;
             for (index, vector) in missing.into_iter().zip(vectors) {
-                transaction.execute("UPDATE kb_chunks SET vector=?2 WHERE id=?1", params![chunks[index].id, crate::store::vector_bytes(&vector)])?;
+                transaction.execute("UPDATE kb_chunks SET vector=?2,vector_policy=?3 WHERE id=?1", params![chunks[index].id, crate::store::vector_bytes(&vector), crate::embedding::VECTOR_POLICY])?;
                 chunks[index].vector = Some(vector);
             }
             transaction.commit()?;
@@ -573,8 +614,17 @@ impl Knowledge {
         let failures = self.metadata_integer("knowledge_index_failures")?.unwrap_or(0);
         Ok(serde_json::json!({"documents":count("SELECT documents FROM kb_stats WHERE id=1")?,
             "indexed_chunks":count("SELECT chunks FROM kb_stats WHERE id=1")?,
-            "pending":self.db.pending()?,"index_rebuild_pending":self.db.rebuild_pending()?,"failed_jobs":count("SELECT count(*) FROM kb_jobs WHERE state='failed'")?,
+            "pending":self.db.pending()?,"index_rebuild_pending":self.db.rebuild_pending()?,
+            "vector_rebuild_pending":self.db.vector_rebuild_pending()?,"vector_rebuild_waiting_for_model":self.vector_waiting,"failed_jobs":count("SELECT count(*) FROM kb_jobs WHERE state='failed'")?,
             "background_error":self.background_error.as_ref().or(maintenance_error.as_ref()),"index_dirty_chunks":self.index_dirty,"index_maintenance":maintenance.unwrap_or_else(|| "idle".into()),"retrieval_policy":"chunk-rrf-v2",
             "index_maintenance_error":maintenance_error,"index_maintenance_failures":failures,"index_maintenance_retry_at_ms":retry_at}))
     }
+}
+
+/// Model input of a chunk with the current passage prefix, and whether that prefix differs
+/// from the one before `VECTOR_POLICY` 2.
+fn passage_input(model: &Embedder, chunk: &db::Chunk) -> Result<(String, bool)> {
+    let context = if chunk.kind == "experience" { crate::embedding::PassageContext::Experience { applicability: &chunk.applicability, tags: &chunk.tags } }
+        else { crate::embedding::PassageContext::Document { path: chunk.section_path.as_deref().unwrap_or_default(), page: chunk.location.page } };
+    model.passage_input(&chunk.title, &context, &chunk.text)
 }

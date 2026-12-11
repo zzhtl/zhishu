@@ -11,6 +11,9 @@ pub const ASCII_THRESHOLD: f64 = 0.747;
 pub const LEXICAL_BONUS: f64 = 0.05;
 pub const CANDIDATE_WINDOW: f64 = 0.01;
 pub const RETRIEVAL_POLICY: &str = "e5-hybrid-exact-v3";
+/// Passage prefix of the unified index: 1 embedded the title (documents) or the title and
+/// applicability (experiences); 2 adds the heading path or page and the experience tags.
+pub const VECTOR_POLICY: i64 = 2;
 
 /// Share of non-Latin text units at or above which the stricter threshold applies.
 pub const NON_LATIN_SHARE: f64 = 0.3;
@@ -256,17 +259,54 @@ impl Embedder {
         Ok(ranges)
     }
 
+    /// Embeds unified-index passages with their title and context (see `passage_input`).
     #[cfg(feature = "server")]
-    pub fn passages(&mut self, title: &str, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        let prefix = self.passage_prefix(title)?;
-        let inputs: Vec<_> = texts.iter().map(|text| format!("{prefix}{text}")).collect();
+    pub fn passages(&mut self, inputs: Vec<String>) -> Result<Vec<Vec<f32>>> {
+        let count = inputs.len();
         for input in &inputs {
             if self.token_count(input)? > 512 { return Err(Error::Invalid("Document chunk exceeds model token window".into())); }
         }
         let vectors = self.model.embed(inputs, Some(4)).map_err(|error| Error::Internal(error.to_string()))?;
-        if vectors.len() != texts.len() { return Err(Error::Internal("Model returned an incorrect chunk count".into())); }
+        if vectors.len() != count { return Err(Error::Internal("Model returned an incorrect chunk count".into())); }
         for vector in &vectors { validate_vector(vector)?; }
         Ok(vectors)
+    }
+
+    /// Model input of a unified-index passage, and whether its prefix differs from the
+    /// policy 1 prefix (which embedded no context). A document passage gets its title (at
+    /// most 128 tokens) and its heading path (at most 64 tokens, outer headings dropped
+    /// first) or PDF page; an experience passage gets its title and applicability as the
+    /// legacy store embeds them, then its tags within the 192-token prefix limit. Context
+    /// is shortened until the input fits the model window; the passage text never is.
+    #[cfg(feature = "server")]
+    pub fn passage_input(&self, title: &str, context: &PassageContext<'_>, text: &str) -> Result<(String, bool)> {
+        let (base, mut parts, separator, budget) = match context {
+            PassageContext::Document { path, page } => {
+                let parts: Vec<String> = if path.is_empty() { page.map(|page| vec![format!("page {page}")]).unwrap_or_default() } else { path.to_vec() };
+                (self.passage_prefix(title)?, parts, " > ", 64)
+            }
+            PassageContext::Experience { applicability, tags } => {
+                let base = format!("passage: {title}\n{applicability}\n");
+                let budget = 64.min(192_usize.saturating_sub(self.token_count(&base)?));
+                (base, tags.to_vec(), ", ", budget)
+            }
+        };
+        let document = matches!(context, PassageContext::Document { .. });
+        loop {
+            let line = parts.join(separator);
+            if line.is_empty() { return Ok((format!("{base}{text}"), false)); }
+            let input = format!("{base}{line}\n{text}");
+            // Two of the counted tokens are the special tokens around the line.
+            if self.token_count(&line)? <= budget + 2 && self.token_count(&input)? <= 512 { return Ok((input, true)); }
+            if parts.len() > 1 {
+                // Paths keep their innermost headings, tags their first ones.
+                if document { parts.remove(0); } else { parts.pop(); }
+            } else if let Some(last) = parts.last_mut() {
+                let keep = last.chars().count().saturating_sub(8);
+                *last = last.chars().take(keep).collect();
+                if last.is_empty() { parts.clear(); }
+            }
+        }
     }
 
     #[cfg(feature = "server")]
@@ -276,6 +316,14 @@ impl Embedder {
         while self.token_count(&format!("passage: {title}\n"))? > 128 { title.pop(); }
         Ok(format!("passage: {title}\n"))
     }
+}
+
+/// Context embedded between a unified-index passage's title and its text.
+#[cfg(feature = "server")]
+pub enum PassageContext<'a> {
+    /// Markdown heading path (outermost first), or the page of a PDF passage.
+    Document { path: &'a [String], page: Option<u32> },
+    Experience { applicability: &'a str, tags: &'a [String] },
 }
 
 pub fn offline_path(path: Option<PathBuf>) -> Result<Option<PathBuf>> {

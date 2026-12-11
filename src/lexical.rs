@@ -11,8 +11,10 @@ use std::{borrow::Cow, collections::HashSet, sync::{LazyLock, atomic::{AtomicBoo
 use rusqlite::{Connection, OptionalExtension, params};
 use crate::error::Result;
 
-/// Version of the analysis. Full-text rows record the policy they were written with.
-pub const TOKENIZER_POLICY: i64 = 2;
+/// Version of the analysis and of the indexed fields. Full-text rows record the policy
+/// they were written with. 3 adds the applicability and tags of experiences and the
+/// heading path of document sections to the unified index's title field.
+pub const TOKENIZER_POLICY: i64 = 3;
 
 static JIEBA: LazyLock<jieba_rs::Jieba> = LazyLock::new(jieba_rs::Jieba::new);
 static STEMMING: AtomicBool = AtomicBool::new(true);
