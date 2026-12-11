@@ -126,6 +126,15 @@ pub struct Evidence {
     pub semantic_similarity: Option<f64>,
     pub score: Option<u8>,
     pub sources: Vec<String>,
+    /// Passages of other sources with the same content that were left out of the results in
+    /// favour of this higher-ranked hit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub duplicates: Vec<DuplicateRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateRef {
+    pub source_id: String,
+    pub chunk_id: i64,
 }
 
 /// `vector_index` in `index_status`. Build parameters are null until the IVF index exists.

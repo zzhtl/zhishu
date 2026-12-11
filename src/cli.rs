@@ -220,7 +220,7 @@ pub fn schema() -> serde_json::Value {
         value["knowledge"] = serde_json::json!({
             "recommended_search":"retrieve queries documents and experiences by relevance; search remains the legacy experience-only contract",
             "retrieve":{"query":"required nonempty string <=16384 UTF-8 bytes; semantic queries must fit the embedding token window", "limit":"1..50, default 10", "kind":"document, experience, or omitted", "filters":"exact project and all requested tags", "keyword":"literal full-text retrieval without a model", "exact":"bypass ANN for a retrieval comparison"},
-            "evidence":"source_id, kind, revision, title, excerpt, location (UTF-8 offsets, optional page/section); relevance is not correctness",
+            "evidence":"source_id, kind, revision, title, excerpt, location (UTF-8 offsets, optional page/section); duplicates lists other sources with the same content; relevance is not correctness",
             "import":"md/markdown/txt/pdf, <=50 MiB file and <=20 MiB extracted text; returns a durable job; wait for state=ready",
             "document":"read bounded body windows using next_offset; get remains the full experience reader",
             "ask":"requires --server and an access token; final JSON contains answer, citations and conversation_id",

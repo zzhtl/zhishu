@@ -1,4 +1,5 @@
 pub mod db;
+pub mod dedup;
 pub mod ingest;
 pub mod types;
 mod vectors;
@@ -106,13 +107,15 @@ impl Knowledge {
         let mut ranked: Vec<_> = ranks.into_iter().collect();
         ranked.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
         let mut hits: Vec<Evidence> = Vec::new();
+        // Content fingerprint of each hit.
+        let mut shown: Vec<dedup::Fingerprint> = Vec::new();
         let anchors = crate::store::identifier_anchors(&request.query);
         let mut anchored: HashMap<String, bool> = HashMap::new();
         let mut per_source: HashMap<String, usize> = HashMap::new();
-        let mut chunks = self.db.chunks(&ranked.iter().map(|(id, _)| *id).collect::<Vec<_>>(), true)?;
+        let mut chunks = self.db.chunks_with_vectors(&ranked.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
         self.last_retrieve.chunk_queries += 1;
         for (id, (rank, similarity)) in ranked {
-            let Some((chunk, true)) = chunks.remove(&id) else { continue; };
+            let Some((mut chunk, true)) = chunks.remove(&id) else { continue; };
             if !anchors.is_empty() {
                 // An identifier may occur anywhere in the source, not only in this passage.
                 let text = format!("{}\n{}", chunk.title, chunk.text).to_ascii_lowercase();
@@ -122,10 +125,22 @@ impl Knowledge {
                 };
                 if !matched { continue; }
             }
+            // A passage that largely overlaps a hit of the same source extends that hit.
+            if let Some(index) = hits.iter().position(|hit| hit.source_id == chunk.source_id && dedup::overlap_share(&hit.location, &chunk.location) >= dedup::MERGE_OVERLAP)
+                && dedup::merge(&mut hits[index], &chunk.text, &chunk.location) {
+                shown[index].extend(&hits[index].excerpt);
+                continue;
+            }
             let count = per_source.entry(chunk.source_id.clone()).or_default();
             if *count >= 3 { continue; }
-            if hits.iter().any(|hit| hit.source_id == chunk.source_id && hit.location.start <= chunk.location.start && hit.location.end >= chunk.location.end) { continue; }
+            // The same content in another source is listed on the higher-ranked hit instead.
+            let fingerprint = dedup::Fingerprint::new(&chunk.text, chunk.vector.take());
+            if let Some(index) = shown.iter().zip(&hits).position(|(shown, hit)| hit.source_id != chunk.source_id && shown.duplicates(&fingerprint)) {
+                hits[index].duplicates.push(DuplicateRef { source_id: chunk.source_id, chunk_id: chunk.id });
+                continue;
+            }
             *count += 1;
+            shown.push(fingerprint);
             let mut evidence = self.db.evidence(chunk, rank, similarity)?;
             evidence.citation = hits.len() + 1;
             hits.push(evidence);

@@ -113,12 +113,21 @@ impl KnowledgeDb {
     /// Loads published chunks with their current-version status in one query. Embeddings are
     /// not read; chunk text is read only when `text` is set.
     pub fn chunks(&self, ids: &[i64], text: bool) -> Result<std::collections::HashMap<i64, (Chunk, bool)>> {
+        self.load_chunks(ids, text, false)
+    }
+
+    /// Like `chunks` with text, and also reads each chunk's embedding.
+    pub fn chunks_with_vectors(&self, ids: &[i64]) -> Result<std::collections::HashMap<i64, (Chunk, bool)>> {
+        self.load_chunks(ids, true, true)
+    }
+
+    fn load_chunks(&self, ids: &[i64], text: bool, vector: bool) -> Result<std::collections::HashMap<i64, (Chunk, bool)>> {
         if ids.is_empty() { return Ok(Default::default()); }
-        let sql = format!("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,{},c.location,NULL,
+        let sql = format!("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,{},c.location,{},
             CASE v.kind WHEN 'experience' THEN EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)
               ELSE EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id) END
             FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.id IN (SELECT value FROM json_each(?1)) AND v.state='ready'",
-            if text { "c.text" } else { "''" });
+            if text { "c.text" } else { "''" }, if vector { "c.vector" } else { "NULL" });
         let mut statement = self.connection.prepare_cached(&sql)?;
         let rows = statement.query_map([serde_json::to_string(ids)?], |row| Ok((read_chunk(row)?, row.get::<_, bool>(11)?)))?;
         let mut chunks = std::collections::HashMap::with_capacity(ids.len());
@@ -171,7 +180,8 @@ impl KnowledgeDb {
         }
         Ok(Evidence { citation: 0, chunk_id: chunk.id, source_id: chunk.source_id, kind: chunk.kind,
             revision: chunk.revision, title: chunk.title, project: chunk.project, tags: chunk.tags, excerpt,
-            location, relevance, semantic_similarity: similarity, score, sources: serde_json::from_str(&sources)? })
+            location, relevance, semantic_similarity: similarity, score, sources: serde_json::from_str(&sources)?,
+            duplicates: Vec::new() })
     }
 
     pub fn documents(&self, filter: &Filter, offset: usize, limit: usize) -> Result<Vec<Document>> {

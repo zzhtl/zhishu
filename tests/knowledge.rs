@@ -10,10 +10,16 @@ fn directory() -> tempfile::TempDir {
     tempfile::tempdir_in(root).unwrap()
 }
 
+thread_local! { static AXIS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// A unit vector with the given cosine similarity to the query vector `vector(1.0)`. The rest of
+/// its length points along an axis of its own (per test thread), so two passages are only as
+/// alike as their similarities imply and are not mistaken for near duplicates of each other.
 fn vector(similarity: f32) -> Vec<f32> {
+    let axis = AXIS.with(|axis| { axis.set(axis.get() % (DIMENSIONS - 1) + 1); axis.get() });
     let mut vector = vec![0.0; DIMENSIONS];
     vector[0] = similarity;
-    vector[1] = (1.0 - similarity * similarity).sqrt();
+    vector[axis] = (1.0 - similarity * similarity).sqrt();
     vector
 }
 
@@ -130,7 +136,8 @@ fn vector_window_still_widens_past_filtered_passages() {
         let chunks = vec![EmbeddedChunk { start: 0, end: input.body.len(), vector: vector(0.1) }];
         fixture.store.put(id, &input, Some(1), &chunks, embedding::FINGERPRINT).unwrap();
     }
-    let current: Vec<String> = (0..5).map(|i| fixture.experience(&format!("current {i}"), &[("current passage", 0.9 - 0.01 * i as f32)])).collect();
+    // Distinct texts: identical passages of different sources would be listed as duplicates.
+    let current: Vec<String> = (0..5).map(|i| fixture.experience(&format!("current {i}"), &[(format!("current passage {i}").as_str(), 0.9 - 0.01 * i as f32)])).collect();
     assert_eq!(sources(&fixture.retrieve("anything relevant", 10)), current);
     assert_eq!(fixture.knowledge.last_retrieve_stats().vector_rounds, 2);
 }
