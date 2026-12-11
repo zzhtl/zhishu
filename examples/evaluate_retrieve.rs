@@ -469,7 +469,7 @@ fn execute(corpus: &mut Corpus, embedder: &mut Embedder, route: Route, case: &Ca
         return Ok(Outcome { hits, total, embedding, policy: embedding::RETRIEVAL_POLICY.into(), degraded_reason: None, response_bytes: 0 });
     }
     let request = RetrieveRequest { query: case.query.clone(), filter: case.filter.clone(), kind: kind.map(str::to_owned), limit,
-        keyword: route == Route::RetrieveKeyword, exact: false };
+        keyword: route == Route::RetrieveKeyword, exact: false, context: 0 };
     request.validate()?;
     let start = Instant::now();
     let query = request.query.trim();

@@ -107,8 +107,8 @@ impl Knowledge {
         let mut ranked: Vec<_> = ranks.into_iter().collect();
         ranked.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
         let mut hits: Vec<Evidence> = Vec::new();
-        // Content fingerprint of each hit.
-        let mut shown: Vec<dedup::Fingerprint> = Vec::new();
+        // Per hit: the content fingerprint and the version and chunk-id span it covers.
+        let mut shown: Vec<(dedup::Fingerprint, String, i64, i64)> = Vec::new();
         let anchors = crate::store::identifier_anchors(&request.query);
         let mut anchored: HashMap<String, bool> = HashMap::new();
         let mut per_source: HashMap<String, usize> = HashMap::new();
@@ -128,23 +128,31 @@ impl Knowledge {
             // A passage that largely overlaps a hit of the same source extends that hit.
             if let Some(index) = hits.iter().position(|hit| hit.source_id == chunk.source_id && dedup::overlap_share(&hit.location, &chunk.location) >= dedup::MERGE_OVERLAP)
                 && dedup::merge(&mut hits[index], &chunk.text, &chunk.location) {
-                shown[index].extend(&hits[index].excerpt);
+                let (fingerprint, _, first, last) = &mut shown[index];
+                fingerprint.extend(&hits[index].excerpt);
+                (*first, *last) = ((*first).min(chunk.id), (*last).max(chunk.id));
                 continue;
             }
             let count = per_source.entry(chunk.source_id.clone()).or_default();
             if *count >= 3 { continue; }
             // The same content in another source is listed on the higher-ranked hit instead.
             let fingerprint = dedup::Fingerprint::new(&chunk.text, chunk.vector.take());
-            if let Some(index) = shown.iter().zip(&hits).position(|(shown, hit)| hit.source_id != chunk.source_id && shown.duplicates(&fingerprint)) {
+            if let Some(index) = shown.iter().zip(&hits).position(|((shown, ..), hit)| hit.source_id != chunk.source_id && shown.duplicates(&fingerprint)) {
                 hits[index].duplicates.push(DuplicateRef { source_id: chunk.source_id, chunk_id: chunk.id });
                 continue;
             }
             *count += 1;
-            shown.push(fingerprint);
+            shown.push((fingerprint, chunk.version.clone(), chunk.id, chunk.id));
             let mut evidence = self.db.evidence(chunk, rank, similarity)?;
             evidence.citation = hits.len() + 1;
             hits.push(evidence);
             if hits.len() >= request.limit { break; }
+        }
+        if request.context > 0 {
+            for (hit, (_, version, first, last)) in hits.iter_mut().zip(&shown) {
+                hit.context = Some(self.db.neighbours(version, *first, *last, &hit.location, request.context, request.context)?.0);
+                self.last_retrieve.chunk_queries += 1;
+            }
         }
         let mut retrieval = Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()?,
             policy: if request.keyword { "chunk-keyword-v1" } else { "chunk-rrf-v1" }.into(), degraded: false, degraded_reason: None };

@@ -58,7 +58,11 @@ pub enum Commands {
     #[cfg(feature = "server")]
     Retrieve { query: String, #[arg(long,default_value_t=10)] limit: usize, #[arg(long)] project: Option<String>,
         #[arg(long="tag")] tags: Vec<String>, #[arg(long)] kind: Option<String>, #[arg(long)] keyword: bool,
-        #[arg(long,help="Bypass ANN for a bounded-memory exact retrieval comparison")] exact: bool },
+        #[arg(long,help="Bypass ANN for a bounded-memory exact retrieval comparison")] exact: bool,
+        #[arg(long,default_value_t=0,help="Also return 0..2 neighbouring chunks before and after each hit")] context: usize },
+    /// Read a retrieved chunk with its neighbouring chunks from the current source version.
+    #[cfg(feature = "server")]
+    Context { chunk_id: i64, #[arg(long,default_value_t=1)] before: usize, #[arg(long,default_value_t=1)] after: usize },
     /// Inspect import jobs, or retry a failed job.
     #[cfg(feature = "server")]
     Jobs { id: Option<String>, #[arg(long)] retry: bool },
@@ -165,7 +169,9 @@ fn execute(cli: Cli) -> Result<Option<Response>> {
         #[cfg(feature = "server")]
         Commands::Import { path, title, project, tags, document_id, if_revision } => Operation::Import { path, options: crate::knowledge::types::ImportOptions { title, project, tags, document_id, if_revision } },
         #[cfg(feature = "server")]
-        Commands::Retrieve { query, limit, project, tags, kind, keyword, exact } => Operation::Retrieve { request: crate::knowledge::types::RetrieveRequest { query, limit, filter: Filter { project, tags }, kind, keyword, exact } },
+        Commands::Retrieve { query, limit, project, tags, kind, keyword, exact, context } => Operation::Retrieve { request: crate::knowledge::types::RetrieveRequest { query, limit, filter: Filter { project, tags }, kind, keyword, exact, context } },
+        #[cfg(feature = "server")]
+        Commands::Context { chunk_id, before, after } => Operation::Context { chunk_id, before, after },
         #[cfg(feature = "server")]
         Commands::Jobs { id, retry } => Operation::Jobs { id, retry },
         #[cfg(feature = "server")]
@@ -219,8 +225,9 @@ pub fn schema() -> serde_json::Value {
         let mut value = value;
         value["knowledge"] = serde_json::json!({
             "recommended_search":"retrieve queries documents and experiences by relevance; search remains the legacy experience-only contract",
-            "retrieve":{"query":"required nonempty string <=16384 UTF-8 bytes; semantic queries must fit the embedding token window", "limit":"1..50, default 10", "kind":"document, experience, or omitted", "filters":"exact project and all requested tags", "keyword":"literal full-text retrieval without a model", "exact":"bypass ANN for a retrieval comparison"},
-            "evidence":"source_id, kind, revision, title, excerpt, location (UTF-8 offsets, optional page/section); duplicates lists other sources with the same content; relevance is not correctness",
+            "retrieve":{"query":"required nonempty string <=16384 UTF-8 bytes; semantic queries must fit the embedding token window", "limit":"1..50, default 10", "kind":"document, experience, or omitted", "filters":"exact project and all requested tags", "keyword":"literal full-text retrieval without a model", "exact":"bypass ANN for a retrieval comparison", "context":"0..2, default 0: neighbouring chunks of the same source version returned before and after each hit"},
+            "evidence":"source_id, kind, revision, title, chunk_id, excerpt (the matched chunk), location (UTF-8 offsets, optional page/section); context.before/after with context>0; duplicates lists other sources with the same content; relevance is not correctness",
+            "context":"chunk_id with before/after 0..10 (default 1): the chunk and its neighbours from the current version of its source; more_before/more_after mark further chunks",
             "import":"md/markdown/txt/pdf, <=50 MiB file and <=20 MiB extracted text; returns a durable job; wait for state=ready",
             "document":"read bounded body windows using next_offset; get remains the full experience reader",
             "ask":"requires --server and an access token; final JSON contains answer, citations and conversation_id",

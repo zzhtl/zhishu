@@ -43,7 +43,7 @@ impl Fixture {
     }
 
     fn retrieve(&mut self, query: &str) -> Value {
-        let request = RetrieveRequest { query: query.into(), filter: Filter::default(), kind: None, limit: 10, keyword: false, exact: false };
+        let request = RetrieveRequest { query: query.into(), filter: Filter::default(), kind: None, limit: 10, keyword: false, exact: false, context: 0 };
         serde_json::to_value(self.knowledge.retrieve(&request, Some(&unit(1.0, 0))).unwrap()).unwrap()
     }
 

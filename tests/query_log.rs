@@ -41,7 +41,7 @@ fn search(query: &str) -> Operation {
 
 fn retrieve(query: &str) -> Operation {
     Operation::Retrieve { request: RetrieveRequest { query: query.into(), filter: Filter { project: Some(String::new()), tags: Vec::new() },
-        kind: Some("experience".into()), limit: 3, keyword: true, exact: false } }
+        kind: Some("experience".into()), limit: 3, keyword: true, exact: false, context: 0 } }
 }
 
 fn log(engine: &mut Engine, request: QueryLogRequest) -> QueryLogPage {
@@ -136,7 +136,7 @@ fn degraded_retrievals_are_logged_with_the_reason_from_the_response() {
     let id = add(&mut engine, "缓存击穿 err_degraded_log_63 时使用互斥锁");
     synchronize(&mut engine);
     // No embedding model in the data directory: retrieve falls back to full-text search.
-    let mut request = RetrieveRequest { query: "err_degraded_log_63".into(), filter: Filter::default(), kind: None, limit: 5, keyword: false, exact: false };
+    let mut request = RetrieveRequest { query: "err_degraded_log_63".into(), filter: Filter::default(), kind: None, limit: 5, keyword: false, exact: false, context: 0 };
     let response = call(&mut engine, Operation::Retrieve { request: request.clone() });
     assert_eq!(response["hits"][0]["source_id"].as_str(), Some(id.as_str()));
     assert_eq!(response["degraded"], true);

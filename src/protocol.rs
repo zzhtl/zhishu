@@ -37,6 +37,9 @@ pub enum Operation {
     ExperienceSummaries { filter: Filter, offset: usize, limit: usize },
     #[cfg(feature = "server")]
     Document { id: String, #[serde(default)] offset: usize },
+    /// Read-only: a chunk of the current version of its source and its neighbouring chunks.
+    #[cfg(feature = "server")]
+    Context { chunk_id: i64, #[serde(default = "one")] before: usize, #[serde(default = "one")] after: usize },
     #[cfg(feature = "server")]
     Original { id: String },
     #[cfg(feature = "server")]
@@ -66,6 +69,9 @@ pub enum Operation {
     #[cfg(feature = "server")]
     QueryLogSettings { #[serde(default)] update: crate::knowledge::types::QueryLogSettingsUpdate },
 }
+
+#[cfg(feature = "server")]
+fn one() -> usize { 1 }
 
 impl Request {
     pub fn new(operation: Operation) -> Self {

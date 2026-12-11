@@ -505,7 +505,7 @@ mod tests {
 
         // Nothing changed: no rebuild and no new check.
         assert_eq!(run(&mut vectors, retrained.clone()), retrained);
-        let request = RetrieveRequest { query: String::new(), filter: Default::default(), kind: None, limit: 5, keyword: false, exact: false };
+        let request = RetrieveRequest { query: String::new(), filter: Default::default(), kind: None, limit: 5, keyword: false, exact: false, context: 0 };
         let probe = rows(17..18, 32).remove(0).vector;
         assert_eq!(vectors.search(&probe, &request, 1).unwrap()[0].0, 17);
         // The probes cover a fraction of the partitions, so a query reads a fraction of the rows.
