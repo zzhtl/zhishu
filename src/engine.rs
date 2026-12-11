@@ -10,6 +10,9 @@ pub struct Engine {
     query_vectors: std::collections::VecDeque<(String,Vec<f32>,bool)>,
     #[cfg(feature = "server")]
     knowledge: crate::knowledge::Knowledge,
+    /// Optional cross-encoder for `retrieve`, loaded on first use and released when idle.
+    #[cfg(feature = "server")]
+    reranker: crate::rerank::Reranker,
 }
 
 impl Engine {
@@ -17,9 +20,18 @@ impl Engine {
         let store = Store::open(&paths.database())?;
         #[cfg(feature = "server")]
         let knowledge = crate::knowledge::Knowledge::open(&paths)?;
+        #[cfg(feature = "server")]
+        let reranker = crate::rerank::Reranker::new(crate::rerank::model_dir(&paths));
         Ok(Self { store, paths, embedder: None, query_vectors: Default::default(),
-            #[cfg(feature = "server")] knowledge })
+            #[cfg(feature = "server")] knowledge, #[cfg(feature = "server")] reranker })
     }
+
+    /// Replaces the reranking model, e.g. with another pinned model or a test double.
+    #[cfg(feature = "server")]
+    pub fn set_reranker(&mut self, reranker: crate::rerank::Reranker) { self.reranker = reranker; }
+
+    #[cfg(feature = "server")]
+    pub fn reranker(&self) -> &crate::rerank::Reranker { &self.reranker }
 
     fn model(&mut self) -> Result<&mut Embedder> {
         self.store.check_model(embedding::FINGERPRINT)?;
@@ -68,7 +80,10 @@ impl Engine {
                 Err(error) => { reasons.push(format!("model_unavailable: {error}; results use full-text search only")); None }
             }
         };
-        let mut result = self.knowledge.retrieve_with(request, vector.as_deref(), reasons.iter().any(|reason| reason.starts_with("query_truncated")))?;
+        // Reranks when requested and available; never fails because of the reranker. A query
+        // cut to the model window keeps full-text admission without the coverage requirement.
+        let truncated = reasons.iter().any(|reason| reason.starts_with("query_truncated"));
+        let mut result = crate::rerank::retrieve_with(&mut self.knowledge, &mut self.reranker, request, vector.as_deref(), truncated)?;
         if let Some(reason) = result.degraded_reason.take() { reasons.push(reason); }
         result.degraded = false;
         for reason in reasons { result.degrade(reason); }
@@ -85,11 +100,26 @@ impl Engine {
 
     fn execute(&mut self, operation: Operation) -> Result<Value> {
         match operation {
-            Operation::Init { offline_model } => {
+            Operation::Init { offline_model, rerank_model, offline_rerank_model } => {
                 self.store.check_model(embedding::FINGERPRINT)?;
                 embedding::install_model(&self.paths.model(),offline_model.as_deref())?;
                 self.model()?;
-                Ok(json!({"initialized":true,"model_fingerprint":embedding::FINGERPRINT}))
+                #[allow(unused_mut)]
+                let mut value = json!({"initialized":true,"model_fingerprint":embedding::FINGERPRINT});
+                if rerank_model || offline_rerank_model.is_some() {
+                    #[cfg(feature = "server")]
+                    {
+                        let spec = crate::rerank::MODEL;
+                        let directory = crate::rerank::model_dir(&self.paths);
+                        crate::rerank::install(&directory, spec, offline_rerank_model.as_deref())?;
+                        // Forget an earlier load failure; the verified model loads on first use.
+                        self.reranker = crate::rerank::Reranker::new(directory);
+                        value["rerank_model"] = json!({"installed":true,"model":spec.repository,"revision":spec.revision,"license":spec.license});
+                    }
+                    #[cfg(not(feature = "server"))]
+                    return Err(Error::Invalid("Reranking requires the server feature".into()));
+                }
+                Ok(value)
             }
             Operation::Add { id, input } => {
                 input.validate()?;
@@ -138,11 +168,17 @@ impl Engine {
                 Ok(serde_json::to_value(result)?)
             }
             Operation::List { filter, offset, limit } => Ok(serde_json::to_value(self.store.list(&filter,offset,limit)?)?),
-            Operation::Status => Ok(json!({"entries":self.store.count()?,"chunks":self.store.chunk_count()?,
+            Operation::Status => {
+                #[allow(unused_mut)]
+                let mut value = json!({"entries":self.store.count()?,"chunks":self.store.chunk_count()?,
                 "app_version":env!("CARGO_PKG_VERSION"),
                 "data_dir":self.paths.root,"pid":std::process::id(),"model_files_present":embedding::model_present(&self.paths.model()),
                 "model_loaded":self.embedder.is_some(),"model_fingerprint":self.store.model_id()?,
-                "semantic_threshold":embedding::THRESHOLD,"ascii_threshold":embedding::ASCII_THRESHOLD,"retrieval_policy":embedding::RETRIEVAL_POLICY})),
+                "semantic_threshold":embedding::THRESHOLD,"ascii_threshold":embedding::ASCII_THRESHOLD,"retrieval_policy":embedding::RETRIEVAL_POLICY});
+                #[cfg(feature = "server")]
+                { value["rerank"] = crate::rerank::status(&self.reranker, &self.knowledge.db.connection)?; }
+                Ok(value)
+            }
             Operation::Stop => {
                 self.store.checkpoint()?;
                 Ok(json!({"stopping":true}))
@@ -180,7 +216,7 @@ impl Engine {
             Operation::DeleteConversation { id } => { self.knowledge.db.delete_conversation(&id)?; Ok(json!({"deleted":true})) }
             #[cfg(feature = "server")]
             Operation::PrepareAsk { request, retrieval_query } => {
-                let retrieval_request = crate::knowledge::types::RetrieveRequest { query: retrieval_query.unwrap_or_else(|| request.question.clone()), filter: request.filter.clone(), kind: request.kind.clone(), limit: 10, keyword: false, exact: false, context: 1 };
+                let retrieval_request = crate::knowledge::types::RetrieveRequest { query: retrieval_query.unwrap_or_else(|| request.question.clone()), filter: request.filter.clone(), kind: request.kind.clone(), limit: 10, keyword: false, exact: false, context: 1, rerank: None };
                 let retrieval = self.retrieve(&retrieval_request)?;
                 log_failure(self.knowledge.db.log_retrieval(&retrieval_request, &retrieval, Some("ask")));
                 let (conversation_id, message_id, history) = self.knowledge.db.prepare_messages(&request)?;
@@ -203,11 +239,17 @@ impl Engine {
             Operation::QueryLog { request } => Ok(serde_json::to_value(self.knowledge.db.query_log(&request)?)?),
             #[cfg(feature = "server")]
             Operation::QueryLogSettings { update } => Ok(serde_json::to_value(self.knowledge.db.update_query_log_settings(&update)?)?),
+            #[cfg(feature = "server")]
+            Operation::RerankSettings { update } => {
+                let settings = crate::rerank::update_settings(&self.knowledge.db.connection, &update)?;
+                Ok(json!({"settings":settings,"model_files_present":self.reranker.present()}))
+            }
         }
     }
 
     #[cfg(feature = "server")]
     pub fn background(&mut self) {
+        self.reranker.release_if_idle(crate::rerank::RELEASE_IDLE);
         if !self.knowledge.background_due() { return; }
         if self.knowledge.needs_model().unwrap_or(false) && self.embedder.is_none()
             && let Err(error) = self.model() { self.knowledge.background_error = Some(error.to_string()); }

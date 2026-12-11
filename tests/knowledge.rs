@@ -24,7 +24,7 @@ fn vector(similarity: f32) -> Vec<f32> {
 }
 
 fn request(query: &str, limit: usize) -> RetrieveRequest {
-    RetrieveRequest { query: query.into(), filter: Filter::default(), kind: None, limit, keyword: false, exact: false, context: 0 }
+    RetrieveRequest { query: query.into(), filter: Filter::default(), kind: None, limit, keyword: false, exact: false, context: 0, rerank: None }
 }
 
 /// Puts an experience whose body is the given passages, one chunk (with its similarity to

@@ -15,7 +15,10 @@ pub struct Request {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
-    Init { offline_model: Option<std::path::PathBuf> },
+    /// `rerank_model` also downloads the pinned reranking model; `offline_rerank_model`
+    /// imports it from a directory instead. Both are optional and default to no change.
+    Init { offline_model: Option<std::path::PathBuf>, #[serde(default)] rerank_model: bool,
+        #[serde(default)] offline_rerank_model: Option<std::path::PathBuf> },
     Add { id: String, input: ExperienceInput },
     Get { id: String },
     Update { id: String, if_revision: u64, input: ExperienceInput },
@@ -68,6 +71,9 @@ pub enum Operation {
     /// Local-only: not accepted by the remote RPC endpoint.
     #[cfg(feature = "server")]
     QueryLogSettings { #[serde(default)] update: crate::knowledge::types::QueryLogSettingsUpdate },
+    /// Local-only global reranking defaults; not accepted by the remote RPC endpoint.
+    #[cfg(feature = "server")]
+    RerankSettings { #[serde(default)] update: crate::rerank::RerankSettingsUpdate },
 }
 
 #[cfg(feature = "server")]

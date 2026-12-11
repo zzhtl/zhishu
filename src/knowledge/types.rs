@@ -93,17 +93,23 @@ pub struct RetrieveRequest {
     /// Neighbouring chunks of the same source version to return before and after each hit
     /// (0..=MAX_RETRIEVE_CONTEXT). 0 returns only the hit's own passage.
     #[serde(default)] pub context: usize,
+    /// Rerank the fused candidates with the local cross-encoder; omitted follows the global
+    /// rerank setting. Ignored for keyword retrieval.
+    #[serde(default)] pub rerank: Option<bool>,
 }
 
 fn default_limit() -> usize { 10 }
 
 pub const MAX_RETRIEVE_CONTEXT: usize = 2;
+/// Largest `retrieve.limit`. Hits are always assembled for this many and then cut to the
+/// requested limit, so the results for a smaller limit are a prefix of those for a larger one.
+pub const MAX_RETRIEVE_LIMIT: usize = 50;
 /// Upper bound of `before` and `after` in the `context` operation.
 pub const MAX_CONTEXT_CHUNKS: usize = 10;
 
 impl RetrieveRequest {
     pub fn validate(&self) -> Result<()> {
-        if self.query.trim().is_empty() || self.query.len() > 16384 || !(1..=50).contains(&self.limit) {
+        if self.query.trim().is_empty() || self.query.len() > 16384 || !(1..=MAX_RETRIEVE_LIMIT).contains(&self.limit) {
             return Err(Error::Invalid("query must be nonempty and <=16384 bytes; limit must be 1..50".into()));
         }
         if self.kind.as_ref().is_some_and(|kind| !matches!(kind.as_str(), "document" | "experience")) {
@@ -150,6 +156,8 @@ pub struct Evidence {
     /// Passages of other sources with the same content that were left out of the results in
     /// favour of this higher-ranked hit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub duplicates: Vec<DuplicateRef>,
+    /// Cross-encoder relevance in 0..1 when the retrieval was reranked; null otherwise.
+    #[serde(default)] pub rerank_score: Option<f64>,
 }
 
 /// Part of a chunk: `text` is the source body over `location`.
@@ -219,6 +227,10 @@ pub struct Retrieval {
     /// remained (for example full-text search only). Absent in older responses.
     #[serde(default)] pub degraded: bool,
     #[serde(default)] pub degraded_reason: Option<String>,
+    /// True only when the cross-encoder scored the candidates and the hits are in its order.
+    #[serde(default)] pub rerank_applied: bool,
+    /// Why reranking did not apply (disabled, keyword, model_missing, ...); null when it did.
+    #[serde(default)] pub rerank_reason: Option<String>,
 }
 
 impl Retrieval {

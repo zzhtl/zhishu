@@ -438,7 +438,7 @@ mod tests {
         Evidence { citation: 0, chunk_id: 1, source_id: source.into(), kind: "document".into(), revision: 1, title: format!("标题 {source}"),
             project: String::new(), tags: Vec::new(), excerpt: excerpt.into(), location: Location::default(), relevance: 1.0,
             semantic_similarity: None, score: None, sources: Vec::new(), applicability: None, score_reason: None, updated_at_ms: None, section_path: None,
-            context: None, duplicates: Vec::new() }
+            context: None, duplicates: Vec::new(), rerank_score: None }
     }
 
     fn passage(chunk_id: i64, text: &str) -> Passage { Passage { chunk_id, text: text.into(), location: Location::default() } }
@@ -532,7 +532,7 @@ mod tests {
 
     fn context(hits: Vec<Evidence>, history: Vec<Message>) -> (AskRequest, AskContext) {
         let request = AskRequest { question: "问题".into(), conversation_id: None, filter: Default::default(), kind: None };
-        let retrieval = Retrieval { hits, elapsed_ms: 0, indexing_pending: 0, policy: "test".into(), degraded: false, degraded_reason: None };
+        let retrieval = Retrieval { hits, elapsed_ms: 0, indexing_pending: 0, policy: "test".into(), degraded: false, degraded_reason: None, rerank_applied: false, rerank_reason: None };
         (request.clone(), AskContext { conversation_id: "c".into(), message_id: "m".into(), history, retrieval_query: request.question, retrieval })
     }
 

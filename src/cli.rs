@@ -23,7 +23,9 @@ pub enum Commands {
     #[cfg(target_os = "linux")]
     Install { #[arg(long)] prefix: Option<PathBuf> },
     /// Initialize storage and download the pinned local model (or import it offline).
-    Init { #[arg(long)] offline_model: Option<PathBuf> },
+    Init { #[arg(long)] offline_model: Option<PathBuf>,
+        #[arg(long,help="Also download the pinned reranking model (about 1.1 GB)")] rerank_model: bool,
+        #[arg(long,help="Import the pinned reranking model from a directory instead of downloading it")] offline_rerank_model: Option<PathBuf> },
     /// Create an experience from JSON. Supplying --id allows checking an uncertain write.
     Add { #[arg(long,default_value="-")] input: String, #[arg(long)] id: Option<String> },
     /// Retrieve an experience, including its revision and full original body.
@@ -59,6 +61,8 @@ pub enum Commands {
     Retrieve { query: String, #[arg(long,default_value_t=10)] limit: usize, #[arg(long)] project: Option<String>,
         #[arg(long="tag")] tags: Vec<String>, #[arg(long)] kind: Option<String>, #[arg(long)] keyword: bool,
         #[arg(long,help="Bypass ANN for a bounded-memory exact retrieval comparison")] exact: bool,
+        #[arg(long,conflicts_with="no_rerank",help="Rerank with the local cross-encoder (default: the global setting)")] rerank: bool,
+        #[arg(long,help="Do not rerank this retrieval")] no_rerank: bool,
         #[arg(long,default_value_t=0,help="Also return 0..2 neighbouring chunks before and after each hit")] context: usize },
     /// Read a retrieved chunk with its neighbouring chunks from the current source version.
     #[cfg(feature = "server")]
@@ -89,6 +93,9 @@ pub enum Commands {
     #[cfg(feature = "server")]
     QueryLogSettings { #[arg(long,conflicts_with="disable")] enable: bool, #[arg(long)] disable: bool,
         #[arg(long)] retention_days: Option<u32>, #[arg(long)] max_entries: Option<u32>, #[arg(long)] clear: bool },
+    /// Show or change whether retrieve reranks by default and how many candidates it scores. Local only.
+    #[cfg(feature = "server")]
+    RerankSettings { #[arg(long,conflicts_with="disable")] enable: bool, #[arg(long)] disable: bool, #[arg(long)] candidates: Option<usize> },
 }
 
 #[derive(Subcommand)]
@@ -150,7 +157,8 @@ fn execute(cli: Cli) -> Result<Option<Response>> {
         return Ok(Some(Response::from_result(String::new(),Ok(schema()))));
     }
     let operation = match cli.command {
-        Commands::Init { offline_model } => Operation::Init { offline_model:embedding::offline_path(offline_model)? },
+        Commands::Init { offline_model, rerank_model, offline_rerank_model } => Operation::Init { offline_model:embedding::offline_path(offline_model)?,
+            rerank_model, offline_rerank_model:embedding::offline_path(offline_rerank_model)? },
         Commands::Add { input:path,id } => Operation::Add { input:input(&path)?,id:id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string()) },
         Commands::Get { id } => Operation::Get { id },
         Commands::Update { id,if_revision,input:path } => Operation::Update { id,if_revision,input:input(&path)? },
@@ -169,7 +177,8 @@ fn execute(cli: Cli) -> Result<Option<Response>> {
         #[cfg(feature = "server")]
         Commands::Import { path, title, project, tags, document_id, if_revision } => Operation::Import { path, options: crate::knowledge::types::ImportOptions { title, project, tags, document_id, if_revision } },
         #[cfg(feature = "server")]
-        Commands::Retrieve { query, limit, project, tags, kind, keyword, exact, context } => Operation::Retrieve { request: crate::knowledge::types::RetrieveRequest { query, limit, filter: Filter { project, tags }, kind, keyword, exact, context } },
+        Commands::Retrieve { query, limit, project, tags, kind, keyword, exact, context, rerank, no_rerank } => Operation::Retrieve { request: crate::knowledge::types::RetrieveRequest { query, limit, filter: Filter { project, tags }, kind, keyword, exact, context,
+            rerank: if rerank { Some(true) } else if no_rerank { Some(false) } else { None } } },
         #[cfg(feature = "server")]
         Commands::Context { chunk_id, before, after } => Operation::Context { chunk_id, before, after },
         #[cfg(feature = "server")]
@@ -194,6 +203,9 @@ fn execute(cli: Cli) -> Result<Option<Response>> {
         #[cfg(feature = "server")]
         Commands::QueryLogSettings { enable, disable, retention_days, max_entries, clear } => Operation::QueryLogSettings { update: crate::knowledge::types::QueryLogSettingsUpdate {
             enabled: (enable || disable).then_some(enable), retention_days, max_entries, clear } },
+        #[cfg(feature = "server")]
+        Commands::RerankSettings { enable, disable, candidates } => Operation::RerankSettings { update: crate::rerank::RerankSettingsUpdate {
+            enabled: (enable || disable).then_some(enable), candidates } },
     };
     #[cfg(feature = "server")]
     if let Some(remote) = remote { return Ok(Some(remote.call(operation)?)); }
@@ -225,8 +237,9 @@ pub fn schema() -> serde_json::Value {
         let mut value = value;
         value["knowledge"] = serde_json::json!({
             "recommended_search":"retrieve queries documents and experiences by relevance; search remains the legacy experience-only contract",
-            "retrieve":{"query":"required nonempty string <=16384 UTF-8 bytes; semantic queries must fit the embedding token window", "limit":"1..50, default 10", "kind":"document, experience, or omitted", "filters":"exact project and all requested tags", "keyword":"literal full-text retrieval without a model", "exact":"bypass ANN for a retrieval comparison", "context":"0..2, default 0: neighbouring chunks of the same source version returned before and after each hit"},
-            "evidence":"source_id, kind, revision, title, chunk_id, excerpt (the matched chunk), location (UTF-8 offsets, optional page/section); context.before/after with context>0; duplicates lists other sources with the same content; relevance is not correctness",
+            "retrieve":{"query":"required nonempty string <=16384 UTF-8 bytes; semantic queries must fit the embedding token window", "limit":"1..50, default 10", "kind":"document, experience, or omitted", "filters":"exact project and all requested tags", "keyword":"literal full-text retrieval without a model", "exact":"bypass ANN for a retrieval comparison", "context":"0..2, default 0: neighbouring chunks of the same source version returned before and after each hit",
+                "rerank":"optional boolean; true reranks the fused candidates with the local cross-encoder and drops those below its calibrated relevance gate, false never reranks, omitted follows `rerank-settings`; the response reports rerank_applied and rerank_reason"},
+            "evidence":"source_id, kind, revision, title, chunk_id, excerpt (the matched chunk), location (UTF-8 offsets, optional page/section); context.before/after with context>0; duplicates lists other sources with the same content; rerank_score (0..1) only when reranked; relevance is not correctness",
             "context":"chunk_id with before/after 0..10 (default 1): the chunk and its neighbours from the current version of its source; more_before/more_after mark further chunks",
             "import":"md/markdown/txt/pdf, <=50 MiB file and <=20 MiB extracted text; returns a durable job; wait for state=ready",
             "document":"read bounded body windows using next_offset; get remains the full experience reader",

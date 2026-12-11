@@ -19,7 +19,7 @@ fn unit(similarity: f32, direction: usize) -> Vec<f32> {
 }
 
 fn request(query: &str, context: usize) -> RetrieveRequest {
-    RetrieveRequest { query: query.into(), filter: Filter::default(), kind: None, limit: 10, keyword: false, exact: false, context }
+    RetrieveRequest { query: query.into(), filter: Filter::default(), kind: None, limit: 10, keyword: false, exact: false, context, rerank: None }
 }
 
 struct Fixture { _dir: tempfile::TempDir, store: Store, knowledge: Knowledge }

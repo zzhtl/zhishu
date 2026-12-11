@@ -19,3 +19,5 @@ pub mod server;
 pub mod chat;
 #[cfg(feature = "server")]
 pub mod remote;
+#[cfg(feature = "server")]
+pub mod rerank;

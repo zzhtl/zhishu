@@ -29,6 +29,22 @@ cargo build --release --bins
 
 安装后不指定 `--data-dir` 时，使用操作系统的用户数据目录；`zhishu status` 返回实际位置。首次命令按需启动一个本机后台进程，空闲 300 秒后退出释放模型内存；`zhishu daemon stop` 可提前退出。每个数据目录独立、同时仅有一个后台进程。
 
+### 可选：本地重排模型
+
+`retrieve` 可以用本机 cross-encoder 对融合排序后的候选重排，默认关闭，也不随 `init` 下载。启用前先安装固定修订的 BAAI/bge-reranker-base（MIT 许可，约 1.1 GB），版本、许可证与校验值见 [重排模型清单](assets/rerank-model-manifest.json)：
+
+```sh
+# 下载并逐个校验 SHA-256；离线安装时把已校验的 rerank-model/ 目录复制过去导入。
+zhishu init --rerank-model
+zhishu init --offline-rerank-model /path/to/rerank-model
+# 单次请求重排；--no-rerank 在全局开启时跳过。
+zhishu retrieve 'SQLite 写入锁等待多久' --rerank
+# 全局开关和候选数（1–50，默认 30）只能在本机修改。
+zhishu rerank-settings --enable --candidates 30
+```
+
+重排模型在首次重排时加载，CPU 推理两线程，300 秒未使用后释放。模型缺失、校验失败或推理出错时，检索照常返回原来的融合排序，响应以 `rerank_applied=false` 和 `rerank_reason` 说明原因，不报错也不伪造重排。字段与门槛规则见 [服务器接口](docs/api.md#重排可选)。
+
 ## AI 调用契约
 
 CLI 结果为单个 JSON 对象，stdout 只输出结果，诊断写 stderr。`protocol_version=1`；成功退出码为 0，运行失败为 1，命令参数错误为 2。
@@ -190,6 +206,8 @@ cargo test -p xtask deployment_preserves_data_and_uses_isolated_desktop_location
 cargo run --release --example evaluate -- --model-dir .local/validation/model --output .local/retrieval-report.json
 # 统一检索 retrieve（默认与 keyword=true）和旧 search 的标注评测：合成中英文文档 + 经验，在临时目录建库。
 cargo run --release --example evaluate_retrieve -- --model-dir .local/validation/model --output .local/retrieve-report.json
+# 加评 retrieve.rerank 路线；--rerank-calibrate 只用标定集确定无关门槛，--rerank-model 换用 src/rerank.rs 里登记的其他候选模型（如 jina-reranker-v2-base-multilingual）对比。
+cargo run --release --example evaluate_retrieve -- --model-dir .local/validation/model --rerank .local/validation/rerank-model --rerank-calibrate --output .local/retrieve-rerank-report.json
 # 合成规模性能测试：包含查询向量化，不使用查询向量缓存。模板正文 + 独立扰动向量，不冒充真实经验。
 cargo run --release --example benchmark -- --data-dir .local/benchmark --model-dir .local/validation/model --entries 100000 --queries 30 --output .local/benchmark.json
 ```
@@ -349,3 +367,31 @@ cargo run --release --example benchmark_cli -- --binary target/release/zhishu --
   - 其余 2,677 对跨来源片段：中位数 0.856，P99 0.928。最高的 0.9715 是 doc-cache 与它的转载改写的开头，实际也是重复，只是没有标注；其次为 0.9545。
   - 相邻分块的重叠占较短一段的比例：最小 0.153，中位数 0.256。
 - **未覆盖的部分**：样本只有 76 个片段，不到建 IVF 索引的 1024 行。向量索引的重训与召回自检由 `src/knowledge/vectors.rs` 中使用合成向量的单元测试验证，不在这项评测之内。
+
+### 本地重排评测（阶段 2，2026-12-11）
+
+同一台机器、同一份样本，另加新的保留集 `holdout_p2_rerank`（16 条中英文各半的难无关查询：话题相近但知识库没有答案，如 PostgreSQL 的 WAL、SQLite FTS5 分词器；16 条换说法的语义查询）。保留集在写重排代码之前提交，门槛只用标定集确定，保留集和评测集只用于报告。release 构建（仓库默认的 thin LTO），评测进程用 `taskset -c 8,10` 限定在两个物理核上，ONNX Runtime 两线程，测量时机器空闲（load average 约 2），每条查询跑 1 轮。重排候选 30 条，打分文本为标题 + 片段（最多 4 KiB、512 tokens），批大小 8。“增量”是同一查询 `rerank=true` 与默认检索的耗时差，包含扩大候选的融合和模型打分；加载时间包含 1.1 GB 模型文件的 SHA-256 校验。完整数字见 [assets/retrieve-rerank-report.json](assets/retrieve-rerank-report.json)（bge-reranker-base，`--rerank-calibrate`，标定结果与固定门槛 -5.888 一致）。
+
+| 路线 | 集合 | R@5 | R@10 | MRR | 无关查询空结果 | P50 / P95 |
+|---|---|---|---|---|---|---|
+| `retrieve` 默认 | 标定 / 评测 / 保留 | 0.966 / 0.975 / 0.750 | 1.000 / 1.000 / 0.812 | 0.918 / 0.966 / 0.682 | 1/7、4/7、0/16 | 13.6 / 19.0 ms |
+| `rerank=true`，不设门槛 | 标定 / 评测 / 保留 | 1.000 / 1.000 / 0.750 | 1.000 / 1.000 / 0.812 | 0.983 / 0.988 / 0.728 | 1/7、4/7、0/16 | 增量 4,761 / 7,872 ms |
+| `rerank=true`，门槛 -5.888 | 标定 / 评测 / 保留 | 1.000 / 1.000 / 0.688 | 1.000 / 1.000 / 0.688 | 0.983 / 0.988 / 0.656 | 7/7、7/7、8/16 | 增量 4,816 / 7,814 ms |
+
+候选模型（两核；门槛按同一规则只用标定集计算；bge-reranker-base 以外的模型为不设门槛的运行，门槛效果用记录的 logit 离线重放，规则与 `--rerank-calibrate` 相同）：
+
+| 模型 | 许可证 | 文件 | 增量 P50 / P95 | 常驻内存增加：加载后 / 查询后 / 释放后 | 保留集 R@5、MRR：不设门槛 → 设门槛 | 门槛 logit | 设门槛后评测集、保留集无关查询空结果 |
+|---|---|---|---|---|---|---|---|
+| BAAI/bge-reranker-base | MIT | 1.13 GB | 4.8 / 7.8 s | +1.34 / +1.65 / +0.65 GiB | 0.750、0.728 → 0.688、0.656 | -5.888 | 7/7、8/16 |
+| jina-reranker-v2-base-multilingual | CC-BY-NC-4.0 | 1.13 GB | 5.0 / 8.2 s | +1.34 / +2.15 / +0.42 GiB | 0.688、0.665 → 0.438、0.445 | -1.157 | 6/7、10/16 |
+| 同上 int8 量化 | CC-BY-NC-4.0 | 0.30 GB | 2.6 / 4.1 s | +0.57 / +1.27 / +0.18 GiB | 0.625、0.630 → 0.375、0.354 | -0.898 | 6/7、14/16 |
+| BAAI/bge-reranker-v2-m3（第三方 ONNX 转换 rozgo/bge-reranker-v2-m3） | Apache-2.0 | 2.29 GB | 15.2 / 24.9 s | +1.43 / +1.89 / +1.45 GiB | 0.875、0.734 → 0.688、0.641 | -4.235 | 7/7、11/16 |
+
+结论：
+
+- **默认关闭。** 所有候选模型在两核上的 P95 增量都是数秒（最快的 int8 也有 4.1 s），远超 300 ms 的预算；模型加载后常驻内存增加 0.6–1.4 GiB，打分时更高；评测进程加载前已有约 1.2 GiB，合计超出前文后台稳定 RSS ≤1.5 GiB 的目标。需要时按请求传 `rerank=true`，或在本机用 `zhishu rerank-settings --enable` 打开。
+- **启用时用 bge-reranker-base。** 标定集与评测集上它把排序提到 R@5 1.0（英文问中文经验的 c25、e34 都从第 9、7 名升到第 1 名），门槛清空了标定集和评测集全部 14 条无关查询；保留集上不设门槛时 R@5 不变、MRR 0.682 → 0.728。jina-reranker-v2 评测集 MRR 略高（1.000），但许可证不允许商用，且它的 logit 区间很窄，同一规则算出的门槛把保留集一半的语义查询也删掉了；int8 版本更快，质量最差。bge-reranker-v2-m3 不设门槛时保留集最好（R@5 0.875），设门槛后与 bge-reranker-base 相同（0.688），但两核 P95 增量 24.9 s、文件 2.29 GB，且只有第三方 ONNX 转换。
+- **门槛的代价。** 设门槛后保留集 R@5 从 0.750 降到 0.688：p2r-s07（“上游让我们慢一点，要等多久再调用”）的正确片段排第 1，但 logit 只有 -6.25，被门槛删除；p2r-s12（“截取用户昵称的前几个字时程序直接崩了”）在重排后已降到第 7 名（-6.16），也被删除。另有 e25、p2r-s04 由第 1 名降到第 2 名（模型把“消息去重”经验排在含“分区键”的片段前、把消息队列文档的开头片段排在连接池泄漏经验前）。没有其他查询的排名下降。
+- **难无关查询仍有一半返回结果。** 门槛清空了保留集 8/16 的难无关查询（英文 6/8，中文 2/8）。剩下的多是与库中资料共享关键概念的问题：p2r-n02（PostgreSQL 复制槽占着 WAL）对 SQLite WAL 章节的 logit 为 2.26，高于多数真正相关的保留集查询；cross-encoder 不能区分“同一术语、不同产品”。
+- `kind` 筛选只对默认和关键词路线复跑；重排路线按期望类型分组的结果见报告的 `by_expected_kind`（只期望经验的查询 R@5 在标定、评测集从 0.75、0.8 升到 1.0）。
+- 空闲 300 秒释放模型后，常驻内存没有完全回到加载前（bge-reranker-base 多 0.65 GiB，bge-reranker-v2-m3 几乎没有回落）。原因未进一步定位，可能是内存分配器保留的堆；后台进程空闲退出时全部归还。

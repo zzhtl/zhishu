@@ -49,7 +49,7 @@ RPC 请求和响应沿用协议版本 1：
 
 | command | 主要字段 | data |
 |---|---|---|
-| `retrieve` | `request.query/filter/kind/limit/keyword/exact/context` | `hits, elapsed_ms, indexing_pending, policy, degraded, degraded_reason` |
+| `retrieve` | `request.query/filter/kind/limit/keyword/exact/context/rerank` | `hits, elapsed_ms, indexing_pending, policy, degraded, degraded_reason, rerank_applied, rerank_reason` |
 | `context` | `chunk_id, before, after` | 分块所在来源的元数据、`chunk`、`before`、`after`、`more_before`、`more_after`；只读 |
 | `documents` | `filter, offset, limit` | 文档元数据数组，limit 1–100 |
 | `experience_summaries` | `filter, offset, limit` | 经验列表摘要，不传输整篇正文；正文仍通过 `get` 获取 |
@@ -65,11 +65,11 @@ RPC 请求和响应沿用协议版本 1：
 | `optimize_index` | 无 | `queued=true`；实际完成状态另查 |
 | `query_log` | `request.before/limit/zero_hits/command`（均可省略） | `settings, total, entries, next_before`；只读 |
 
-`retrieve.kind` 为 `document`、`experience` 或空；limit 为 1–50。每条证据含 `source_id/kind/revision/title/project/tags/excerpt/location`、排名值及可用时的向量相似度和人工评分。`location.start/end` 是标准化完整正文的 UTF-8 字节范围，PDF 另有 1 开始的 `page`，Markdown 可以附带 `section`。以下字段为新增的可选字段，旧版服务的响应和已保存的问答引用中没有，应按 `null` 处理：`applicability`（经验的适用条件，文档或为空时为 `null`）、`score_reason`（经验评分理由，同上）、`updated_at_ms`（经验当前修订或文档当前版本的更新时间，UTC 毫秒）、`section_path`（Markdown 片段从最外层到所在小节的标题列表，没有标题时为 `null`）。引用和排序分数不代表内容已验证。
+`retrieve.kind` 为 `document`、`experience` 或空；limit 为 1–50。每条证据含 `source_id/kind/revision/title/project/tags/excerpt/location`、排名值及可用时的向量相似度、人工评分和重排分数 `rerank_score`。`location.start/end` 是标准化完整正文的 UTF-8 字节范围，PDF 另有 1 开始的 `page`，Markdown 可以附带 `section`。以下字段为新增的可选字段，旧版服务的响应和已保存的问答引用中没有，应按 `null` 处理：`applicability`（经验的适用条件，文档或为空时为 `null`）、`score_reason`（经验评分理由，同上）、`updated_at_ms`（经验当前修订或文档当前版本的更新时间，UTC 毫秒）、`section_path`（Markdown 片段从最外层到所在小节的标题列表，没有标题时为 `null`）。引用和排序分数不代表内容已验证。
 
 `excerpt` 是命中的分块本身，不再自动拼接下一个分块。同一来源中与已有命中重叠达到较短一段 10% 的分块（同一章节相邻的分块重叠 64 token，至少占 1/7）并入该命中，`excerpt` 和 `location` 扩展为两者的并集，合并后不超过 8192 字节。需要前后文时传 `context`（0–2，默认 0）：每条证据附带 `context.before` 和 `context.after`，各含至多 `context` 个相邻分块（`chunk_id/text/location`，按正文顺序），只取同一来源的同一版本，到正文开头或结尾为止。相邻分块与命中及彼此重叠的部分会被裁掉，不重复返回命中正文。`context=0` 时没有 `context` 字段。
 
-不同来源的内容相同（去掉 Markdown 标题行、空白、标点并忽略大小写后文本相同，或一段至少 64 个字符的文本包含在另一段中）或向量余弦相似度大于 0.97 时视为重复，只保留排名最高的一条，其余列在它的 `duplicates` 中（`source_id/chunk_id`，按排名）。没有重复时省略该字段。被合并或列为重复的分块不占用 `limit` 名额，也不计入每个来源最多 3 条的上限。
+不同来源的内容相同（去掉 Markdown 标题行、空白、标点并忽略大小写后文本相同，或一段至少 64 个字符的文本包含在另一段中）或向量余弦相似度大于 0.97 时视为重复，只保留排名最高的一条，其余列在它的 `duplicates` 中（`source_id/chunk_id`，按排名）。没有重复时省略该字段。被合并或列为重复的分块不占用 `limit` 名额，也不计入每个来源最多 3 条的上限。合并与重复的判断按最多 50 条命中组装后再截断到 `limit`，排在 `limit` 之后的候选也会并入或列入前面的命中，所以较小 `limit` 的结果总是较大 `limit` 结果的前缀（重排扩大候选数时依赖这一点）。
 
 `context` 操作按 `chunk_id`（证据中的 `chunk_id` 或相邻分块的 `chunk_id`）读取一个分块及其前后分块，`before`、`after` 默认 1，范围 0–10，裁剪规则与 `retrieve.context` 相同。`more_before`、`more_after` 表示更远处是否还有分块。分块不属于来源的当前版本（已被新修订替换或已删除）时返回 `not_found`，不会读到旧版本或跨版本的内容。
 
@@ -78,6 +78,8 @@ RPC 请求和响应沿用协议版本 1：
 - `query_truncated`：查询超过向量模型 512 token 的窗口。向量检索只使用查询开头能放入窗口的部分，全文检索仍使用完整查询。AI 粘贴的日志、堆栈也能得到结果，但后半段内容只参与全文匹配；此时全文候选不受覆盖率准入的限制，只要命中任一内容词就参与排序。
 - `model_unavailable`：本地向量模型缺失、校验失败或无法加载，本次只使用全文检索。
 - `vector_index_unavailable`：向量索引无法打开或查询，本次只使用全文检索。
+- `rerank_unavailable`：请求了重排（`rerank=true` 或全局设置开启），但重排模型缺失、校验失败或无法加载；结果保持融合排序。
+- `rerank_failed`：重排模型推理出错；结果保持融合排序，与不重排时完全相同。
 
 降级结果仍经过来源、修订和标识符校验，但缺少语义召回，可能漏掉只在含义上相关的资料；需要完整检索时先按原因修复模型或索引。`keyword=true` 本来就不使用向量，不会因此降级。`keyword=true` 只做全文检索：去掉疑问词和停用词后，片段（含标题）必须包含查询的全部内容词，标识符按整体词组匹配；查询只剩停用词时必须包含全部词。原有 `search` 不降级：超长查询仍返回 `invalid_input`，模型缺失时语义模式仍返回 `model_unavailable`。
 
@@ -107,6 +109,14 @@ RPC 请求和响应沿用协议版本 1：
 
 RPC 不接受服务生命周期、任意服务器路径导入、原文件路径读取、问答内部准备/完成等内部操作。远程文件必须通过上传入口。
 
+### 重排（可选）
+
+`retrieve.rerank` 是可选布尔字段：`true` 用本机 cross-encoder 对融合排序后的候选重排，`false` 不重排，省略时按全局设置（默认关闭）。`keyword=true` 不使用模型，从不重排。重排时先把候选扩大到全局设置的候选数（默认 30，至少为 `limit`，最多 50），按（查询，标题 + 片段）逐条打分，丢弃低于无关门槛的候选，再按重排分数排序、截断到 `limit` 并重新编号 `citation`。门槛由评测程序 `examples/evaluate_retrieve.rs --rerank-calibrate` 只用标定集算出，规则见评测报告的 `method.rerank_calibration`。
+
+响应新增两个字段：`rerank_applied` 只有模型确实给候选打了分、结果按其顺序返回时才为 `true`；否则为 `false`，`rerank_reason` 说明原因，以下列代码开头：`disabled`（请求或全局设置未开启）、`keyword`、`model_missing`（未安装重排模型）、`model_unavailable`（校验失败或无法加载）、`rerank_failed`、`no_candidates`（没有可重排的候选）。旧版服务的响应没有这两个字段，应按未重排处理。重排模型缺失或出错时检索照常返回融合排序的结果，不报错；若本次请求了重排，同时按上文标记 `degraded`。重排后的证据带 `rerank_score`（0–1，模型 logit 的 sigmoid，越大越相关），未重排时为 `null`；`relevance` 仍是融合排序的分值。重排后的 `policy` 在融合策略后追加 `+rerank:<模型>@<修订>:gate<门槛 logit>`，查询日志据此记录是否应用了重排。
+
+重排模型不随 `init` 默认下载：`zhishu init --rerank-model` 下载固定修订的 BAAI/bge-reranker-base（MIT，约 1.1 GB），`zhishu init --offline-rerank-model DIR` 从目录导入；每个文件按 [重排模型清单](../assets/rerank-model-manifest.json) 校验 SHA-256，与向量模型同样严格。模型在首次重排时加载（两线程推理），300 秒未使用后释放。全局开关和候选数使用本机操作 `rerank_settings`（`update.enabled`、`update.candidates`，候选数 1–50；CLI：`zhishu rerank-settings --enable|--disable --candidates N`），保存在主库 `metadata` 表；远程 RPC 不接受这个操作。`status` 返回 `rerank` 对象：模型、修订、许可证、文件是否齐全、是否已加载、门槛和当前设置。
+
 ## 查询日志
 
 知书进程每次成功执行 `search`、`retrieve` 或问答检索后，在数据目录的独立 SQLite 文件 `query-log.sqlite3`（表 `kb_query_log`）中写入一行，失败的请求和读取日志本身不记录。日志不写入主库 `knowledge.sqlite3`：主库每次提交都会让旧 `search` 的内存索引在下一次查询时整体重建。写入失败只输出诊断，不影响检索结果。日志不离开本机，默认开启、保留 90 天、最多 2 万条；新写入和后台启动时删除过期及超出上限的记录。
@@ -116,8 +126,8 @@ RPC 不接受服务生命周期、任意服务器路径导入、原文件路径�
 | `id`, `created_at_ms` | 递增编号、UTC 毫秒时间 |
 | `command`, `mode` | `search`：`hybrid/semantic/keyword`；`retrieve`：`default/keyword/exact`，问答检索记为 `retrieve` + `ask` |
 | `query`, `filter`, `kind`, `limit` | 请求原文与参数；`search` 只查经验，`kind` 为空 |
-| `hits`, `hit_count` | 返回顺序的 `source_id/kind/revision/chunk_id/start/end`；`search` 没有片段 ID，位置是摘要的字节范围 |
-| `elapsed_ms`, `policy` | 与响应相同的耗时；`search` 记录 `e5-hybrid-exact-v3`，`retrieve` 记录响应中的策略 |
+| `hits`, `hit_count` | 返回顺序的 `source_id/kind/revision/chunk_id/start/end`，即重排、门槛过滤和截断之后实际返回的结果；`search` 没有片段 ID，位置是摘要的字节范围 |
+| `elapsed_ms`, `policy` | 与响应相同的耗时；`search` 记录 `e5-hybrid-exact-v3`，`retrieve` 记录响应中的策略，重排过的检索带 `+rerank:` 后缀 |
 | `degraded`, `degraded_reason` | 与 `retrieve` 响应中的同名字段相同：是否因模型不可用、向量索引不可用或查询超过模型窗口而降级，以及原因（见上文 `retrieve` 的降级说明）；未降级时为 `false` 和 `null`。`search` 不降级，始终为 `false` |
 | `index_stale` | 仅 `retrieve`：查询时有已提交的经验修改或已发布片段尚未进入统一索引，结果可能缺少当前内容；导入排队和索引维护不算。与 `degraded` 相互独立，用于解释零命中或缺少新内容的查询 |
 

@@ -229,6 +229,10 @@ impl Knowledge {
             })).collect();
             ranked.sort_by_key(|(id, _)| !complete.contains(id));
         }
+        // Hits are assembled for the largest limit and cut afterwards: whether a passage merges
+        // into, or is listed as a duplicate of, a higher-ranked hit never depends on the
+        // requested limit, so a smaller limit returns a prefix of a larger one (reranking widens
+        // the limit and relies on this).
         for (id, (rank, similarity)) in ranked {
             let Some((mut chunk, true)) = chunks.remove(&id) else { continue; };
             if !anchors.is_empty() {
@@ -258,11 +262,14 @@ impl Knowledge {
             }
             *count += 1;
             shown.push((fingerprint, chunk.version.clone(), chunk.id, chunk.id));
-            let mut evidence = self.db.evidence(chunk, rank, similarity)?;
+            let mut evidence = self.db.evidence(chunk, rank, similarity);
             evidence.citation = hits.len() + 1;
             hits.push(evidence);
-            if hits.len() >= request.limit { break; }
+            if hits.len() >= MAX_RETRIEVE_LIMIT { break; }
         }
+        hits.truncate(request.limit);
+        shown.truncate(request.limit);
+        for hit in &mut hits { self.db.describe(hit)?; }
         if request.context > 0 {
             for (hit, (_, version, first, last)) in hits.iter_mut().zip(&shown) {
                 hit.context = Some(self.db.neighbours(version, *first, *last, &hit.location, request.context, request.context)?.0);
@@ -270,7 +277,8 @@ impl Knowledge {
             }
         }
         let mut retrieval = Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()? + self.db.rebuild_pending()? + self.db.vector_rebuild_pending()?,
-            policy: if request.keyword { "chunk-keyword-v2" } else { "chunk-rrf-v2" }.into(), degraded: false, degraded_reason: None };
+            policy: if request.keyword { "chunk-keyword-v2" } else { "chunk-rrf-v2" }.into(), degraded: false, degraded_reason: None,
+            rerank_applied: false, rerank_reason: None };
         if let Some(reason) = degraded { retrieval.degrade(reason); }
         Ok(retrieval)
     }

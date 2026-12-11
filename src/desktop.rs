@@ -438,7 +438,7 @@ impl App {
                 ui.add(text_input(&mut self.offline_path,"可选，留空则自动下载模型"));
                 if ui.add_enabled(self.pending.is_none(),primary_button("初始化 / 校验模型")).clicked() {
                     let offline_model = (!self.offline_path.trim().is_empty()).then(|| PathBuf::from(self.offline_path.trim()));
-                    self.start(Task::Init,Operation::Init { offline_model },ctx);
+                    self.start(Task::Init,Operation::Init { offline_model, rerank_model: false, offline_rerank_model: None },ctx);
                 }
                 if self.pending.is_some() { ui.horizontal(|ui| { ui.spinner(); ui.label(&self.notice); }); }
                 else if self.error { ui.colored_label(RED,&self.notice); }

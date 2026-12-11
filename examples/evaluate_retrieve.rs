@@ -5,13 +5,18 @@
 //! the source is only read, and the program refuses to run while its worker is active.
 //! Run in release mode with --model-dir pointing to the pinned model from `zhishu init`.
 //! The report measures current behaviour; it contains no acceptance thresholds.
+//!
+//! `--rerank DIR` adds the `retrieve.rerank` route: the same retrieval reranked by the
+//! cross-encoder in DIR (`--rerank-model` selects which pinned model it holds). Its relevance
+//! gate is the model's pinned value, `--rerank-threshold`, or with `--rerank-calibrate` the
+//! value derived from the calibration split by the rule in `method.rerank_calibration`.
 use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::{Path, PathBuf}, time::{Duration, Instant}};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zhishu::{embedding::{self, Embedder}, knowledge::{CandidateSignal, GATE, Gate, Knowledge, dedup, ingest, types::{ImportOptions, Location, RetrieveRequest}},
-    model::*, paths::Paths, store::Store};
+    model::*, paths::Paths, rerank::{self, Reranker}, store::Store};
 
 #[path = "support/provenance.rs"]
 mod provenance;
@@ -41,6 +46,16 @@ struct Args {
     /// Add the similarity of labelled near duplicates and of all other cross-source chunk
     /// pairs, and the overlap of consecutive chunks, to check the de-duplication thresholds.
     #[arg(long)] dedup_stats: bool,
+    /// Also evaluate `retrieve.rerank` with the verified reranking model in this directory.
+    #[arg(long)] rerank: Option<PathBuf>,
+    /// Pinned reranking model held by --rerank (an id from zhishu::rerank::MODELS).
+    #[arg(long, default_value = rerank::MODEL.id)] rerank_model: String,
+    /// Fused candidates the reranker scores per query.
+    #[arg(long, default_value_t = rerank::DEFAULT_CANDIDATES)] rerank_candidates: usize,
+    /// Relevance gate on the model logit, or `none`; defaults to the model's pinned gate.
+    #[arg(long)] rerank_threshold: Option<String>,
+    /// Derive the relevance gate from the calibration split and evaluate with it.
+    #[arg(long, conflicts_with = "rerank_threshold")] rerank_calibrate: bool,
 }
 
 #[derive(Deserialize)]
@@ -126,15 +141,17 @@ impl Case {
 }
 
 /// `context` holds the text of the neighbouring chunks returned with the hit, if any.
-struct Hit { source_id: String, kind: String, section: Option<String>, start: usize, excerpt: String, context: String }
+/// `rerank_score` is the cross-encoder relevance when the retrieval was reranked.
+struct Hit { source_id: String, kind: String, section: Option<String>, start: usize, excerpt: String, context: String, rerank_score: Option<f64> }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Route { RetrieveDefault, RetrieveKeyword, SearchHybrid, SearchKeyword }
+enum Route { RetrieveDefault, RetrieveKeyword, SearchHybrid, SearchKeyword, RetrieveRerank }
 
 impl Route {
     const ALL: [Route; 4] = [Route::RetrieveDefault, Route::RetrieveKeyword, Route::SearchHybrid, Route::SearchKeyword];
     fn name(self) -> &'static str {
-        match self { Route::RetrieveDefault => "retrieve.default", Route::RetrieveKeyword => "retrieve.keyword", Route::SearchHybrid => "search.hybrid", Route::SearchKeyword => "search.keyword" }
+        match self { Route::RetrieveDefault => "retrieve.default", Route::RetrieveKeyword => "retrieve.keyword", Route::SearchHybrid => "search.hybrid", Route::SearchKeyword => "search.keyword",
+            Route::RetrieveRerank => "retrieve.rerank" }
     }
     fn is_search(self) -> bool { matches!(self, Route::SearchHybrid | Route::SearchKeyword) }
 }
@@ -148,7 +165,8 @@ struct Corpus {
 }
 
 /// `response_bytes` is the serialized retrieve result (0 for search).
-struct Outcome { hits: Vec<Hit>, total: Duration, embedding: Option<Duration>, policy: String, degraded_reason: Option<String>, response_bytes: usize }
+struct Outcome { hits: Vec<Hit>, total: Duration, embedding: Option<Duration>, policy: String, degraded_reason: Option<String>, response_bytes: usize,
+    rerank: Option<rerank::RerankStats> }
 
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -190,11 +208,44 @@ fn main() -> Result<()> {
         corpus.knowledge.set_gate(gate);
     }
 
+    // retrieve.default never reranks and retrieve.rerank always does, whatever the snapshot's
+    // global setting; only the evaluation copy is changed.
+    rerank::update_settings(&corpus.knowledge.db.connection, &rerank::RerankSettingsUpdate { enabled: Some(false), candidates: Some(args.rerank_candidates) })?;
+    let routes: Vec<Route> = Route::ALL.into_iter().chain(args.rerank.is_some().then_some(Route::RetrieveRerank)).collect();
+    let spec = rerank::find(&args.rerank_model).with_context(|| format!("Unknown --rerank-model {}", args.rerank_model))?;
+    let mut reranker = match &args.rerank {
+        Some(directory) => Reranker::with_model(directory.clone(), spec),
+        None => Reranker::new(corpus._directory.path().join("rerank-model")),
+    };
+    let mut rerank_report = Value::Null;
+    if let Some(directory) = &args.rerank {
+        let (source, threshold) = match args.rerank_threshold.as_deref() {
+            Some("none") => ("argument", None),
+            Some(value) => ("argument", Some(value.parse::<f32>().context("--rerank-threshold must be a number or none")?)),
+            None => ("pinned", spec.threshold),
+        };
+        reranker.set_threshold(threshold);
+        let rss_before_load = rss_kib();
+        let load = Instant::now();
+        reranker.prepare().map_err(anyhow::Error::msg).context("Load the reranking model")?;
+        let load_ms = millis(load.elapsed());
+        let rss_after_load = rss_kib();
+        let calibration = if args.rerank_calibrate {
+            let (threshold, report) = calibrate_rerank(&mut corpus, &mut embedder, &mut reranker, &cases, args.limit)?;
+            reranker.set_threshold(threshold);
+            report
+        } else { Value::Null };
+        rerank_report = json!({"model":spec.id,"repository":spec.repository,"revision":spec.revision,"license":spec.license,"directory":directory,
+            "model_bytes":rerank::size(directory, spec)?,"threads":rerank::THREADS,"max_tokens":rerank::MAX_TOKENS,"batch":rerank::BATCH,"candidates":args.rerank_candidates,
+            "threshold_source":if args.rerank_calibrate { "calibrated" } else { source },"threshold_logit":reranker.threshold(),"threshold_score":reranker.threshold().map(rerank::probability),
+            "calibration":calibration,"load_ms":load_ms,"rss_kib":{"before_load":rss_before_load,"after_load":rss_after_load}});
+    }
+
     // Warm lazily initialized indexes (LanceDB table, legacy vector cache) before timing.
     let mut first_query_ms = BTreeMap::new();
-    for route in Route::ALL {
+    for &route in &routes {
         for (index, case) in cases.iter().take(3).enumerate() {
-            let outcome = execute(&mut corpus, &mut embedder, route, case, None, args.limit, 0)?;
+            let outcome = execute(&mut corpus, &mut embedder, &mut reranker, route, case, None, args.limit, 0)?;
             if index == 0 { first_query_ms.insert(route.name(), millis(outcome.total)); }
         }
     }
@@ -206,14 +257,23 @@ fn main() -> Result<()> {
     let mut policies: BTreeMap<&str, String> = BTreeMap::new();
     let mut observations = Vec::new();
     let mut extras = Extras::default();
+    // Reranking step time, and each rerank call minus the default call for the same query and pass.
+    let (mut rerank_step, mut rerank_increment) = (Vec::new(), Vec::new());
     for pass in 0..args.repeat {
         for (index, case) in cases.iter().enumerate() {
+            if index % 20 == 0 { eprintln!("pass {}/{}: query {}/{} after {:.0} s", pass + 1, args.repeat, index + 1, cases.len(), started.elapsed().as_secs_f64()); }
             let mut runs = serde_json::Map::new();
-            for route in Route::ALL {
-                let outcome = execute(&mut corpus, &mut embedder, route, case, None, args.limit, 0)?;
+            let mut default_ms = None;
+            for &route in &routes {
+                let outcome = execute(&mut corpus, &mut embedder, &mut reranker, route, case, None, args.limit, 0)?;
                 let samples = latency.entry(route).or_default();
                 samples.0.push(millis(outcome.total));
                 if let Some(embedding) = outcome.embedding { samples.1.push(millis(embedding)); }
+                if route == Route::RetrieveDefault { default_ms = Some(millis(outcome.total)); }
+                if route == Route::RetrieveRerank {
+                    if let Some(stats) = outcome.rerank { rerank_step.push(stats.score_ms); }
+                    if let Some(default) = default_ms { rerank_increment.push(millis(outcome.total) - default); }
+                }
                 let identity: Vec<_> = outcome.hits.iter().map(|hit| (hit.source_id.clone(), hit.start)).collect();
                 if pass > 0 {
                     if identities.get(&(route, index)) != Some(&identity) { *unstable.entry(route.name()).or_default() += 1; }
@@ -238,23 +298,30 @@ fn main() -> Result<()> {
                 }
                 // Only present when retrieve degraded, so a degraded run is visible per query.
                 if let Some(reason) = &outcome.degraded_reason { run["degraded_reason"] = json!(reason); }
+                if let Some(stats) = outcome.rerank {
+                    run["rerank_scores"] = json!(outcome.hits.iter().map(|hit| hit.rerank_score.map(|score| (score * 10000.0).round() / 10000.0)).collect::<Vec<_>>());
+                    // Logits of every returned hit, so other gates can be replayed offline from an ungated run.
+                    run["rerank_logits"] = json!(outcome.hits.iter().map(|hit| hit.rerank_score.map(|score| ((score / (1.0 - score)).ln() * 1000.0).round() / 1000.0)).collect::<Vec<_>>());
+                    run["rerank_dropped"] = json!(stats.dropped);
+                }
                 runs.insert(route.name().into(), run);
             }
             if pass == 0 {
                 // Neighbouring chunks, measured once per level: answer visibility and response size.
                 for context in 1..=2u8 {
-                    let outcome = execute(&mut corpus, &mut embedder, Route::RetrieveDefault, case, None, args.limit, context.into())?;
+                    let outcome = execute(&mut corpus, &mut embedder, &mut reranker, Route::RetrieveDefault, case, None, args.limit, context.into())?;
                     extras.add(case, context, &outcome, &duplicate_groups);
                     if !case.adjacent.is_empty() && let Some(run) = runs.get_mut(Route::RetrieveDefault.name()) {
                         run[format!("answer_visible_context_{context}")] = json!(VISIBLE_AT.map(|k| answer_visible(case, &outcome.hits, k)));
                     }
                 }
                 // Kind filters, measured once: positives keep only targets of that kind.
+                // retrieve.rerank is not repeated per kind: a kind filter only narrows its candidates.
                 for route in [Route::RetrieveDefault, Route::RetrieveKeyword] {
                     for kind in ["document", "experience"] {
                         let targets = targets_for(route, case, Some(kind));
                         if targets.is_empty() && case.group() != "negative" { continue; }
-                        let outcome = execute(&mut corpus, &mut embedder, route, case, Some(kind), args.limit, 0)?;
+                        let outcome = execute(&mut corpus, &mut embedder, &mut reranker, route, case, Some(kind), args.limit, 0)?;
                         filtered.entry((route, kind, case.split)).or_default().add(&targets, &outcome.hits);
                     }
                 }
@@ -264,9 +331,16 @@ fn main() -> Result<()> {
         }
     }
 
+    if !rerank_report.is_null() {
+        rerank_report["rss_kib"]["after_queries"] = json!(rss_kib());
+        reranker.release_if_idle(Duration::ZERO);
+        rerank_report["rss_kib"]["after_release"] = json!(rss_kib());
+        rerank_report["latency_ms"] = json!({"rerank_step":summary(&rerank_step),"increment_over_default":summary(&rerank_increment),
+            "note":"rerank_step is scoring and reordering only; increment_over_default is each retrieve.rerank call minus the retrieve.default call for the same query and pass"});
+    }
     let mut retrieve = serde_json::Map::new();
     let mut search = serde_json::Map::new();
-    for route in Route::ALL {
+    for &route in &routes {
         let mut value = serde_json::Map::new();
         value.insert("policy".into(), json!(policies.get(route.name())));
         if route == Route::SearchHybrid { value.insert("thresholds".into(), json!({"ascii":embedding::ASCII_THRESHOLD,"other":embedding::THRESHOLD})); }
@@ -277,7 +351,7 @@ fn main() -> Result<()> {
         for &split in &splits {
             if let Some(groups) = tallies.get(&(route, split)) { value.insert(split.into(), groups.report(route.is_search())); }
         }
-        if !route.is_search() {
+        if matches!(route, Route::RetrieveDefault | Route::RetrieveKeyword) {
             let mut kinds = serde_json::Map::new();
             for kind in ["document", "experience"] {
                 let mut per_split = serde_json::Map::new();
@@ -289,7 +363,7 @@ fn main() -> Result<()> {
             value.insert("kind_filter".into(), Value::Object(kinds));
         }
         let (target, name) = match route {
-            Route::RetrieveDefault => (&mut retrieve, "default"), Route::RetrieveKeyword => (&mut retrieve, "keyword"),
+            Route::RetrieveDefault => (&mut retrieve, "default"), Route::RetrieveKeyword => (&mut retrieve, "keyword"), Route::RetrieveRerank => (&mut retrieve, "rerank"),
             Route::SearchHybrid => (&mut search, "hybrid"), Route::SearchKeyword => (&mut search, "keyword"),
         };
         target.insert(name.into(), Value::Object(value));
@@ -314,9 +388,11 @@ fn main() -> Result<()> {
             "top1_other_kind":"positive queries whose first hit is of a kind that no expectation has",
             "negatives":"queries without expectations; empty_rate is the share that returned no hits",
             "search_scope":"search covers experiences only: it is scored on experience expectations and negative queries",
-            "kind_filter":"retrieve with kind=document or kind=experience; positives keep only expectations of that kind"},
+            "kind_filter":"retrieve.default and retrieve.keyword with kind=document or kind=experience; positives keep only expectations of that kind",
+            "rerank":"retrieve.rerank reranks the fused candidates (rerank_candidates) with the cross-encoder, drops those below the gate and keeps limit; retrieve.default never reranks",
+            "rerank_calibration":"calibration split only, gate off: each positive query contributes the highest logit among its matching hits (queries without a matching hit are skipped), each negative query its highest logit; the gate is the midpoint between the lowest positive and the highest negative below it, so no calibration positive loses a matching hit; null when no negative is below the lowest positive"},
         "ingest_seconds":ingest_seconds,"elapsed_seconds":started.elapsed().as_secs_f64(),
-        "retrieve":retrieve,"search":search,"context_and_duplicates":extras.report(&splits),"observations":observations,
+        "retrieve":retrieve,"search":search,"context_and_duplicates":extras.report(&splits),"rerank":rerank_report,"observations":observations,
     });
     let mut report = report;
     if args.dedup_stats { report["dedup_stats"] = dedup_stats(&corpus, &duplicate_groups)?; }
@@ -481,7 +557,7 @@ fn targets_for<'a>(route: Route, case: &'a Case, kind: Option<&str>) -> Vec<&'a 
     case.targets.iter().filter(|target| kind.is_none_or(|kind| target.kind == kind)).collect()
 }
 
-fn execute(corpus: &mut Corpus, embedder: &mut Embedder, route: Route, case: &Case, kind: Option<&str>, limit: usize, context: usize) -> Result<Outcome> {
+fn execute(corpus: &mut Corpus, embedder: &mut Embedder, reranker: &mut Reranker, route: Route, case: &Case, kind: Option<&str>, limit: usize, context: usize) -> Result<Outcome> {
     // Mirrors Engine::execute: vectors are computed from the trimmed query and never cached here;
     // retrieve embeds at most the model window like Engine::retrieve and reports truncation as degraded.
     if route.is_search() {
@@ -495,11 +571,12 @@ fn execute(corpus: &mut Corpus, embedder: &mut Embedder, route: Route, case: &Ca
             (corpus.store.ranked_search(&request, &vector, embedding::threshold(&request.query))?, Some(embedded))
         };
         let total = start.elapsed();
-        let hits = hits.into_iter().map(|hit| Hit { source_id: hit.experience.id, kind: "experience".into(), section: None, start: hit.excerpt_start, excerpt: hit.excerpt, context: String::new() }).collect();
-        return Ok(Outcome { hits, total, embedding, policy: embedding::RETRIEVAL_POLICY.into(), degraded_reason: None, response_bytes: 0 });
+        let hits = hits.into_iter().map(|hit| Hit { source_id: hit.experience.id, kind: "experience".into(), section: None, start: hit.excerpt_start, excerpt: hit.excerpt,
+            context: String::new(), rerank_score: None }).collect();
+        return Ok(Outcome { hits, total, embedding, policy: embedding::RETRIEVAL_POLICY.into(), degraded_reason: None, response_bytes: 0, rerank: None });
     }
     let request = RetrieveRequest { query: case.query.clone(), filter: case.filter.clone(), kind: kind.map(str::to_owned), limit,
-        keyword: route == Route::RetrieveKeyword, exact: false, context };
+        keyword: route == Route::RetrieveKeyword, exact: false, context, rerank: (route == Route::RetrieveRerank).then_some(true) };
     request.validate()?;
     let start = Instant::now();
     let query = request.query.trim();
@@ -508,15 +585,21 @@ fn execute(corpus: &mut Corpus, embedder: &mut Embedder, route: Route, case: &Ca
         (Some(vector), covered < query.len())
     };
     let embedding = vector.is_some().then(|| start.elapsed());
-    let mut result = corpus.knowledge.retrieve(&request, vector.as_deref())?;
+    // Same call as Engine::retrieve: reranks only when the request asks for it, and a query
+    // cut to the model window admits full-text candidates without the coverage requirement.
+    let mut result = rerank::retrieve_with(&mut corpus.knowledge, reranker, &request, vector.as_deref(), truncated)?;
     if truncated { result.degrade("query_truncated".into()); }
     let total = start.elapsed();
     let response_bytes = serde_json::to_vec(&result)?.len();
+    // A rerank route that did not rerank would be measured as something it is not.
+    ensure!(route != Route::RetrieveRerank || result.rerank_applied || result.rerank_reason.as_deref().is_some_and(|reason| reason.starts_with("no_candidates")),
+        "Query {} was not reranked: {:?}", case.id, result.rerank_reason);
+    let stats = result.rerank_applied.then(|| reranker.last_stats());
     let hits = result.hits.into_iter().map(|hit| {
         let context = hit.context.map(|context| context.before.iter().chain(&context.after).map(|passage| passage.text.as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
-        Hit { source_id: hit.source_id, kind: hit.kind, section: hit.location.section, start: hit.location.start, excerpt: hit.excerpt, context }
+        Hit { source_id: hit.source_id, kind: hit.kind, section: hit.location.section, start: hit.location.start, excerpt: hit.excerpt, context, rerank_score: hit.rerank_score }
     }).collect();
-    Ok(Outcome { hits, total, embedding, policy: result.policy, degraded_reason: result.degraded_reason, response_bytes })
+    Ok(Outcome { hits, total, embedding, policy: result.policy, degraded_reason: result.degraded_reason, response_bytes, rerank: stats })
 }
 
 /// Grid steps of the calibrated values: each is the smallest grid value above every
@@ -538,13 +621,13 @@ fn above(value: f64, step: f64) -> f64 { (((value / step + 1e-9).floor() + 1.0) 
 fn calibrate(corpus: &mut Corpus, embedder: &mut Embedder, cases: &[Case], output: Option<&Path>) -> Result<Gate> {
     let mut rows: Vec<(&Case, bool, Vec<CandidateSignal>)> = Vec::new();
     for case in cases.iter().filter(|case| case.split == "calibration") {
-        let request = RetrieveRequest { query: case.query.clone(), filter: case.filter.clone(), kind: None, limit: 10, keyword: false, exact: false, context: 0 };
+        let request = RetrieveRequest { query: case.query.clone(), filter: case.filter.clone(), kind: None, limit: 10, keyword: false, exact: false, context: 0, rerank: None };
         let (vector, _) = embedder.query_prefix(case.query.trim())?;
         let signals = corpus.knowledge.candidate_signals(&request, &vector, 1000)?;
         rows.push((case, embedding::latin(&case.query), signals));
     }
     let script = |latin: bool| if latin { "latin" } else { "other" };
-    let hit = |signal: &CandidateSignal| Hit { source_id: signal.source_id.clone(), kind: signal.kind.clone(), section: signal.section.clone(), start: signal.start, excerpt: signal.text.clone(), context: String::new() };
+    let hit = |signal: &CandidateSignal| Hit { source_id: signal.source_id.clone(), kind: signal.kind.clone(), section: signal.section.clone(), start: signal.start, excerpt: signal.text.clone(), context: String::new(), rerank_score: None };
     // Semantic thresholds: one per passage kind, query script and passage script.
     let mut similarity_worst: BTreeMap<(String, bool, bool), (f64, String)> = BTreeMap::new();
     for (case, latin, signals) in rows.iter().filter(|(case, _, _)| case.targets.is_empty()) {
@@ -636,6 +719,45 @@ fn calibrate(corpus: &mut Corpus, embedder: &mut Embedder, cases: &[Case], outpu
         "determined_by":report["determined_by"],"positives_lost":report["positives_lost"],"negatives_with_admitted_passages":report["negatives_with_admitted_passages"]}))?);
     if let Some(path) = output { std::fs::write(path, serde_json::to_vec_pretty(&report)?)?; }
     Ok(gate)
+}
+
+/// Derives the reranking gate from the calibration split; see `method.rerank_calibration`.
+fn calibrate_rerank(corpus: &mut Corpus, embedder: &mut Embedder, reranker: &mut Reranker, cases: &[Case], limit: usize) -> Result<(Option<f32>, Value)> {
+    let logit = |hit: &Hit| hit.rerank_score.map(|score| (score / (1.0 - score)).ln());
+    reranker.set_threshold(None);
+    let (mut positives, mut negatives, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+    for case in cases.iter().filter(|case| case.split == "calibration") {
+        let outcome = execute(corpus, embedder, reranker, Route::RetrieveRerank, case, None, limit, 0)?;
+        let targets = targets_for(Route::RetrieveRerank, case, None);
+        if targets.is_empty() {
+            // The first hit carries the highest score; an empty result needs no gate.
+            if let Some(score) = outcome.hits.first().and_then(logit) { negatives.push((case.id.clone(), score)); }
+        } else {
+            match outcome.hits.iter().find(|hit| targets.iter().any(|target| target.matches(hit))).and_then(logit) {
+                Some(score) => positives.push((case.id.clone(), score)),
+                None => skipped.push(case.id.clone()),
+            }
+        }
+    }
+    ensure!(!positives.is_empty(), "The calibration split has no positive query with a matching reranked hit");
+    let lowest = positives.iter().map(|(_, score)| *score).fold(f64::INFINITY, f64::min);
+    let below = negatives.iter().map(|(_, score)| *score).filter(|score| *score < lowest).fold(f64::NEG_INFINITY, f64::max);
+    // Rounded to three decimals unless rounding would leave the gap between the two sides.
+    let threshold = below.is_finite().then(|| {
+        let midpoint = (lowest + below) / 2.0;
+        let rounded = (midpoint * 1000.0).round() / 1000.0;
+        if rounded > below && rounded <= lowest { rounded } else { midpoint }
+    });
+    let emptied = threshold.map_or(0, |threshold| negatives.iter().filter(|(_, score)| *score < threshold).count());
+    let round = |items: &[(String, f64)]| items.iter().map(|(id, score)| json!({"id":id,"logit":(score * 1000.0).round() / 1000.0})).collect::<Vec<_>>();
+    Ok((threshold.map(|threshold| threshold as f32), json!({"threshold_logit":threshold,"lowest_positive":lowest,"highest_negative_below":below.is_finite().then_some(below),
+        "negatives_emptied":emptied,"negatives_with_hits":negatives.len(),"positives":round(&positives),"negatives":round(&negatives),"positives_without_match":skipped})))
+}
+
+/// Resident set size of this process in KiB (Linux only).
+fn rss_kib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| line.strip_prefix("VmRSS:")).and_then(|value| value.trim().trim_end_matches("kB").trim().parse().ok())
 }
 
 fn label(corpus: &Corpus, hit: &Hit) -> String {
@@ -744,8 +866,9 @@ fn round(value: f64) -> f64 { (value * 10000.0).round() / 10000.0 }
 fn print_summary(report: &Value) {
     println!("corpus: {} documents, {} experiences, {} unified chunks", report["corpus"]["documents"], report["corpus"]["experiences"], report["corpus"]["unified_chunks"]);
     println!("{:<18} {:<20} {:>9} {:>7} {:>7} {:>7} {:>9} {:>8} {:>8}", "route", "split", "positives", "R@5", "R@10", "MRR", "neg empty", "P50 ms", "P95 ms");
-    for (path, name) in [("retrieve", "default"), ("retrieve", "keyword"), ("search", "hybrid"), ("search", "keyword")] {
+    for (path, name) in [("retrieve", "default"), ("retrieve", "keyword"), ("retrieve", "rerank"), ("search", "hybrid"), ("search", "keyword")] {
         let route = &report[path][name];
+        if route.is_null() { continue; }
         for split in report["fixtures"]["splits"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             let positives = &route[split]["positives"];
             let negatives = &route[split]["negatives"];
@@ -753,6 +876,12 @@ fn print_summary(report: &Value) {
             println!("{:<18} {:<20} {:>9} {:>7} {:>7} {:>7} {:>9} {:>8} {:>8}", format!("{path}.{name}"), split, cell(&positives["queries"]), cell(&positives["recall_at_5"]), cell(&positives["recall_at_10"]),
                 cell(&positives["mrr"]), format!("{}/{}", cell(&negatives["empty"]), cell(&negatives["queries"])), cell(&route["latency_ms"]["total"]["p50"]), cell(&route["latency_ms"]["total"]["p95"]));
         }
+    }    let rerank = &report["rerank"];
+    if !rerank.is_null() {
+        println!("rerank {}: gate logit {} ({}), step P50/P95 {}/{} ms, increment P50/P95 {}/{} ms, load {} ms, RSS KiB before/after load/after queries/after release {}/{}/{}/{}",
+            rerank["model"], rerank["threshold_logit"], rerank["threshold_source"], rerank["latency_ms"]["rerank_step"]["p50"], rerank["latency_ms"]["rerank_step"]["p95"],
+            rerank["latency_ms"]["increment_over_default"]["p50"], rerank["latency_ms"]["increment_over_default"]["p95"], rerank["load_ms"],
+            rerank["rss_kib"]["before_load"], rerank["rss_kib"]["after_load"], rerank["rss_kib"]["after_queries"], rerank["rss_kib"]["after_release"]);
     }
 }
 

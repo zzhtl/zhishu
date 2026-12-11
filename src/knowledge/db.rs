@@ -282,21 +282,32 @@ impl KnowledgeDb {
         }).collect()
     }
 
-    pub fn evidence(&self, chunk: Chunk, relevance: f64, similarity: Option<f64>) -> Result<Evidence> {
-        let (score, sources, score_reason, updated_at_ms) = if chunk.kind == "experience" {
-            self.connection.query_row("SELECT score,sources,score_reason,updated_at_ms FROM experiences WHERE id=?1", [&chunk.source_id],
-                |row| Ok((row.get::<_, Option<u8>>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<i64>>(3)?))).optional()?
-                .unwrap_or((None, "[]".into(), String::new(), None))
-        } else {
-            let updated: Option<i64> = self.connection.query_row("SELECT updated_at_ms FROM kb_documents WHERE id=?1", [&chunk.source_id], |row| row.get(0)).optional()?;
-            (None, "[]".into(), String::new(), updated)
-        };
-        // The excerpt is the chunk alone; neighbouring text is returned only on request (context).
-        Ok(Evidence { citation: 0, chunk_id: chunk.id, source_id: chunk.source_id, kind: chunk.kind,
+    /// Evidence from the chunk alone; `describe` adds what the source row holds. The excerpt is
+    /// the chunk itself; neighbouring text is returned only on request (context).
+    pub fn evidence(&self, chunk: Chunk, relevance: f64, similarity: Option<f64>) -> Evidence {
+        Evidence { citation: 0, chunk_id: chunk.id, source_id: chunk.source_id, kind: chunk.kind,
             revision: chunk.revision, title: chunk.title, project: chunk.project, tags: chunk.tags, excerpt: chunk.text,
-            location: chunk.location, relevance, semantic_similarity: similarity, score, sources: serde_json::from_str(&sources)?,
-            applicability: Some(chunk.applicability).filter(|text| !text.is_empty()), score_reason: Some(score_reason).filter(|text| !text.is_empty()),
-            updated_at_ms, section_path: chunk.section_path.filter(|path| !path.is_empty()), context: None, duplicates: Vec::new() })
+            location: chunk.location, relevance, semantic_similarity: similarity, score: None, sources: Vec::new(),
+            applicability: Some(chunk.applicability).filter(|text| !text.is_empty()), score_reason: None,
+            updated_at_ms: None, section_path: chunk.section_path.filter(|path| !path.is_empty()), context: None, duplicates: Vec::new(),
+            rerank_score: None }
+    }
+
+    /// Adds the score, cited sources, score reason and update time of the hit's source.
+    pub fn describe(&self, hit: &mut Evidence) -> Result<()> {
+        if hit.kind == "experience" {
+            let row = self.connection.prepare_cached("SELECT score,sources,score_reason,updated_at_ms FROM experiences WHERE id=?1")?.query_row([&hit.source_id],
+                |row| Ok((row.get::<_, Option<u8>>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<i64>>(3)?))).optional()?;
+            if let Some((score, sources, reason, updated)) = row {
+                hit.score = score;
+                hit.sources = serde_json::from_str(&sources)?;
+                hit.score_reason = Some(reason).filter(|text| !text.is_empty());
+                hit.updated_at_ms = updated;
+            }
+        } else {
+            hit.updated_at_ms = self.connection.prepare_cached("SELECT updated_at_ms FROM kb_documents WHERE id=?1")?.query_row([&hit.source_id], |row| row.get(0)).optional()?;
+        }
+        Ok(())
     }
 
     /// Up to `before` chunks preceding chunk `first` and `after` chunks following chunk `last`
