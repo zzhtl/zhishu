@@ -1,12 +1,11 @@
-use std::{cell::RefCell, collections::HashSet, path::Path, sync::{LazyLock, OnceLock}};
+use std::{cell::RefCell, collections::HashSet, path::Path, rc::Rc, sync::OnceLock};
 use rusqlite::{Connection, OptionalExtension, params};
-use crate::{error::{Error, Result}, model::*};
+use crate::{error::{Error, Result}, lexical::{self, Lexicon}, model::*};
 
 const COLUMNS: &str = "e.id,e.title,e.body,e.project,e.tags,e.applicability,e.sources,e.score,e.score_reason,e.revision,e.created_at_ms,e.updated_at_ms";
 const FILTER: &str = "(?2 IS NULL OR e.project=?2) AND NOT EXISTS (SELECT 1 FROM json_each(?3) wanted WHERE wanted.value NOT IN (SELECT value FROM json_each(e.tags)))";
-static JIEBA: LazyLock<jieba_rs::Jieba> = LazyLock::new(jieba_rs::Jieba::new);
 
-pub struct Store { connection: Connection, search_index: RefCell<Option<SearchIndex>> }
+pub struct Store { connection: Connection, search_index: RefCell<Option<SearchIndex>>, lexicon: RefCell<Rc<Lexicon>> }
 
 struct SearchIndex {
     stamp: (u64,i64),
@@ -90,7 +89,18 @@ impl Store {
                 PRAGMA user_version=2;
                 COMMIT;")?;
         }
-        Ok(Self { connection, search_index: RefCell::new(None) })
+        migrate_text_index(&connection, path)?;
+        let lexicon = Lexicon::load(&connection)?;
+        Ok(Self { connection, search_index: RefCell::new(None), lexicon: RefCell::new(Rc::new(lexicon)) })
+    }
+
+    /// The database's current lexicon; reloaded when another writer added terms.
+    fn lexicon(&self) -> Result<Rc<Lexicon>> {
+        let generation = lexical::generation(&self.connection)?;
+        if self.lexicon.borrow().generation() != generation {
+            *self.lexicon.borrow_mut() = Rc::new(Lexicon::load(&self.connection)?);
+        }
+        Ok(self.lexicon.borrow().clone())
     }
 
     pub fn count(&self) -> Result<u64> {
@@ -159,6 +169,11 @@ impl Store {
         let created = old.as_ref().map_or(now, |e| e.created_at_ms);
         let revision = old.as_ref().map_or(1, |e| e.revision + 1);
         if old.is_some() { remove_indexes(&tx, id)?; }
+        // New domain terms first, so this entry and every affected one use the same lexicon.
+        if !lexical::add_terms(&tx, &lexical::candidate_terms(&input.title, &input.project, &input.tags))?.is_empty() {
+            sync_experience_fts(&tx)?;
+        }
+        let lexicon = Lexicon::load(&tx)?;
         tx.execute("INSERT INTO experiences(id,title,body,project,tags,applicability,sources,score,score_reason,revision,created_at_ms,updated_at_ms)
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
             ON CONFLICT(id) DO UPDATE SET title=excluded.title,body=excluded.body,project=excluded.project,
@@ -167,7 +182,7 @@ impl Store {
             params![id, input.title, input.body, input.project, serde_json::to_string(&input.tags)?, input.applicability,
                 serde_json::to_string(&input.sources)?, input.score, input.score_reason, revision as i64, created, now])?;
         tx.execute("INSERT INTO experience_fts(rowid,title,body) SELECT seq,?2,?3 FROM experiences WHERE id=?1",
-            params![id, tokenize(&input.title), tokenize(&format!("{} {} {} {}", input.body, input.project, input.applicability, input.tags.join(" ")))])?;
+            params![id, lexical::index_text(&lexicon, &input.title), experience_fts_body(&lexicon, &input.body, &input.project, &input.applicability, &input.tags)])?;
         for chunk in chunks {
             tx.execute("INSERT INTO chunks(entry_id,start_byte,end_byte) VALUES(?1,?2,?3)", params![id,chunk.start as i64,chunk.end as i64])?;
             let chunk_id = tx.last_insert_rowid();
@@ -207,7 +222,9 @@ impl Store {
 
     pub fn keyword_search(&self, request: &SearchRequest) -> Result<Vec<SearchHit>> {
         request.validate()?;
-        let expression = keyword_expression(&request.query);
+        let lexicon = self.lexicon()?;
+        let analysis = lexical::analyze(&lexicon, &request.query);
+        let expression = analysis.literal_expression();
         if expression.is_empty() { return Ok(Vec::new()); }
         // Rank every literal match by BM25 before reading full bodies; only the returned
         // entries are loaded. Ratings order entries only within one relevance band.
@@ -227,7 +244,7 @@ impl Store {
         let mut hits = Vec::new();
         for (id,_,_,relevance) in candidates.into_iter().take(request.limit) {
             let experience = self.get(&id)?;
-            let (start,end) = keyword_excerpt(&experience.content.body,&request.query);
+            let (start,end) = keyword_excerpt(&experience.content.body,&request.query,&analysis);
             hits.push(SearchHit { excerpt: experience.content.body[start..end].to_owned(), excerpt_start: start, excerpt_end: end,
                 experience, mode: SearchMode::Keyword, relevance, semantic_similarity:None });
         }
@@ -241,10 +258,7 @@ impl Store {
 
     fn lexical_scores_by<T: rusqlite::types::FromSql + Eq + std::hash::Hash>(&self, request: &SearchRequest, key: &str) -> Result<std::collections::HashMap<T,f64>> {
         request.validate()?;
-        let terms = tokenize(&request.query);
-        let stop = ["的","了","怎么","如何","什么","应该","可以","为什么","是否","一个","the","a","an","to","of","in","is","are","how","what","why","and","or","with","should","can","i"];
-        let expression = terms.split_whitespace().filter(|s| !stop.contains(s))
-            .map(|s| format!("\"{}\"",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" OR ");
+        let expression = lexical::analyze(&*self.lexicon()?, &request.query).any_expression();
         if expression.is_empty() { return Ok(Default::default()); }
         let filtered = request.filter.project.is_some() || !request.filter.tags.is_empty();
         let join = if filtered || key == "e.id" { "JOIN experiences e ON e.seq=experience_fts.rowid" } else { "" };
@@ -274,8 +288,10 @@ impl Store {
         }
         // Keep the index, FTS matches and returned documents in one SQLite read snapshot.
         let tx = self.connection.unchecked_transaction()?;
-        let identifiers = identifier_anchors(&request.query).into_iter()
-            .map(|term| format!("\"{term}\"")).collect::<Vec<_>>().join(" AND ");
+        let lexicon = self.lexicon()?;
+        let analysis = lexical::analyze(&lexicon, &request.query);
+        let anchors = identifier_anchors(&request.query);
+        let identifiers = analysis.units.iter().filter(|unit| anchors.contains(&unit.literal)).map(lexical::Unit::phrase).collect::<Vec<_>>().join(" AND ");
         let anchors = if hybrid && !identifiers.is_empty() { Some(self.matching_rows(&identifiers)?) } else { None };
         if anchors.as_ref().is_some_and(HashSet::is_empty) { tx.commit()?; return Ok(Vec::new()); }
         let stamp = (self.connection.total_changes(),self.connection.pragma_query_value(None,"data_version",|r| r.get::<_,i64>(0))?);
@@ -301,7 +317,8 @@ impl Store {
         if hybrid && anchors.is_none() {
             let best = candidates.iter().map(|c| c.2).fold(-1.0,f64::max);
             let scores = self.lexical_scores_by::<i64>(request,"experience_fts.rowid")?;
-            let expression = keyword_expression(&request.query);
+            // Literal: every query word including stopwords, as the exact-match bypass always was.
+            let expression = analysis.literal_expression();
             let mut exact = HashSet::new();
             // Stopword-only questions must not bypass the semantic gate.
             if !expression.is_empty() && !scores.is_empty() {
@@ -322,7 +339,7 @@ impl Store {
         let mut hits = Vec::new();
         for (document,chunk,similarity,relevance,exact) in candidates.into_iter().take(request.limit) {
             let experience = self.get(&document.id)?;
-            let (start,end) = if exact { keyword_excerpt(&experience.content.body,&request.query) } else { (chunk.start,chunk.end) };
+            let (start,end) = if exact { keyword_excerpt(&experience.content.body,&request.query,&analysis) } else { (chunk.start,chunk.end) };
             let excerpt = experience.content.body.get(start..end)
                 .ok_or_else(|| Error::Internal("Corrupt chunk offsets".into()))?.to_owned();
             // Preserve the legacy wire name for existing AI clients that only know semantic/keyword.
@@ -409,45 +426,89 @@ pub fn vector_bytes(vector: &[f32]) -> Vec<u8> {
     vector.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-pub fn tokenize(text: &str) -> String {
-    JIEBA.cut_for_search(text, false).into_iter().filter(|s| s.chars().any(char::is_alphanumeric))
-        .map(|s| s.to_lowercase()).collect::<Vec<_>>().join(" ")
-}
-
 fn excerpt_end(text: &str, characters: usize) -> usize {
     text.char_indices().nth(characters).map_or(text.len(), |(i,_)| i)
 }
 
-fn keyword_terms(text: &str) -> Vec<String> {
-    let mut terms = Vec::new();
-    let mut ascii = String::new();
-    let mut other = String::new();
-    for character in text.chars().chain(std::iter::once(' ')) {
-        if character.is_ascii_alphanumeric() || matches!(character,'_'|'-'|'.'|'+'|'/'|':') {
-            ascii.push(character.to_ascii_lowercase());
-            other.push(' ');
-        } else {
-            if ascii.chars().any(char::is_alphanumeric) { terms.push(std::mem::take(&mut ascii)); }
-            ascii.clear();
-            other.push(character);
-        }
-    }
-    terms.extend(tokenize(&other).split_whitespace().map(str::to_owned));
-    terms.sort_unstable();
-    terms.dedup();
-    terms
+/// Hard identifiers a result must contain literally (names with `_` or `::`). The legacy
+/// search and the unified retrieval share this extraction.
+pub fn identifier_anchors(query: &str) -> Vec<String> { lexical::identifier_anchors(query) }
+
+/// Analysed text of the legacy body column: body, project, applicability and tags.
+fn experience_fts_body(lexicon: &Lexicon, body: &str, project: &str, applicability: &str, tags: &[String]) -> String {
+    lexical::index_text(lexicon, &format!("{body} {project} {applicability} {}", tags.join(" ")))
 }
 
-/// Identifiers (containing `_` or `::`) that a result must contain literally. Leading and
-/// trailing `.`, `:` and `-` are sentence punctuation, not part of the identifier. The
-/// legacy search and the unified retrieval share this extraction.
-pub fn identifier_anchors(query: &str) -> Vec<String> {
-    let mut anchors: Vec<String> = query.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-' | '.')))
-        .map(|word| word.trim_matches(|c: char| matches!(c, '.' | ':' | '-')))
-        .filter(|word| word.contains('_') || word.contains("::")).map(str::to_ascii_lowercase).collect();
-    anchors.sort_unstable();
-    anchors.dedup();
-    anchors
+/// Re-analyses the legacy full-text rows whose text contains a lexicon term added since
+/// they were last analysed. Returns the number of rewritten rows.
+pub(crate) fn sync_experience_fts(connection: &Connection) -> Result<usize> {
+    const KEY: &str = "experience_fts_lexicon";
+    let generation = lexical::generation(connection)?;
+    let applied = lexical::applied(connection, KEY)?.unwrap_or(0);
+    if applied >= generation { return Ok(0); }
+    let terms = lexical::terms_since(connection, applied)?;
+    let lexicon = Lexicon::load(connection)?;
+    let mut rewritten = 0;
+    let mut statement = connection.prepare("SELECT seq,title,body,project,applicability,tags FROM experiences e WHERE EXISTS(SELECT 1 FROM json_each(?1) t
+        WHERE instr(e.title,t.value)>0 OR instr(e.body,t.value)>0 OR instr(e.project,t.value)>0 OR instr(e.applicability,t.value)>0 OR instr(e.tags,t.value)>0)")?;
+    let rows = statement.query_map([serde_json::to_string(&terms)?], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,
+        row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,String>(5)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
+    for (seq,title,body,project,applicability,tags) in rows {
+        let tags: Vec<String> = serde_json::from_str(&tags)?;
+        connection.execute("INSERT OR REPLACE INTO experience_fts(rowid,title,body) VALUES(?1,?2,?3)",
+            params![seq, lexical::index_text(&lexicon,&title), experience_fts_body(&lexicon,&body,&project,&applicability,&tags)])?;
+        rewritten += 1;
+    }
+    lexical::set_applied(connection, KEY, generation)?;
+    Ok(rewritten)
+}
+
+/// Brings the legacy full-text index to the current tokenizer policy. The first run after
+/// an upgrade builds the lexicon from every source, then re-analyses every experience. An
+/// existing server data directory is copied to backups/ first; a library without the
+/// unified index only rebuilds derived full-text rows.
+fn migrate_text_index(connection: &Connection, path: &Path) -> Result<()> {
+    const KEY: &str = "experience_fts_policy";
+    connection.execute_batch(lexical::LEXICON_SCHEMA)?;
+    if lexical::applied(connection, KEY)? == Some(lexical::TOKENIZER_POLICY) { return Ok(()); }
+    let unified: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='kb_chunks')", [], |r| r.get(0))?;
+    let chunks: i64 = if unified { connection.query_row("SELECT count(*) FROM kb_chunks", [], |r| r.get(0))? } else { 0 };
+    if chunks > 0 && let Some(root) = path.parent() {
+        let directory = root.join("backups");
+        std::fs::create_dir_all(&directory)?;
+        let target = directory.join(format!("before-index-v{}-{}.sqlite3", lexical::TOKENIZER_POLICY, now_ms()));
+        connection.execute("VACUUM INTO ?1", [target.to_str().ok_or_else(|| Error::Invalid("Data directory path must be UTF-8".into()))?])?;
+    }
+    let tx = connection.unchecked_transaction()?;
+    let mut candidates = Vec::new();
+    {
+        let mut statement = tx.prepare(if unified { "SELECT title,project,tags FROM experiences UNION ALL SELECT title,project,tags FROM kb_versions WHERE state='ready'" }
+            else { "SELECT title,project,tags FROM experiences" })?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?)))?;
+        for row in rows {
+            let (title,project,tags) = row?;
+            let tags: Vec<String> = serde_json::from_str(&tags)?;
+            for term in lexical::candidate_terms(&title,&project,&tags) { if !candidates.contains(&term) { candidates.push(term); } }
+        }
+    }
+    lexical::add_terms(&tx, &candidates)?;
+    let lexicon = Lexicon::load(&tx)?;
+    tx.execute("DELETE FROM experience_fts", [])?;
+    {
+        let mut statement = tx.prepare("SELECT seq,title,body,project,applicability,tags FROM experiences")?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,
+            row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,String>(5)?)))?;
+        for row in rows {
+            let (seq,title,body,project,applicability,tags) = row?;
+            let tags: Vec<String> = serde_json::from_str(&tags)?;
+            tx.execute("INSERT INTO experience_fts(rowid,title,body) VALUES(?1,?2,?3)",
+                params![seq, lexical::index_text(&lexicon,&title), experience_fts_body(&lexicon,&body,&project,&applicability,&tags)])?;
+        }
+    }
+    lexical::set_applied(&tx, "experience_fts_lexicon", lexicon.generation())?;
+    lexical::set_applied(&tx, KEY, lexical::TOKENIZER_POLICY)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Ratings below this value rank after unrated entries of the same relevance band.
@@ -481,16 +542,10 @@ fn rank_by_relevance_then_rating<T>(items: &mut Vec<T>, key: impl Fn(&T) -> (f64
     items.extend(keyed.into_iter().map(|(_,item)| item));
 }
 
-pub(crate) fn keyword_expression(text: &str) -> String {
-    // Keep ASCII identifiers as FTS phrases: ERR_CONN_42 must not become
-    // three independent words that can match unrelated parts of a document.
-    keyword_terms(text).iter().map(|s| format!("\"{}\"",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" AND ")
-}
-
-fn keyword_excerpt(body: &str, query: &str) -> (usize,usize) {
+fn keyword_excerpt(body: &str, query: &str, analysis: &lexical::Analysis) -> (usize,usize) {
     // ASCII case folding preserves byte offsets, including preceding Unicode text.
     let folded = body.to_ascii_lowercase();
-    let mut terms = keyword_terms(query);
+    let mut terms: Vec<&str> = analysis.units.iter().map(|unit| unit.literal.as_str()).collect();
     terms.sort_by_key(|term| std::cmp::Reverse(term.len()));
     let position = folded.find(&query.trim().to_ascii_lowercase())
         .or_else(|| terms.iter().find_map(|term| folded.find(term))).unwrap_or(0);

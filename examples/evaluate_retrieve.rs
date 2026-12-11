@@ -29,6 +29,8 @@ struct Args {
     #[arg(long, default_value_t = 3)] repeat: usize,
     /// Result limit for both paths (10..=50); Recall@10 and MRR@10 need at least 10.
     #[arg(long, default_value_t = 10)] limit: usize,
+    /// Indexes and queries without the light English stemming, to measure what it adds.
+    #[arg(long)] no_stemming: bool,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +133,7 @@ struct Outcome { hits: Vec<Hit>, total: Duration, embedding: Option<Duration>, p
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    zhishu::lexical::set_stemming(!args.no_stemming);
     ensure!((10..=50).contains(&args.limit) && args.repeat >= 1, "--limit must be 10..50 and --repeat at least 1");
     let fixture_path = args.fixtures.clone().unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/retrieve-fixtures.json"));
     let fixture_bytes = std::fs::read(&fixture_path).with_context(|| format!("Read fixtures {}", fixture_path.display()))?;
@@ -260,7 +263,7 @@ fn main() -> Result<()> {
             "holdout_queries":holdouts.iter().map(|(name, _)| (name.to_string(), json!(count(*name)))).collect::<serde_json::Map<_, _>>(),"splits":splits},
         "corpus":corpus_report,
         "model":{"fingerprint":embedding::FINGERPRINT,"load_ms":millis(model_load)},
-        "method":{"limit":args.limit,"timed_passes":args.repeat,"warmup":"3 queries per route before timing, reported as first_query",
+        "method":{"limit":args.limit,"stemming":!args.no_stemming,"timed_passes":args.repeat,"warmup":"3 queries per route before timing, reported as first_query",
             "latency":"in-process wall time per call: uncached query embedding plus retrieval or search; excludes IPC, process start and HTTP",
             "percentiles":"nearest rank over every query of both splits and every timed pass",
             "recall_at_k":"share of positive queries with at least one expected source/section/anchor in the top k returned hits",

@@ -110,7 +110,7 @@ impl Knowledge {
             hits.push(evidence);
             if hits.len() >= request.limit { break; }
         }
-        let mut retrieval = Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()?,
+        let mut retrieval = Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()? + self.db.rebuild_pending()?,
             policy: if request.keyword { "chunk-keyword-v1" } else { "chunk-rrf-v1" }.into(), degraded: false, degraded_reason: None };
         if let Some(reason) = degraded { retrieval.degrade(reason); }
         Ok(retrieval)
@@ -226,9 +226,10 @@ impl Knowledge {
             rows.push(VectorRow { id: chunk.id, source_id: chunk.source_id.clone(), kind: chunk.kind.clone(), project: chunk.project.clone(), tags: chunk.tags.clone(), vector });
         }
         self.vectors()?.upsert(&rows)?;
+        let lexicon = self.db.lexicon()?;
         let transaction = self.db.connection.transaction()?;
         for chunk in chunks {
-            transaction.execute("INSERT OR REPLACE INTO kb_fts(rowid,title,body) VALUES(?1,?2,?3)", params![chunk.id, crate::store::tokenize(&chunk.title), crate::store::tokenize(&chunk.text)])?;
+            KnowledgeDb::write_fts(&transaction, &lexicon, &chunk)?;
             transaction.execute("UPDATE kb_chunks SET indexed=1 WHERE id=?1", [chunk.id])?;
         }
         transaction.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_dirty',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [(self.index_dirty + rows.len()).to_string()])?;
@@ -248,7 +249,7 @@ impl Knowledge {
     fn maintenance_due(&self) -> bool { self.index_dirty > 0 && !self.maintenance_backoff }
 
     pub fn has_background_work(&self) -> Result<bool> {
-        if self.maintenance_due() || self.db.pending()? > 0 { return Ok(true); }
+        if self.maintenance_due() || self.db.pending()? > 0 || self.db.rebuild_pending()? > 0 { return Ok(true); }
         Ok(self.db.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_versions WHERE state='obsolete') OR EXISTS(SELECT 1 FROM kb_jobs WHERE state='cancelled' AND path!='')
             OR EXISTS(SELECT 1 FROM kb_versions v JOIN kb_chunks c ON c.version_id=v.id WHERE v.state='failed' AND c.indexed=1)", [], |row| row.get(0))?)
     }
@@ -344,9 +345,23 @@ impl Knowledge {
             self.parser = Some((id, receiver));
             return Ok(());
         }
+        if self.rebuild_text_index()? { return Ok(()); }
         self.cleanup()?;
         if self.index_dirty > 0 && maintenance.as_deref() != Some("failed") { self.set_maintenance("queued")?; }
         Ok(())
+    }
+
+    /// Rewrites one batch of full-text rows analysed with an older tokenizer policy or
+    /// lexicon. Needs no model; returns whether there was work.
+    fn rebuild_text_index(&mut self) -> Result<bool> {
+        if self.db.apply_lexicon()? { return Ok(true); }
+        let chunks = self.db.stale_fts_chunks(256)?;
+        if chunks.is_empty() { return Ok(false); }
+        let lexicon = self.db.lexicon()?;
+        let transaction = self.db.connection.transaction()?;
+        for chunk in &chunks { KnowledgeDb::write_fts(&transaction, &lexicon, chunk)?; }
+        transaction.commit()?;
+        Ok(true)
     }
 
     fn advance_job(&mut self, job: &str, version: &str, model: Option<&mut Embedder>) -> Result<()> {
@@ -452,7 +467,7 @@ impl Knowledge {
         let failures = self.metadata_integer("knowledge_index_failures")?.unwrap_or(0);
         Ok(serde_json::json!({"documents":count("SELECT documents FROM kb_stats WHERE id=1")?,
             "indexed_chunks":count("SELECT chunks FROM kb_stats WHERE id=1")?,
-            "pending":self.db.pending()?,"failed_jobs":count("SELECT count(*) FROM kb_jobs WHERE state='failed'")?,
+            "pending":self.db.pending()?,"index_rebuild_pending":self.db.rebuild_pending()?,"failed_jobs":count("SELECT count(*) FROM kb_jobs WHERE state='failed'")?,
             "background_error":self.background_error.as_ref().or(maintenance_error.as_ref()),"index_dirty_chunks":self.index_dirty,"index_maintenance":maintenance.unwrap_or_else(|| "idle".into()),"retrieval_policy":"chunk-rrf-v1",
             "index_maintenance_error":maintenance_error,"index_maintenance_failures":failures,"index_maintenance_retry_at_ms":retry_at}))
     }

@@ -1,9 +1,9 @@
-use std::{io::{Read, Seek, SeekFrom}, path::Path};
+use std::{cell::RefCell, io::{Read, Seek, SeekFrom}, path::Path, rc::Rc};
 use rusqlite::{Connection, OptionalExtension, params};
-use crate::{error::{Error, Result}, model::{Filter, now_ms}, paths::Paths};
+use crate::{error::{Error, Result}, lexical::{self, Lexicon}, model::{Filter, now_ms}, paths::Paths};
 use super::types::*;
 
-pub struct KnowledgeDb { pub connection: Connection }
+pub struct KnowledgeDb { pub connection: Connection, lexicon: RefCell<Rc<Lexicon>> }
 
 pub struct Chunk {
     pub id: i64,
@@ -46,6 +46,7 @@ impl KnowledgeDb {
         }
         // State polls must not visit the overflow pages of every long document.
         connection.execute_batch("CREATE INDEX IF NOT EXISTS kb_versions_state ON kb_versions(state,id);")?;
+        migrate_index_columns(&connection)?;
         // The query log lives in its own file: commits to the main database change its
         // data_version and would invalidate the legacy search index cache on every query.
         let log = paths.root.join("query-log.sqlite3");
@@ -59,7 +60,59 @@ impl KnowledgeDb {
         connection.execute("UPDATE metadata SET value='queued' WHERE key='knowledge_index_maintenance' AND value='running'", [])?;
         let settings = query_log_settings(&connection)?;
         prune_query_log(&connection, &settings)?;
-        Ok(Self { connection })
+        let lexicon = Lexicon::load(&connection)?;
+        Ok(Self { connection, lexicon: RefCell::new(Rc::new(lexicon)) })
+    }
+
+    /// The database's current lexicon; reloaded when a writer added terms.
+    pub fn lexicon(&self) -> Result<Rc<Lexicon>> {
+        let generation = lexical::generation(&self.connection)?;
+        if self.lexicon.borrow().generation() != generation {
+            *self.lexicon.borrow_mut() = Rc::new(Lexicon::load(&self.connection)?);
+        }
+        Ok(self.lexicon.borrow().clone())
+    }
+
+    /// Published chunks whose full-text row was analysed with an older tokenizer policy or
+    /// lexicon. They are still found by their old analysis until the background rewrites them.
+    pub fn rebuild_pending(&self) -> Result<usize> {
+        let count: i64 = self.connection.query_row("SELECT count(*) FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id
+            WHERE c.fts_policy<?1 AND c.indexed=1 AND v.state='ready'", [lexical::TOKENIZER_POLICY], |row| row.get(0))?;
+        Ok(count as usize + usize::from(self.lexicon_unapplied()?))
+    }
+
+    fn lexicon_unapplied(&self) -> Result<bool> {
+        Ok(lexical::applied(&self.connection, KB_FTS_LEXICON)?.unwrap_or(0) < lexical::generation(&self.connection)?)
+    }
+
+    /// Marks the full-text rows that contain lexicon terms added since the index last
+    /// applied the lexicon. Returns whether there was anything to apply.
+    pub fn apply_lexicon(&self) -> Result<bool> {
+        if !self.lexicon_unapplied()? { return Ok(false); }
+        let applied = lexical::applied(&self.connection, KB_FTS_LEXICON)?.unwrap_or(0);
+        let generation = lexical::generation(&self.connection)?;
+        let terms = lexical::terms_since(&self.connection, applied)?;
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute("UPDATE kb_chunks SET fts_policy=0 WHERE fts_policy!=0 AND id IN (SELECT c.id FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id, json_each(?1) t
+            WHERE instr(c.text,t.value)>0 OR instr(v.title,t.value)>0 OR instr(v.tags,t.value)>0 OR instr(c.location,t.value)>0)", [serde_json::to_string(&terms)?])?;
+        lexical::set_applied(&transaction, KB_FTS_LEXICON, generation)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// Published chunks whose full-text row must be rewritten, oldest first.
+    pub fn stale_fts_chunks(&self, limit: usize) -> Result<Vec<Chunk>> {
+        let mut statement = self.connection.prepare("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,c.text,c.location,NULL
+            FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.fts_policy<?1 AND c.indexed=1 AND v.state='ready' ORDER BY c.id LIMIT ?2")?;
+        Ok(statement.query_map(params![lexical::TOKENIZER_POLICY, limit as i64], read_chunk)?.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Writes the analysed full-text row of a chunk and records the tokenizer policy.
+    pub fn write_fts(connection: &Connection, lexicon: &Lexicon, chunk: &Chunk) -> Result<()> {
+        connection.execute("INSERT OR REPLACE INTO kb_fts(rowid,title,body) VALUES(?1,?2,?3)",
+            params![chunk.id, lexical::index_text(lexicon, &chunk.title), lexical::index_text(lexicon, &chunk.text)])?;
+        connection.execute("UPDATE kb_chunks SET fts_policy=?2 WHERE id=?1", params![chunk.id, lexical::TOKENIZER_POLICY])?;
+        Ok(())
     }
 
     pub fn jobs(&self, id: Option<&str>) -> Result<Vec<ImportJob>> {
@@ -139,12 +192,8 @@ impl KnowledgeDb {
     }
 
     pub fn lexical(&self, request: &RetrieveRequest, limit: usize) -> Result<Vec<i64>> {
-        let terms = crate::store::tokenize(&request.query);
-        let stop = ["的","了","是","怎么","如何","什么","应该","可以","为什么","是否","一个","the","a","an","to","of","in","is","are","how","what","why","and","or","with","should","can","i"];
-        let mut words: Vec<_> = terms.split_whitespace().filter(|word| !stop.contains(word)).collect();
-        words.sort_unstable(); words.dedup();
-        let expression = if request.keyword { crate::store::keyword_expression(&request.query) }
-            else { words.iter().map(|word| format!("\"{}\"", word.replace('"', "\"\""))).collect::<Vec<_>>().join(" OR ") };
+        let analysis = lexical::analyze(&*self.lexicon()?, &request.query);
+        let expression = if request.keyword { analysis.literal_expression() } else { analysis.any_expression() };
         if expression.is_empty() { return Ok(Vec::new()); }
         let mut statement = self.connection.prepare("SELECT c.id FROM kb_fts JOIN kb_chunks c ON c.id=kb_fts.rowid JOIN kb_versions v ON v.id=c.version_id
             WHERE kb_fts MATCH ?1 AND v.state='ready' AND (?2 IS NULL OR v.project=?2) AND (?3 IS NULL OR v.kind=?3)
@@ -343,6 +392,25 @@ fn read_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<Document> {
 
 pub fn unsigned(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
     u64::try_from(row.get::<_, i64>(column)?).map_err(|error| rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Integer, Box::new(error)))
+}
+
+const KB_FTS_LEXICON: &str = "kb_fts_lexicon";
+
+/// Adds the per-chunk index policy columns. Additive and idempotent like the query log
+/// migration; the defaults mark existing rows for a background rebuild. The upgrade
+/// snapshot is taken by the legacy store, which opens the database first.
+fn migrate_index_columns(connection: &Connection) -> Result<()> {
+    let mut statement = connection.prepare("SELECT name FROM pragma_table_info('kb_chunks')")?;
+    let columns = statement.query_map([], |row| row.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    let transaction = connection.unchecked_transaction()?;
+    for (column, definition) in [("fts_policy", "INTEGER NOT NULL DEFAULT 0")] {
+        if !columns.iter().any(|name| name == column) {
+            transaction.execute_batch(&format!("ALTER TABLE kb_chunks ADD COLUMN {column} {definition}"))?;
+        }
+    }
+    transaction.execute_batch("CREATE INDEX IF NOT EXISTS kb_chunks_fts_policy ON kb_chunks(fts_policy);")?;
+    transaction.commit()?;
+    Ok(())
 }
 
 // Additive and idempotent, like the index migration in open(): no schema version change.

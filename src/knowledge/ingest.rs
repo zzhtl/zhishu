@@ -118,6 +118,11 @@ pub fn stage(db: &mut KnowledgeDb, paths: &Paths, job: &str, parsed: ParsedDocum
     }
     if chunks.is_empty() { return Err(Error::Invalid("Document contains no indexable text".into())); }
     let transaction = db.connection.transaction()?;
+    // Domain terms of the new title, project and tags; the legacy index applies them now,
+    // the unified index rewrites affected rows in the background.
+    if !crate::lexical::add_terms(&transaction, &crate::lexical::candidate_terms(&title, &options.project, &options.tags))?.is_empty() {
+        crate::store::sync_experience_fts(&transaction)?;
+    }
     transaction.execute("INSERT INTO kb_versions(id,source_id,kind,revision,title,project,tags,body,filename,media_type,sha256,original_path,locations,created_at_ms) VALUES(?1,?2,'document',?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
         params![version, source, revision as i64, title, options.project, serde_json::to_string(&options.tags)?, parsed.body, filename, parsed.media_type, parsed.hash, path, serde_json::to_string(&parsed.locations)?, now_ms()])?;
     for location in &chunks {
