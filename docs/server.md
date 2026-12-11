@@ -75,6 +75,9 @@ location / {
 
 ```sh
 zhishu --server https://你的服务器:7331 --token-file /本机/令牌文件 retrieve '需要查找的问题'
+# 每条证据附带前后各 1 个相邻分块；再按证据中的 chunk_id 向前后多读几个分块。
+zhishu --server https://你的服务器:7331 --token-file /本机/令牌文件 retrieve '需要查找的问题' --context 1
+zhishu --server https://你的服务器:7331 --token-file /本机/令牌文件 context 1234 --before 3 --after 3
 zhishu --server https://你的服务器:7331 --token-file /本机/令牌文件 import ./操作说明.md --project demo --tag 运维
 zhishu --server https://你的服务器:7331 --token-file /本机/令牌文件 jobs
 zhishu --server https://你的服务器:7331 --token-file /本机/令牌文件 ask '这些资料中，部署的前置条件有哪些？'
@@ -84,7 +87,7 @@ zhishu --server https://你的服务器:7331 --token-file /本机/令牌文件 a
 
 CLI 继续使用单个 JSON 输出及原有退出码。`ask` 等待流式生成结束后输出完整结果，运行错误返回非零退出码；会话及已收到的部分答案可以从网页查看。经验索引同步失败或请求中断时，正文可能已经提交，应先按原 ID 查询最新修订及索引状态，不要盲目重复提交。
 
-原有 `search` 只查询经验并保留旧排序和返回结构。新的 AI 调用应使用 `retrieve`，再按来源类型读取 `get` 或 `document`；`--exact` 绕过向量索引用于精确检索对照，不等于事实验证。
+原有 `search` 只查询经验并保留旧排序和返回结构。新的 AI 调用应使用 `retrieve`，再按来源类型读取 `get` 或 `document`；`--exact` 绕过向量索引用于精确检索对照，不等于事实验证。证据的 `excerpt` 只含命中分块；答案常在相邻分块时用 `--context 1`（最多 2），或用 `context` 按 `chunk_id` 读取同一版本的前后分块，规则见 [API 说明](api.md)。不同来源的重复内容只保留排名最高的一条，其余列在 `duplicates`。
 
 ## 资源、恢复与升级
 

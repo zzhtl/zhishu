@@ -194,7 +194,7 @@ cargo run --release --example evaluate_retrieve -- --model-dir .local/validation
 cargo run --release --example benchmark -- --data-dir .local/benchmark --model-dir .local/validation/model --entries 100000 --queries 30 --output .local/benchmark.json
 ```
 
-测试覆盖持久化、索引替换/删除、注入失败后的回滚、修订冲突、评分顺序、过滤与分块去重、关键词漏召回与错误码误匹配、摘要字节边界、缓存对本地及外部写入的可见性、余弦结果与 SQLite 的数值对照、协议边界、并发启动、进程终止后的持久化及空闲退出。`tests/server.rs` 在进程内启动网页服务（本机回环地址、临时数据目录），覆盖令牌与会话鉴权、跨来源写入、`--trusted-proxy`、RPC 白名单、统一错误结构与远程 CLI 错误码、v2→v3 迁移、无模型时的关键词检索与降级为全文检索的 `retrieve`；导入及问答（正常完成、代码中的方括号、取消、模型报错、客户端中途断开）需要真实模型。网页引用规则与服务端共用 `web/src/citation-cases.json`，由 `bun test` 检查。真实模型测试与普通存储测试分开，模型缺失时不会伪造语义测试通过。
+测试覆盖持久化、索引替换/删除、注入失败后的回滚、修订冲突、评分顺序、过滤与分块去重、关键词漏召回与错误码误匹配、摘要字节边界、缓存对本地及外部写入的可见性、余弦结果与 SQLite 的数值对照、协议边界、并发启动、进程终止后的持久化及空闲退出。`tests/context.rs` 覆盖 `retrieve` 与 `context` 操作返回的相邻分块（文首、文尾、跨版本、合并后的命中），`tests/dedup.rs` 覆盖同来源重叠合并、跨来源去重和 tags 顺序不同的导入去重，向量索引的重训触发与召回自检用合成向量在 `src/knowledge/vectors.rs` 的单元测试中验证。`tests/server.rs` 在进程内启动网页服务（本机回环地址、临时数据目录），覆盖令牌与会话鉴权、跨来源写入、`--trusted-proxy`、RPC 白名单、统一错误结构与远程 CLI 错误码、v2→v3 迁移、无模型时的关键词检索与降级为全文检索的 `retrieve`；导入及问答（正常完成、代码中的方括号、取消、模型报错、客户端中途断开）需要真实模型。网页引用规则与服务端共用 `web/src/citation-cases.json`，由 `bun test` 检查。真实模型测试与普通存储测试分开，模型缺失时不会伪造语义测试通过。
 
 检索样本在 [assets/retrieval-fixtures.json](assets/retrieval-fixtures.json)，由人工编写的技术经验和标注组成；评估查询与标定查询不同，评估集在调试过程中已被观察过，因此属于回归集，不作为独立泛化能力证明。性能目标为十万向量热查询 P95 ≤500 ms、后台稳定 RSS ≤1.5 GiB、空闲 CPU <1%，实测报告须同时记录硬件、数据构造和运行方式。
 
