@@ -2,7 +2,7 @@
 //! In-process web service tests: loopback HTTP, a temporary data directory,
 //! and a local mock of the Chat Completions streaming API.
 
-use std::{io::{BufRead, BufReader, Read, Write}, net::TcpListener, path::{Path, PathBuf}, process::Command,
+use std::{io::{BufRead, BufReader, Read, Write}, net::{TcpListener, TcpStream}, path::{Path, PathBuf}, process::Command,
     sync::{Arc, Mutex}, time::{Duration, Instant}};
 use reqwest::{StatusCode, blocking::{Client, RequestBuilder}, header};
 use serde_json::{Value, json};
@@ -562,3 +562,39 @@ fn real_model_api_error_marks_answer_failed() {
     service.data(json!({"command":"delete_conversation","id":conversation}));
 }
 
+#[test]
+#[ignore = "requires the pinned model at .local/validation/model; run after zhishu init"]
+fn real_model_dropped_ask_request_does_not_leave_generating_message() {
+    let service = model_service();
+    seed_answerable(&service);
+    let model = mock_model(completed(&["缓存键包含租户标识 [1]。"]));
+    configure(&service, &model);
+    // Keep the single worker busy so the handler is parked waiting for PrepareAsk,
+    // then hang up: the handler future is dropped before the answer task starts.
+    let busy = {
+        let (http, base) = (service.http.clone(), service.base.clone());
+        let input = experience("长文档", &"缓存键必须包含租户标识，否则不同租户会读到彼此的数据。".repeat(100));
+        std::thread::spawn(move || http.post(format!("{base}/api/v1/rpc")).bearer_auth(TOKEN)
+            .json(&json!({"protocol_version":1,"request_id":"busy","operation":{"command":"add","id":uuid::Uuid::now_v7().to_string(),"input":input}}))
+            .send().unwrap().status())
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let address = service.server.as_ref().unwrap().address;
+    let body = json!({"question":"缓存键为什么要包含租户标识？","conversation_id":null}).to_string();
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(stream, "POST /api/v1/ask HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {TOKEN}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!busy.is_finished(), "the worker finished too early; the dropped-handler scenario was not exercised");
+    drop(stream);
+    assert_eq!(busy.join().unwrap(), StatusCode::OK);
+    let conversation = service.wait_until("the question to be recorded", Duration::from_secs(30), |service| {
+        service.data(json!({"command":"conversations"}))[0]["id"].as_str().map(str::to_owned)
+    });
+    let state = service.wait_until("the abandoned answer to settle", Duration::from_secs(15), |service| {
+        let messages = messages(service, &conversation);
+        let state = messages.last().unwrap()["state"].as_str().unwrap().to_owned();
+        (state != "generating").then_some(state)
+    });
+    assert_eq!(state, "failed");
+    service.data(json!({"command":"delete_conversation","id":conversation}));
+}

@@ -98,6 +98,6 @@ RPC 不接受服务生命周期、任意服务器路径导入、原文件路径�
 
 事件顺序为 `started`（会话/消息 ID）、`sources`（本次提供的证据）、若干 `delta`（文本增量），最后 `done` 或 `error`。无检索结果时没有 `sources`，也不调用问答模型。
 
-终结事件包含 `conversation_id/message_id/answer/citations/state/error`。没有收到终结事件时，不能认为回答完整；重新读取会话判断实际保存状态。状态包括 `generating/complete/failed/cancelled/interrupted`。服务重启后未完成生成标为 `interrupted`，不自动重放外部模型调用。
+终结事件包含 `conversation_id/message_id/answer/citations/state/error`。没有收到终结事件时，不能认为回答完整；重新读取会话判断实际保存状态。状态包括 `generating/complete/failed/cancelled/interrupted`。服务重启后未完成生成标为 `interrupted`，不自动重放外部模型调用。运行中途结束的回答（客户端在回答开始前断开、内部错误等）标为 `failed`，不会一直停留在 `generating`，会话可以继续提问或删除。
 
 模型配置中的 `context_budget_bytes` 控制输入字节预算，`max_output_tokens` 在问答和追问改写中均映射为兼容接口的 `max_completion_tokens`，`timeout_seconds` 控制单次模型请求超时。保存配置时，同源 API 的空密钥保留已有值；更换协议、域名或端口时必须提供新密钥或显式 `clear_api_key=true`，防止把旧密钥发给另一个服务。一次最多两路生成，同一个会话只允许一个正在生成的回答。

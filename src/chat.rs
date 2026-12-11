@@ -2,7 +2,7 @@ use std::{collections::HashSet, convert::Infallible, pin::Pin, task::{Context, P
 use axum::{extract::{State, rejection::JsonRejection}, response::{IntoResponse, Response as HttpResponse, sse::{Event, KeepAlive, Sse}}, Json};
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use crate::{error::{Error, Result}, knowledge::{db::KnowledgeDb, types::*}, paths::Paths, protocol::Operation, server::{self, ApiFailure, AppState}};
@@ -22,19 +22,66 @@ pub async fn ask(State(state): State<AppState>, payload: std::result::Result<Jso
         let history: Vec<Message> = serde_json::from_value(server::call(&state.paths, Operation::Conversation { id: id.clone(), before: None }).await?)?;
         Some(resolve_followup(&request.question, &history, &settings).await?)
     } else { None };
-    let context: AskContext = serde_json::from_value(server::call(&state.paths, Operation::PrepareAsk { request: request.clone(), retrieval_query }).await?)?;
     let cancel = CancellationToken::new();
-    state.cancellations.lock().map_err(|_| Error::Internal("Cancellation state unavailable".into()))?.insert(context.message_id.clone(), cancel.clone());
     let (sender, receiver) = mpsc::channel(32);
+    let (prepared, ready) = oneshot::channel();
     let task_cancel = cancel.clone();
+    // PrepareAsk writes a generating message. It runs inside the answer task, so a
+    // dropped handler (the client hung up) cannot leave that message unfinished.
     tokio::spawn(async move {
         let _permit = permit;
+        let Some((context, mut pending)) = start_answer(&state, &request, retrieval_query, &task_cancel, prepared).await else { return; };
         let id = context.message_id.clone();
-        answer(&state.paths, &request, context, &settings, &sender, &task_cancel).await;
+        if answer(&state.paths, &request, context, &settings, &sender, &task_cancel).await { pending.saved = true; }
         if let Ok(mut cancellations) = state.cancellations.lock() { cancellations.remove(&id); }
     });
-    let stream = CancelStream { inner: ReceiverStream::new(receiver), cancel };
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))).into_response())
+    match ready.await {
+        Ok(Ok(())) => {
+            let stream = CancelStream { inner: ReceiverStream::new(receiver), cancel };
+            Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))).into_response())
+        }
+        Ok(Err(error)) => Err(error.into()),
+        Err(_) => Err(Error::Internal("Answer task stopped before the question was recorded".into()).into()),
+    }
+}
+
+/// Records the question and registers cancellation. Returns `None` when the request
+/// failed or the handler is gone; any message already written is then finished by
+/// the returned guard's drop.
+async fn start_answer(state: &AppState, request: &AskRequest, retrieval_query: Option<String>, cancel: &CancellationToken, prepared: oneshot::Sender<Result<()>>) -> Option<(AskContext, PendingAnswer)> {
+    let value = match server::call(&state.paths, Operation::PrepareAsk { request: request.clone(), retrieval_query }).await {
+        Ok(value) => value,
+        Err(error) => { let _ = prepared.send(Err(error)); return None; }
+    };
+    let Some(id) = value["message_id"].as_str() else { let _ = prepared.send(Err(Error::Internal("Prepared answer has no message id".into()))); return None; };
+    let pending = PendingAnswer { paths: state.paths.clone(), id: id.to_owned(), saved: false };
+    let result = serde_json::from_value::<AskContext>(value).map_err(Error::from).and_then(|context| {
+        state.cancellations.lock().map_err(|_| Error::Internal("Cancellation state unavailable".into()))?.insert(context.message_id.clone(), cancel.clone());
+        Ok(context)
+    });
+    let context = match result { Ok(context) => context, Err(error) => { let _ = prepared.send(Err(error)); return None; } };
+    if prepared.send(Ok(())).is_err() {
+        if let Ok(mut cancellations) = state.cancellations.lock() { cancellations.remove(&context.message_id); }
+        return None;
+    }
+    Some((context, pending))
+}
+
+/// Marks a prepared answer failed unless its final state was saved: covers early
+/// returns, a dropped handler, panics and the task being dropped.
+struct PendingAnswer { paths: Paths, id: String, saved: bool }
+
+impl Drop for PendingAnswer {
+    fn drop(&mut self) {
+        if self.saved { return; }
+        // Without a runtime (process shutdown) the next start marks the message interrupted.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return; };
+        let (paths, id) = (self.paths.clone(), std::mem::take(&mut self.id));
+        runtime.spawn(async move {
+            let error = Some("Answer was interrupted before it completed; ask again".into());
+            let _ = server::call(&paths, Operation::FinishAsk { id, body: String::new(), citations: Vec::new(), state: "failed".into(), error }).await;
+        });
+    }
 }
 
 async fn resolve_followup(question: &str, history: &[Message], settings: &ModelSettings) -> Result<String> {
@@ -67,7 +114,8 @@ async fn resolve_followup(question: &str, history: &[Message], settings: &ModelS
     Ok(query.trim().to_owned())
 }
 
-async fn answer(paths: &Paths, request: &AskRequest, context: AskContext, settings: &ModelSettings, sender: &mpsc::Sender<EventResult>, cancel: &CancellationToken) {
+/// Streams one answer and saves its final state; returns whether the state was saved.
+async fn answer(paths: &Paths, request: &AskRequest, context: AskContext, settings: &ModelSettings, sender: &mpsc::Sender<EventResult>, cancel: &CancellationToken) -> bool {
     let mut body = String::new();
     let mut citations = Vec::new();
     let started = json!({"conversation_id":context.conversation_id,"message_id":context.message_id,"indexing_pending":context.retrieval.indexing_pending});
@@ -139,12 +187,14 @@ async fn answer(paths: &Paths, request: &AskRequest, context: AskContext, settin
     let state = if cancel.is_cancelled() { "cancelled" } else if result.is_ok() { "complete" } else { "failed" };
     let error = result.err().map(|error| error.to_string());
     let saved = server::call(paths, Operation::FinishAsk { id: context.message_id.clone(), body: body.clone(), citations: citations.clone(), state: state.into(), error: error.clone() }).await;
+    let persisted = saved.is_ok();
     let state = if saved.is_err() { "failed" } else { state };
     let final_error = error.or_else(|| saved.err().map(|error| format!("Answer could not be saved: {error}")));
     let event = if final_error.is_some() { "error" } else { "done" };
     let value = json!({"conversation_id":context.conversation_id,"message_id":context.message_id,"answer":body,"citations":citations,"state":state,"error":final_error});
     // Completing a dropped browser stream must still persist the terminal state.
     let _ = tokio::time::timeout(Duration::from_secs(2), sender.send(Ok(Event::default().event(event).data(value.to_string())))).await;
+    persisted
 }
 
 async fn model_error(response: reqwest::Response, settings: &ModelSettings) -> Error {
