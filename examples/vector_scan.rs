@@ -2,7 +2,8 @@
 //! the knowledge base builds an IVF index (ADR-006). Queries have the shape of `retrieve`'s
 //! vector stage: the 100 nearest rows by cosine distance, and the exact similarities of 30
 //! given rows. Synthetic tables have clustered random 384-dimensional unit vectors; `--table`
-//! measures an existing `vectors` directory (a copy, opened read-only).
+//! measures an existing `vectors` directory (a copy, opened read-only); `--stats` adds its
+//! layout: fragments and deletions of the latest version, index segments, files on disk.
 use std::{path::PathBuf, sync::Arc, time::Instant};
 use arrow_array::{FixedSizeListArray, Int64Array, RecordBatch, StringArray, types::Float32Type};
 use arrow_schema::{DataType, Field, Schema};
@@ -20,6 +21,8 @@ struct Args {
     /// Existing vectors directories (table `chunks`) to measure exact scans on.
     #[arg(long)] table: Vec<PathBuf>,
     #[arg(long, default_value_t = 60)] queries: usize,
+    /// Print the layout of each --table before measuring it.
+    #[arg(long)] stats: bool,
 }
 
 fn splitmix(state: &mut u64) -> u64 {
@@ -99,6 +102,41 @@ async fn measure(table: &Table, queries: usize, nprobes: Option<usize>) -> anyho
     Ok(())
 }
 
+/// Layout of a table: its latest version (fragments, deletions, index segments) and the files
+/// its directory holds for every version still on disk.
+async fn layout(directory: &std::path::Path, table: &Table) -> anyhow::Result<()> {
+    use lance::index::DatasetIndexExt;
+    let dataset = table.dataset().ok_or_else(|| anyhow::anyhow!("not a local table"))?.get().await?;
+    let fragments = dataset.get_fragments();
+    let rows: Vec<usize> = fragments.iter().map(|fragment| fragment.metadata().physical_rows.unwrap_or(0)).collect();
+    let deletions: Vec<usize> = fragments.iter().filter_map(|fragment| fragment.metadata().deletion_file.as_ref()).map(|file| file.num_deleted_rows.unwrap_or(0)).collect();
+    println!("  version {} ({} versions on disk); {} fragments, {}..={} rows each; {} with deletions ({} rows deleted)",
+        dataset.version().version, dataset.count_versions().await?, fragments.len(), rows.iter().min().unwrap_or(&0), rows.iter().max().unwrap_or(&0),
+        deletions.len(), deletions.iter().sum::<usize>());
+    let mut indices: std::collections::BTreeMap<String, (usize, u64)> = Default::default();
+    for index in dataset.load_indices().await?.iter() {
+        let entry = indices.entry(index.name.clone()).or_default();
+        entry.0 += 1;
+        entry.1 += index.fragment_bitmap.as_ref().map_or(0, |bitmap| bitmap.len());
+    }
+    for (name, (segments, covered)) in indices { println!("  index {name}: {segments} segments covering {covered} fragments"); }
+    let chunks = directory.join("chunks.lance");
+    for part in ["data", "_deletions", "_versions", "_transactions", "_indices"] {
+        let (mut files, mut bytes) = (0_u64, 0_u64);
+        let mut pending = vec![chunks.join(part)];
+        while let Some(path) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&path) else { continue };
+            for entry in entries {
+                let entry = entry?;
+                let metadata = entry.metadata()?;
+                if metadata.is_dir() { pending.push(entry.path()); } else { files += 1; bytes += metadata.len(); }
+            }
+        }
+        println!("  {part:<14} {files:6} files {:9.1} MB", bytes as f64 / 1e6);
+    }
+    Ok(())
+}
+
 async fn open(directory: &std::path::Path) -> anyhow::Result<lancedb::Connection> {
     // The session limits of the knowledge base's vector table.
     let session = Arc::new(lance::session::Session::new(64 * 1024 * 1024, 32 * 1024 * 1024, Default::default()));
@@ -148,6 +186,7 @@ fn main() -> anyhow::Result<()> {
         for directory in &args.table {
             let table = open(directory).await?.open_table("chunks").execute().await?;
             println!("{}: {} rows", directory.display(), table.count_rows(None).await?);
+            if args.stats { layout(directory, &table).await?; }
             measure(&table, args.queries, None).await?;
         }
         if !args.rows.is_empty() {

@@ -207,12 +207,7 @@ impl KnowledgeDb {
 
     fn load_chunks(&self, ids: &[i64], text: bool, vector: bool) -> Result<std::collections::HashMap<i64, (Chunk, bool)>> {
         if ids.is_empty() { return Ok(Default::default()); }
-        let sql = format!("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,{},c.location,{},v.applicability,c.section_path,
-            CASE v.kind WHEN 'experience' THEN EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)
-              ELSE EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id) END
-            FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.id IN (SELECT value FROM json_each(?1)) AND v.state='ready'",
-            if text { "c.text" } else { "''" }, if vector { "c.vector" } else { "NULL" });
-        let mut statement = self.connection.prepare_cached(&sql)?;
+        let mut statement = self.connection.prepare_cached(&load_sql(text, vector))?;
         let rows = statement.query_map([serde_json::to_string(ids)?], |row| Ok((read_chunk(row)?, row.get::<_, bool>(13)?)))?;
         let mut chunks = std::collections::HashMap::with_capacity(ids.len());
         for row in rows { let (chunk, active) = row?; chunks.insert(chunk.id, (chunk, active)); }
@@ -238,18 +233,9 @@ impl KnowledgeDb {
     /// contains every word.
     pub fn lexical(&self, request: &RetrieveRequest, limit: usize) -> Result<Vec<LexicalCandidate>> {
         let analysis = lexical::analyze(&*self.lexicon()?, &request.query);
-        // Keyword mode: every content unit; with only stopwords left, every word.
-        let (expression, units) = if request.keyword { (analysis.all_expression(), if analysis.units.is_empty() { &analysis.literal_units } else { &analysis.units }) }
-            else { (analysis.any_expression(), &analysis.units) };
+        let (expression, units) = lexical_query(request, &analysis);
         if expression.is_empty() { return Ok(Vec::new()); }
-        let mut statement = self.connection.prepare("SELECT c.id,kb_fts.title,kb_fts.body FROM kb_fts JOIN kb_chunks c ON c.id=kb_fts.rowid JOIN kb_versions v ON v.id=c.version_id
-            WHERE kb_fts MATCH ?1 AND v.state='ready' AND (?2 IS NULL OR v.project=?2) AND (?3 IS NULL OR v.kind=?3)
-            AND NOT EXISTS(SELECT 1 FROM json_each(?4) t WHERE t.value NOT IN (SELECT value FROM json_each(v.tags)))
-            AND ((v.kind='document' AND EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id))
-              OR (v.kind='experience' AND EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)))
-            ORDER BY bm25(kb_fts,3.0,1.0),c.id LIMIT ?5")?;
-        let rows = statement.query_map(params![expression, request.filter.project, request.kind, serde_json::to_string(&request.filter.tags)?, limit as i64],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        let rows = self.lexical_rows(&expression, request, limit)?;
         if rows.is_empty() { return Ok(Vec::new()); }
         let anchors = lexical::identifier_anchors(&request.query);
         let anchor_units: Vec<&lexical::Unit> = units.iter().filter(|unit| unit.identifier && anchors.contains(&unit.literal)).collect();
@@ -261,6 +247,52 @@ impl KnowledgeDb {
             let matched: f64 = units.iter().zip(&weights).filter(|(unit, _)| lexical::contains_phrase(&tokens, &unit.tokens)).map(|(_, weight)| weight).sum();
             let anchored = !anchor_units.is_empty() && anchor_units.iter().all(|unit| lexical::contains_phrase(&tokens, &unit.tokens));
             LexicalCandidate { id, coverage: if total > 0.0 { matched / total } else { 0.0 }, anchored }
+        }).collect())
+    }
+
+    /// Full-text candidates of a MATCH expression: chunk id, analysed title and text.
+    fn lexical_rows(&self, expression: &str, request: &RetrieveRequest, limit: usize) -> Result<Vec<(i64, String, String)>> {
+        let mut statement = self.connection.prepare_cached(LEXICAL_SQL)?;
+        let rows = statement.query_map(self.lexical_parameters(expression, request, limit)?,
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Diagnostics (examples/lexical_plan.rs): the full-text query `lexical` runs for a
+    /// request, or `sql` with the same parameters, and SQLite's plans for it and for loading
+    /// chunks.
+    #[doc(hidden)]
+    pub fn explain_lexical(&self, request: &RetrieveRequest, sql: Option<&str>) -> Result<LexicalPlan> {
+        let analysis = lexical::analyze(&*self.lexicon()?, &request.query);
+        let (expression, units) = lexical_query(request, &analysis);
+        let sql = sql.unwrap_or(LEXICAL_SQL);
+        let plan = if expression.is_empty() { Vec::new() } else { self.query_plan(sql, self.lexical_parameters(&expression, request, 100)?)? };
+        let load_plan = self.query_plan(&load_sql(true, true), ["[1,2,3]"])?;
+        Ok(LexicalPlan { units: units.iter().map(lexical::Unit::phrase).collect(), expression, sql: sql.into(), plan, load_plan })
+    }
+
+    /// Runs a full-text candidate query with the parameters of `lexical`; diagnostics only.
+    #[doc(hidden)]
+    pub fn run_lexical_sql(&self, sql: &str, expression: &str, request: &RetrieveRequest, limit: usize) -> Result<Vec<i64>> {
+        let mut statement = self.connection.prepare_cached(sql)?;
+        let rows = statement.query_map(self.lexical_parameters(expression, request, limit)?, |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    fn lexical_parameters(&self, expression: &str, request: &RetrieveRequest, limit: usize) -> Result<LexicalParameters> {
+        Ok((expression.to_owned(), request.filter.project.clone(), request.kind.clone(), serde_json::to_string(&request.filter.tags)?, limit as i64))
+    }
+
+    /// `EXPLAIN QUERY PLAN` of a statement, one line per step, indented by depth.
+    fn query_plan(&self, sql: &str, parameters: impl rusqlite::Params) -> Result<Vec<String>> {
+        let mut statement = self.connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let steps = statement.query_map(parameters, |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(3)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut depth = std::collections::HashMap::new();
+        Ok(steps.into_iter().map(|(id, parent, detail)| {
+            let level = depth.get(&parent).map_or(0, |level| level + 1);
+            depth.insert(id, level);
+            format!("{}{detail}", "  ".repeat(level))
         }).collect())
     }
 
@@ -532,6 +564,42 @@ pub fn unsigned(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64>
 }
 
 const KB_FTS_LEXICON: &str = "kb_fts_lexicon";
+
+/// Full-text candidates of `lexical`: chunks of current source versions that match the
+/// expression and the request's filters, in BM25 order (title weight 3).
+const LEXICAL_SQL: &str = "SELECT c.id,kb_fts.title,kb_fts.body FROM kb_fts JOIN kb_chunks c ON c.id=kb_fts.rowid JOIN kb_versions v ON v.id=c.version_id
+    WHERE kb_fts MATCH ?1 AND v.state='ready' AND (?2 IS NULL OR v.project=?2) AND (?3 IS NULL OR v.kind=?3)
+    AND NOT EXISTS(SELECT 1 FROM json_each(?4) t WHERE t.value NOT IN (SELECT value FROM json_each(v.tags)))
+    AND ((v.kind='document' AND EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id))
+      OR (v.kind='experience' AND EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)))
+    ORDER BY bm25(kb_fts,3.0,1.0),c.id LIMIT ?5";
+
+/// Published chunks with their current-version status; `text` and `vector` select whether the
+/// chunk text and embedding are read.
+fn load_sql(text: bool, vector: bool) -> String {
+    format!("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,{},c.location,{},v.applicability,c.section_path,
+        CASE v.kind WHEN 'experience' THEN EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)
+          ELSE EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id) END
+        FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.id IN (SELECT value FROM json_each(?1)) AND v.state='ready'",
+        if text { "c.text" } else { "''" }, if vector { "c.vector" } else { "NULL" })
+}
+
+/// The MATCH expression of a request and the content units whose IDF-weighted share a
+/// candidate covers. Keyword mode: every content unit; with only stopwords left, every word.
+fn lexical_query<'a>(request: &RetrieveRequest, analysis: &'a lexical::Analysis) -> (String, &'a [lexical::Unit]) {
+    if request.keyword { (analysis.all_expression(), if analysis.units.is_empty() { &analysis.literal_units } else { &analysis.units }) }
+    else { (analysis.any_expression(), &analysis.units) }
+}
+
+/// Parameters of the full-text candidate query: MATCH expression, project, kind, tags JSON
+/// and limit.
+type LexicalParameters = (String, Option<String>, Option<String>, String, i64);
+
+/// Diagnostics of the full-text candidate query: the request's content units, its MATCH
+/// expression, the SQL and SQLite's plans for it and for loading chunks.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct LexicalPlan { pub units: Vec<String>, pub expression: String, pub sql: String, pub plan: Vec<String>, pub load_plan: Vec<String> }
 
 /// A full-text candidate passage, the weighted share of query units it contains and
 /// whether it contains every hard identifier of the query.

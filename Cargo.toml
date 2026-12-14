@@ -74,6 +74,10 @@ required-features = ["server"]
 name = "vector_scan"
 required-features = ["server"]
 
+[[example]]
+name = "lexical_plan"
+required-features = ["server"]
+
 [profile.release]
 lto = "thin"
 strip = "debuginfo"
