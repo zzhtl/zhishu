@@ -28,6 +28,12 @@ pub const RECALL_TARGET: f64 = 0.95;
 /// changed by a tenth since the last check.
 pub const RECALL_CHECK_INTERVAL_MS: i64 = 86_400_000;
 
+/// Maintenance deletes table versions that were superseded at least this long ago, with the
+/// files only they reference. A query reads the version that was current when it started, so
+/// a version is deleted only after a newer one has existed for the whole retention; the
+/// latest version is never deleted.
+pub const VERSION_RETENTION_MS: i64 = 300_000;
+
 /// IVF partitions for a table of `rows` rows: √rows, clamped to 16..=1024.
 pub fn partitions_for(rows: usize) -> u32 { ((rows as f64).sqrt().ceil() as u32).clamp(16, 1024) }
 
@@ -112,14 +118,22 @@ pub struct VectorRow {
 pub struct Vectors {
     runtime: tokio::runtime::Runtime,
     table: Table,
-    maintenance: Option<tokio::task::JoinHandle<std::result::Result<IndexState, lancedb::Error>>>,
+    maintenance: Option<Task<(IndexState, Option<i64>)>>,
+    pruning: Option<Task<Option<i64>>>,
+    /// When the versions that maintenance or pruning left can be deleted (Unix ms); None when
+    /// the latest version was the only one.
+    pub prune_due_ms: Option<i64>,
     pub created: bool,
     indexed_columns: HashSet<String>,
     nprobes: usize,
     /// Queries bypass the vector index: the table has no recorded IVF build.
     exact: bool,
     min_index_rows: usize,
+    retention_ms: i64,
 }
+
+/// Maintenance or pruning running on the Lance runtime.
+type Task<T> = tokio::task::JoinHandle<std::result::Result<T, lancedb::Error>>;
 
 fn index_error(error: impl std::fmt::Display) -> Error { Error::Unavailable(format!("Vector index: {error}")) }
 
@@ -136,7 +150,8 @@ impl Vectors {
             }
         }).map_err(index_error)?;
         let indexed_columns = runtime.block_on(table.list_indices()).map_err(index_error)?.into_iter().flat_map(|index| index.columns).collect();
-        Ok(Self { runtime, table, maintenance: None, created, indexed_columns, nprobes: LEGACY_NPROBES, exact: true, min_index_rows: MIN_INDEX_ROWS })
+        Ok(Self { runtime, table, maintenance: None, pruning: None, prune_due_ms: None, created, indexed_columns, nprobes: LEGACY_NPROBES, exact: true,
+            min_index_rows: MIN_INDEX_ROWS, retention_ms: VERSION_RETENTION_MS })
     }
 
     pub fn upsert(&mut self, rows: &[VectorRow]) -> Result<()> {
@@ -184,6 +199,9 @@ impl Vectors {
 
     /// Rows from which maintenance builds an IVF index; MIN_INDEX_ROWS outside tests.
     pub fn set_min_index_rows(&mut self, rows: usize) { self.min_index_rows = rows.max(1); }
+
+    /// How long superseded versions are kept; VERSION_RETENTION_MS outside tests.
+    pub fn set_version_retention_ms(&mut self, retention_ms: i64) { self.retention_ms = retention_ms.max(0); }
 
     pub fn search(&self, vector: &[f32], request: &RetrieveRequest, limit: usize) -> Result<Vec<(i64, f64)>> {
         self.nearest(vector, request, limit, None)
@@ -238,10 +256,31 @@ impl Vectors {
     /// from the persisted `state`. `queries` are the query-like vectors of the self-check;
     /// without them an IVF index is not checked. Returns false while a previous run is active.
     pub fn start_maintenance(&mut self, state: IndexState, queries: Vec<Vec<f32>>) -> bool {
-        if self.maintenance.is_some() { return false; }
+        if self.busy() { return false; }
         let table = self.table.clone();
-        self.maintenance = Some(self.runtime.spawn(maintain(table, state, self.min_index_rows, queries)));
+        self.maintenance = Some(self.runtime.spawn(maintain(table, state, self.min_index_rows, queries, self.retention_ms)));
         true
+    }
+
+    /// Maintenance or pruning runs in the background.
+    pub fn busy(&self) -> bool { self.maintenance.is_some() || self.pruning.is_some() }
+
+    /// Deletes, in the background, the versions superseded for the retention period; their
+    /// deletion is otherwise part of maintenance. Returns false while either runs.
+    pub fn start_pruning(&mut self) -> bool {
+        if self.busy() { return false; }
+        let (table, retention) = (self.table.clone(), self.retention_ms);
+        self.pruning = Some(self.runtime.spawn(async move { prune(&table, now_ms() - retention, retention).await.map(|(_, due)| due) }));
+        true
+    }
+
+    /// None: no pruning started. Some(false): still running. Some(true): finished, and
+    /// `prune_due_ms` says when the next pruning is due.
+    pub fn poll_pruning(&mut self) -> Result<Option<bool>> {
+        if !self.pruning.as_ref().is_some_and(|task| task.is_finished()) { return Ok(self.pruning.as_ref().map(|_| false)); }
+        let Some(task) = self.pruning.take() else { return Ok(None) };
+        self.prune_due_ms = self.runtime.block_on(task).map_err(index_error)?.map_err(index_error)?;
+        Ok(Some(true))
     }
 
     /// None: no maintenance started. Some(None): still running. Some(Some(state)): finished;
@@ -251,13 +290,14 @@ impl Vectors {
             return Ok(self.maintenance.as_ref().map(|_| None));
         }
         let Some(task) = self.maintenance.take() else { return Ok(None) };
-        let state = self.runtime.block_on(task).map_err(index_error)?.map_err(index_error)?;
+        let (state, prune_due) = self.runtime.block_on(task).map_err(index_error)?.map_err(index_error)?;
+        self.prune_due_ms = prune_due;
         self.follow(&state);
         Ok(Some(Some(state)))
     }
 }
 
-async fn maintain(table: Table, mut state: IndexState, min_rows: usize, queries: Vec<Vec<f32>>) -> std::result::Result<IndexState, lancedb::Error> {
+async fn maintain(table: Table, mut state: IndexState, min_rows: usize, queries: Vec<Vec<f32>>, retention_ms: i64) -> std::result::Result<(IndexState, Option<i64>), lancedb::Error> {
     let rows = table.count_rows(None).await?;
     let mut rebuilt = false;
     if rows > 0 {
@@ -305,8 +345,28 @@ async fn maintain(table: Table, mut state: IndexState, min_rows: usize, queries:
             }
         }
     }
-    table.optimize(OptimizeAction::Prune { older_than: None, delete_unverified: None, error_if_tagged_old_versions: None }).await?;
-    Ok(state)
+    let (_, prune_due) = prune(&table, now_ms() - retention_ms, retention_ms).await?;
+    Ok((state, prune_due))
+}
+
+/// Deletes the versions older than the one that was current at `cutoff_ms` (a Unix time in
+/// milliseconds): each was replaced by a newer version no later than the cutoff. Lance's own
+/// age-based pruning deletes a version by its creation time instead, which would also delete
+/// the version a running query reads when the table was not written for a while before it was
+/// replaced. Returns the number of deleted versions and, when older versions remain, when
+/// the latest one will have been current for `retention_ms`: all others can then be deleted.
+async fn prune(table: &Table, cutoff_ms: i64, retention_ms: i64) -> std::result::Result<(u64, Option<i64>), lancedb::Error> {
+    let Some(dataset) = table.dataset() else { return Ok((0, None)) };
+    let dataset = dataset.get().await?;
+    let versions = dataset.versions().await?;
+    let Some(latest) = versions.iter().max_by_key(|version| version.version) else { return Ok((0, None)) };
+    let keep = versions.iter().filter(|version| version.timestamp.timestamp_millis() <= cutoff_ms).map(|version| version.version).max().unwrap_or(0);
+    let deleted = if versions.iter().any(|version| version.version < keep) {
+        let policy = lance::dataset::cleanup::CleanupPolicy { before_version: Some(keep), ..Default::default() };
+        dataset.cleanup_with_policy(policy).await?.old_versions
+    } else { 0 };
+    let remaining = versions.iter().filter(|version| version.version >= keep).count();
+    Ok((deleted, (remaining > 1).then(|| latest.timestamp.timestamp_millis() + retention_ms)))
 }
 
 /// Recall@RECALL_K of approximate search with `nprobes` against an exact scan, for each of the
@@ -654,5 +714,93 @@ mod tests {
         let partitions = first.build.as_ref().unwrap().partitions;
         assert!((24..=34).contains(&partitions), "{first:?}");
         assert_eq!(run(&mut vectors, first.clone(), &passage_queries(16)).build, first.build);
+    }
+
+    /// Versions on disk with their commit times (Unix ms), oldest first.
+    fn versions(vectors: &Vectors) -> Vec<(u64, i64)> {
+        let mut versions: Vec<(u64, i64)> = vectors.runtime.block_on(async { vectors.table.dataset().unwrap().get().await.unwrap().versions().await.unwrap() })
+            .into_iter().map(|version| (version.version, version.timestamp.timestamp_millis())).collect();
+        versions.sort_unstable();
+        versions
+    }
+
+    fn files(dir: &Path, part: &str) -> usize { std::fs::read_dir(dir.join("chunks.lance").join(part)).map_or(0, Iterator::count) }
+
+    #[test]
+    fn superseded_versions_are_deleted_after_the_retention_and_running_reads_keep_theirs() {
+        let dir = directory();
+        let mut vectors = open(dir.path());
+        for first in (0..400).step_by(100) { vectors.upsert(&rows(first..first + 100, 8)).unwrap(); }
+        // A read that started on the current version, like a query still running.
+        let reader = vectors.runtime.block_on(vectors.table.dataset().unwrap().get()).unwrap();
+        let held = reader.version().version;
+        std::thread::sleep(Duration::from_millis(20));
+        let cutoff = now_ms();
+        std::thread::sleep(Duration::from_millis(20));
+        vectors.upsert(&rows(400..500, 8)).unwrap();
+        vectors.delete(&[0, 1]).unwrap();
+        let before = versions(&vectors);
+        let (latest, latest_ms) = *before.last().unwrap();
+        assert!(held > 1 && latest > held + 1, "{before:?}");
+
+        // The versions replaced before the cutoff are deleted. The version that was current at
+        // the cutoff stays with its files, and the read finishes on it.
+        let (deleted, due) = vectors.runtime.block_on(prune(&vectors.table, cutoff, 60_000)).unwrap();
+        assert_eq!(deleted, held - 1);
+        assert_eq!(versions(&vectors).into_iter().map(|(version, _)| version).collect::<Vec<_>>(), (held..=latest).collect::<Vec<_>>());
+        assert_eq!(due, Some(latest_ms + 60_000), "the rest can go once the latest version has been current for the retention");
+        let scanned: usize = vectors.runtime.block_on(async { reader.scan().try_into_stream().await.unwrap().try_collect::<Vec<_>>().await.unwrap() })
+            .iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(scanned, 400);
+
+        // Once the latest version is older than the retention it is the only one left, and only
+        // its files remain.
+        std::thread::sleep(Duration::from_millis(20));
+        let (deleted, due) = vectors.runtime.block_on(prune(&vectors.table, now_ms(), 60_000)).unwrap();
+        assert_eq!((deleted, due), (latest - held, None));
+        assert_eq!(versions(&vectors), vec![(latest, latest_ms)]);
+        let manifests = std::fs::read_dir(dir.path().join("chunks.lance/_versions")).unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().extension().is_some_and(|extension| extension == "manifest")).count();
+        assert_eq!(manifests, 1);
+        let dataset = vectors.runtime.block_on(vectors.table.dataset().unwrap().get()).unwrap();
+        let referenced: usize = dataset.get_fragments().iter().map(|fragment| fragment.metadata().files.len()).sum();
+        assert_eq!(files(dir.path(), "data"), referenced);
+        assert_eq!(vectors.runtime.block_on(prune(&vectors.table, now_ms(), 60_000)).unwrap(), (0, None));
+        let probe = rows(7..8, 8).remove(0).vector;
+        assert_eq!(vectors.search(&probe, &request(true), 1000).unwrap().len(), 498);
+    }
+
+    #[test]
+    fn maintenance_compacts_upserts_and_the_versions_it_leaves_are_pruned_later() {
+        let dir = directory();
+        let mut vectors = open(dir.path());
+        vectors.set_version_retention_ms(60_000);
+        for first in (0..600).step_by(50) { vectors.upsert(&rows(first..first + 50, 8)).unwrap(); }
+        vectors.upsert(&rows(0..100, 8)).unwrap();
+        let fragments = |vectors: &Vectors| vectors.runtime.block_on(vectors.table.dataset().unwrap().get()).unwrap().get_fragments().len();
+        // Twelve appended fragments; replacing rows 0..100 deletes the first two whole and
+        // appends one more.
+        assert_eq!(fragments(&vectors), 11);
+        run(&mut vectors, IndexState::default(), &[]);
+        assert!(fragments(&vectors) <= 2, "{} fragments", fragments(&vectors));
+        // Every version is younger than the retention: nothing is deleted yet, and the next
+        // pruning is due when the latest version has been current for the retention.
+        let left = versions(&vectors);
+        assert_eq!(left.first().map(|(version, _)| *version), Some(1));
+        assert_eq!(vectors.prune_due_ms, Some(left.last().unwrap().1 + 60_000));
+
+        vectors.set_version_retention_ms(0);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(vectors.start_pruning());
+        assert!(!vectors.start_maintenance(IndexState::default(), Vec::new()), "one background task at a time");
+        let start = Instant::now();
+        while vectors.poll_pruning().unwrap() != Some(true) {
+            assert!(start.elapsed() < Duration::from_secs(60), "pruning did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((versions(&vectors), vectors.prune_due_ms), (vec![*left.last().unwrap()], None));
+        assert_eq!(vectors.poll_pruning().unwrap(), None);
+        let probe = rows(7..8, 8).remove(0).vector;
+        assert_eq!(vectors.search(&probe, &request(true), 1000).unwrap().len(), 600);
     }
 }

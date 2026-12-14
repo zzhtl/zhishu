@@ -35,6 +35,10 @@ pub struct Knowledge {
     /// Maintenance of an IVF-sized table waits one tick for the model, which embeds the
     /// query-like vectors of its recall self-check.
     recall_waiting: bool,
+    /// When superseded vector-table versions are next deleted outside maintenance (Unix ms):
+    /// once after opening, then when the versions left by the last run have aged.
+    prune_at_ms: Option<i64>,
+    version_retention_ms: i64,
 }
 
 /// Admission rules of `retrieve`. Every value is reproduced from the calibration split of
@@ -121,7 +125,8 @@ impl Knowledge {
         }
         Ok(Self { db, paths: paths.clone(), vectors: None,
             parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default(), gate: GATE, vector_waiting: false,
-            min_index_rows: MIN_INDEX_ROWS, recall_waiting: false })
+            min_index_rows: MIN_INDEX_ROWS, recall_waiting: false,
+            prune_at_ms: paths.root.join("vectors").exists().then(now_ms), version_retention_ms: vectors::VERSION_RETENTION_MS })
     }
 
     fn vectors(&mut self) -> Result<&mut Vectors> {
@@ -133,6 +138,7 @@ impl Knowledge {
             }
             vectors.follow(&self.index_state()?);
             vectors.set_min_index_rows(self.min_index_rows);
+            vectors.set_version_retention_ms(self.version_retention_ms);
             self.vectors = Some(vectors);
         }
         self.vectors.as_mut().ok_or_else(|| Error::Internal("Vector index was not initialized".into()))
@@ -156,6 +162,13 @@ impl Knowledge {
     pub fn set_min_index_rows(&mut self, rows: usize) {
         self.min_index_rows = rows.max(1);
         if let Some(vectors) = self.vectors.as_mut() { vectors.set_min_index_rows(self.min_index_rows); }
+    }
+
+    /// How long superseded vector-table versions are kept; tests shorten it.
+    #[doc(hidden)]
+    pub fn set_version_retention_ms(&mut self, retention_ms: i64) {
+        self.version_retention_ms = retention_ms.max(0);
+        if let Some(vectors) = self.vectors.as_mut() { vectors.set_version_retention_ms(self.version_retention_ms); }
     }
 
     /// Replaces the admission rules; only calibration runs use other rules than `GATE`.
@@ -454,6 +467,7 @@ impl Knowledge {
     fn maintenance_due(&self) -> bool { self.index_dirty > 0 && !self.maintenance_backoff }
 
     pub fn has_background_work(&self) -> Result<bool> {
+        if self.vectors.as_ref().is_some_and(Vectors::busy) || self.prune_at_ms.is_some_and(|at| now_ms() >= at) { return Ok(true); }
         if self.maintenance_due() || self.db.pending()? > 0 || self.db.rebuild_pending()? > 0
             || (!self.vector_waiting && self.db.vector_rebuild_pending()? > 0) { return Ok(true); }
         Ok(self.db.connection.query_row("SELECT EXISTS(SELECT 1 FROM kb_versions WHERE state='obsolete') OR EXISTS(SELECT 1 FROM kb_jobs WHERE state='cancelled' AND path!='')
@@ -475,9 +489,18 @@ impl Knowledge {
 
     fn tick_inner(&mut self, store: &Store, model: Option<&mut Embedder>) -> Result<()> {
         if let Some(vectors) = self.vectors.as_mut() {
+            match vectors.poll_pruning() {
+                Ok(Some(false)) => return Ok(()),
+                Ok(Some(true)) => self.prune_at_ms = vectors.prune_due_ms,
+                Ok(None) => {}
+                Err(error) => { self.prune_at_ms = Some(now_ms() + MAINTENANCE_RETRY_MS); return Err(error); }
+            }
+        }
+        if let Some(vectors) = self.vectors.as_mut() {
             match vectors.poll_maintenance() {
                 Ok(Some(None)) => return Ok(()),
                 Ok(Some(Some(state))) => {
+                    self.prune_at_ms = vectors.prune_due_ms;
                     self.save_index_state(&state)?;
                     self.index_dirty = self.index_dirty.saturating_sub(self.maintenance_dirty);
                     self.db.connection.execute("UPDATE metadata SET value=?1 WHERE key='knowledge_index_dirty'", [self.index_dirty.to_string()])?;
@@ -521,6 +544,11 @@ impl Knowledge {
             self.maintenance_dirty = self.index_dirty;
             self.maintenance_backoff = false;
             self.set_maintenance("running")?;
+            return Ok(());
+        }
+        if self.prune_at_ms.is_some_and(|at| now_ms() >= at) {
+            self.prune_at_ms = None;
+            self.vectors()?.start_pruning();
             return Ok(());
         }
         let repair: Option<String> = self.db.connection.query_row("SELECT c.version_id FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.indexed=0 AND v.state='ready' LIMIT 1", [], |row| row.get(0)).optional()?;

@@ -488,6 +488,25 @@ fn queries_scan_exactly_until_the_table_reaches_the_index_threshold() {
     assert_eq!(sources(&fixture.retrieve("threshold target", 5))[0], target);
 }
 
+#[test]
+fn vector_versions_left_by_maintenance_are_deleted_once_they_have_aged() {
+    let mut fixture = Fixture::new();
+    fixture.knowledge.set_version_retention_ms(2_000);
+    let target = fixture.experience("版本", &[("retention target passage", 0.9)]);
+    for i in 0..5 { fixture.experience(&format!("versions {i}"), &[(&format!("filler passage v{i}"), 0.3)]); }
+    let manifests = |fixture: &Fixture| std::fs::read_dir(fixture.paths.root.join("vectors/chunks.lance/_versions")).unwrap()
+        .filter(|entry| entry.as_ref().unwrap().path().extension().is_some_and(|extension| extension == "manifest")).count();
+    // Maintenance compacts the writes. The versions it replaced are younger than the retention,
+    // so they stay until a later pruning.
+    fixture.tick_until(|f| f.sql::<i64>("SELECT count(*) FROM metadata WHERE key='knowledge_index_maintained_at'") == 1
+        && f.knowledge.statistics().unwrap()["index_maintenance"] == "idle");
+    assert!(manifests(&fixture) > 1);
+    fixture.tick_until(|f| manifests(f) == 1);
+    fixture.tick_until(|f| !f.knowledge.background_active());
+    assert_eq!(manifests(&fixture), 1);
+    assert_eq!(sources(&fixture.retrieve("retention target", 5))[0], target);
+}
+
 fn model_directory() -> std::path::PathBuf {
     std::env::var_os("ZHISHU_MODEL_DIR").map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/validation/model"), Into::into)
 }
