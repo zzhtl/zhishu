@@ -78,12 +78,26 @@ fn daemon_binary() -> Result<PathBuf> {
     Err(Error::Unavailable("The desktop installation must include the zhishu CLI binary beside it".into()))
 }
 
+/// Environment variable with the idle time, in seconds, after which a daemon started on demand
+/// exits; the daemon's default (300) applies when it is unset.
+pub const DAEMON_IDLE_VARIABLE: &str = "ZHISHU_DAEMON_IDLE_SECONDS";
+
+fn daemon_idle_seconds() -> Result<Option<u64>> {
+    let Some(value) = std::env::var_os(DAEMON_IDLE_VARIABLE) else { return Ok(None) };
+    match value.to_str().and_then(|value| value.trim().parse::<u64>().ok()) {
+        Some(seconds) if seconds > 0 => Ok(Some(seconds)),
+        _ => Err(Error::Invalid(format!("{DAEMON_IDLE_VARIABLE} must be a positive whole number of seconds"))),
+    }
+}
+
 fn spawn_daemon(paths: &Paths) -> Result<()> {
+    let idle_seconds = daemon_idle_seconds()?;
     // Truncate at startup rather than growing an unbounded log for a local desktop tool.
     let log = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(paths.log())?;
     let mut command = Command::new(daemon_binary()?);
     command.arg("--data-dir").arg(&paths.root).arg("daemon").arg("run")
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
+    if let Some(seconds) = idle_seconds { command.arg("--idle-seconds").arg(seconds.to_string()); }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

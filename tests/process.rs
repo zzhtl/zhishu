@@ -75,3 +75,22 @@ fn worker_exits_after_idle_timeout() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_started_on_demand_takes_its_idle_time_from_the_environment() {
+    let dir=directory();
+    let run=|idle:&str| Command::new(env!("CARGO_BIN_EXE_zhishu")).arg("--data-dir").arg(dir.path()).arg("status").env(client::DAEMON_IDLE_VARIABLE,idle).output().unwrap();
+    let rejected=run("0");
+    assert!(!rejected.status.success());
+    let output=format!("{}{}",String::from_utf8_lossy(&rejected.stdout),String::from_utf8_lossy(&rejected.stderr));
+    assert!(output.contains(client::DAEMON_IDLE_VARIABLE),"{output}");
+    let started=run("1");
+    assert!(started.status.success(),"{}",String::from_utf8_lossy(&started.stdout));
+    let pid=serde_json::from_slice::<serde_json::Value>(&started.stdout).unwrap()["data"]["pid"].as_u64().unwrap();
+    let start=Instant::now();
+    while Path::new(&format!("/proc/{pid}")).exists() {
+        assert!(start.elapsed()<Duration::from_secs(10),"daemon started with a 1 s idle time remained alive");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
