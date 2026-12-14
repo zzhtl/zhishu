@@ -103,6 +103,11 @@ pub struct RetrieveStats {
     pub chunk_queries: usize,
 }
 
+/// Chunks one retrieval has loaded (published ones, with text and embedding) and every id it
+/// requested, published or not.
+#[derive(Default)]
+struct Loaded { chunks: HashMap<i64, (db::Chunk, bool)>, requested: HashSet<i64> }
+
 impl Knowledge {
     pub fn open(paths: &Paths) -> Result<Self> {
         let db = KnowledgeDb::open(paths)?;
@@ -203,8 +208,11 @@ impl Knowledge {
         let lexical = self.db.lexical(request, 100)?;
         let mut degraded = None;
         let mut semantic = Vec::new();
+        // Chunks loaded so far, with their text and embedding; ids that were requested but are
+        // not published are remembered so that they are not requested again.
+        let mut loaded = Loaded::default();
         if let Some(vector) = vector {
-            match self.semantic(request, vector, &lexical.iter().map(|candidate| candidate.id).collect::<Vec<_>>()) {
+            match self.semantic(request, vector, &lexical.iter().map(|candidate| candidate.id).collect::<Vec<_>>(), &mut loaded) {
                 Ok(found) => semantic = found,
                 Err(Error::Unavailable(reason)) => degraded = Some(format!("vector_index_unavailable: {reason}; results use full-text search only")),
                 Err(error) => return Err(error),
@@ -231,8 +239,8 @@ impl Knowledge {
         let anchors = crate::store::identifier_anchors(&request.query);
         let mut anchored: HashMap<String, bool> = HashMap::new();
         let mut per_source: HashMap<String, usize> = HashMap::new();
-        let mut chunks = self.db.chunks_with_vectors(&ranked.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
-        self.last_retrieve.chunk_queries += 1;
+        self.load(&mut loaded, ranked.iter().map(|(id, _)| *id))?;
+        let mut chunks = loaded.chunks;
         let identifiers = crate::lexical::identifiers(&request.query);
         if !identifiers.is_empty() {
             // Passages that themselves contain every identifier of the query (hard or soft)
@@ -297,19 +305,30 @@ impl Knowledge {
         Ok(retrieval)
     }
 
+    /// Loads the chunks among `ids` that were not requested yet, in one query.
+    fn load(&mut self, loaded: &mut Loaded, ids: impl IntoIterator<Item = i64>) -> Result<()> {
+        let missing: Vec<i64> = ids.into_iter().filter(|id| loaded.requested.insert(*id)).collect();
+        if missing.is_empty() { return Ok(()); }
+        loaded.chunks.extend(self.db.chunks_with_vectors(&missing)?);
+        self.last_retrieve.chunk_queries += 1;
+        Ok(())
+    }
+
     /// Vector candidates in similarity order with whether they reach their kind's threshold;
     /// below it only full-text candidates are kept. Lance errors are returned as `Unavailable`.
-    fn semantic(&mut self, request: &RetrieveRequest, vector: &[f32], lexical: &[i64]) -> Result<Vec<(i64, f64, bool)>> {
+    /// The first round also loads the full-text candidates, which fusion needs as well.
+    fn semantic(&mut self, request: &RetrieveRequest, vector: &[f32], lexical: &[i64], loaded: &mut Loaded) -> Result<Vec<(i64, f64, bool)>> {
         let latin = crate::embedding::latin(&request.query);
         let lowest = self.gate.lowest(latin);
+        let full_text = lexical;
         let lexical: HashSet<i64> = lexical.iter().copied().collect();
         let mut limit = 100;
         loop {
             self.last_retrieve.vector_rounds += 1;
             let found = self.vectors()?.search(vector, request, limit)?;
             // The passage text decides its script, and with it the threshold.
-            let candidates = self.db.chunks(&found.iter().map(|(id, _)| *id).collect::<Vec<_>>(), true)?;
-            self.last_retrieve.chunk_queries += 1;
+            self.load(loaded, found.iter().map(|(id, _)| *id).chain(full_text.iter().copied()))?;
+            let candidates = &loaded.chunks;
             let mut semantic = Vec::new();
             let mut below_threshold = false;
             for (id, similarity) in &found {

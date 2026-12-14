@@ -118,7 +118,8 @@ fn vector_window_stops_at_the_threshold_and_keeps_the_same_results() {
     assert!((first["semantic_similarity"].as_f64().unwrap() - 0.2).abs() < 1e-3);
     let stats = fixture.knowledge.last_retrieve_stats();
     assert_eq!(stats.vector_rounds, 1, "{stats:?}");
-    assert_eq!(stats.chunk_queries, 2, "{stats:?}");
+    // One query loads the vector window and the full-text candidates; fusion needs no other.
+    assert_eq!(stats.chunk_queries, 1, "{stats:?}");
 }
 
 #[test]

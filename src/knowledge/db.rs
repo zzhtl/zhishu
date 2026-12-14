@@ -583,12 +583,14 @@ const LEXICAL_SQL: &str = "SELECT r.id,f.title,f.body FROM (SELECT c.id AS id,bm
     ORDER BY score,c.id LIMIT ?5) r CROSS JOIN kb_fts f ON f.rowid=r.id ORDER BY r.score,r.id";
 
 /// Published chunks with their current-version status; `text` and `vector` select whether the
-/// chunk text and embedding are read.
+/// chunk text and embedding are read. The chunk ids drive the join (`CROSS JOIN`): with a
+/// plain join the planner may scan every ready version and probe `kb_chunks_neighbours`
+/// for each requested id.
 fn load_sql(text: bool, vector: bool) -> String {
     format!("SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,{},c.location,{},v.applicability,c.section_path,
         CASE v.kind WHEN 'experience' THEN EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)
           ELSE EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id) END
-        FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.id IN (SELECT value FROM json_each(?1)) AND v.state='ready'",
+        FROM kb_chunks c CROSS JOIN kb_versions v ON v.id=c.version_id WHERE c.id IN (SELECT value FROM json_each(?1)) AND v.state='ready'",
         if text { "c.text" } else { "''" }, if vector { "c.vector" } else { "NULL" })
 }
 
@@ -830,6 +832,12 @@ mod tests {
           OR (v.kind='experience' AND EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)))
         ORDER BY bm25(kb_fts,3.0,1.0),c.id LIMIT ?5";
 
+    /// Chunk loading before the join order was fixed.
+    const LOAD_SQL_V1: &str = "SELECT c.id,c.version_id,v.source_id,v.kind,v.revision,v.title,v.project,v.tags,c.text,c.location,c.vector,v.applicability,c.section_path,
+        CASE v.kind WHEN 'experience' THEN EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)
+          ELSE EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id) END
+        FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.id IN (SELECT value FROM json_each(?1)) AND v.state='ready'";
+
     struct Random(u64);
     impl Random {
         fn next(&mut self) -> u64 {
@@ -919,5 +927,21 @@ mod tests {
             compared += expected.len();
         }
         assert!(compared > 2000, "the corpus produced too few candidates: {compared}");
+    }
+
+    #[test]
+    fn chunk_loading_matches_the_original_query() {
+        let mut random = Random(12);
+        let (_dir, db, chunks) = corpus(&mut random);
+        for _ in 0..100 {
+            let mut ids: Vec<i64> = (0..random.below(60) + 1).map(|_| chunks[random.below(chunks.len())]).collect();
+            ids.push(i64::MAX);
+            let expected: std::collections::BTreeMap<i64, (String, String, bool)> = db.connection.prepare(LOAD_SQL_V1).unwrap()
+                .query_map([serde_json::to_string(&ids).unwrap()], |row| Ok((row.get(0)?, (row.get(1)?, row.get(8)?, row.get(13)?)))).unwrap()
+                .collect::<std::result::Result<_, _>>().unwrap();
+            let loaded: std::collections::BTreeMap<i64, (String, String, bool)> = db.chunks_with_vectors(&ids).unwrap().into_iter()
+                .map(|(id, (chunk, current))| (id, (chunk.version, chunk.text, current))).collect();
+            assert_eq!(loaded, expected);
+        }
     }
 }
