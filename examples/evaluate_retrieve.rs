@@ -407,7 +407,9 @@ fn open(root: &Path) -> Result<(Store, Knowledge)> {
     let paths = Paths::new(Some(root.to_owned()))?;
     // Same order as the engine: the legacy store creates the shared metadata tables.
     let store = Store::open(&paths.database())?;
-    let knowledge = Knowledge::open(&paths)?;
+    let mut knowledge = Knowledge::open(&paths)?;
+    // Index maintenance runs at the first idle tick instead of after the daemon's quiet minute.
+    knowledge.set_maintenance_delays(0, zhishu::knowledge::MAINTENANCE_MAX_DELAY_MS);
     Ok((store, knowledge))
 }
 
@@ -437,7 +439,7 @@ fn build(fixture: &Fixture, fixture_path: &Path, directory: tempfile::TempDir, e
         jobs.push((document, job.id));
     }
     // Drive the worker's background loop until parsing, embedding, publishing and index
-    // maintenance are finished, exactly as the daemon would between requests.
+    // maintenance are finished, as the daemon would between requests.
     let deadline = Instant::now() + Duration::from_secs(1800);
     loop {
         knowledge.tick(&store, Some(&mut *embedder));

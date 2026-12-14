@@ -50,7 +50,9 @@ impl Fixture {
         let dir = directory();
         let paths = Paths::new(Some(dir.path().to_owned())).unwrap();
         let store = Store::open(&paths.database()).unwrap();
-        let knowledge = Knowledge::open(&paths).unwrap();
+        let mut knowledge = Knowledge::open(&paths).unwrap();
+        // Maintenance runs at the first idle tick; the tests of its delays set their own.
+        knowledge.set_maintenance_delays(0, 600_000);
         Self { _dir: dir, paths, store, knowledge }
     }
 
@@ -74,8 +76,41 @@ impl Fixture {
         }
     }
 
+    /// Runs background ticks for `duration`.
+    fn tick_for(&mut self, duration: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < duration {
+            self.knowledge.tick(&self.store, None);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn sql<T: rusqlite::types::FromSql>(&self, sql: &str) -> T {
         self.knowledge.db.connection.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    /// Whether index maintenance has completed a run.
+    fn maintained(&self) -> bool { self.sql::<i64>("SELECT count(*) FROM metadata WHERE key='knowledge_index_maintained_at'") == 1 }
+
+    fn dirty(&self) -> u64 { self.knowledge.statistics().unwrap()["index_dirty_chunks"].as_u64().unwrap() }
+
+    /// Asserts that maintenance has not started and that waiting for it is not background work.
+    fn assert_waiting(&self, step: &str) {
+        let status = self.knowledge.statistics().unwrap();
+        assert!(!self.maintained() && status["index_maintenance"] == "idle" && status["index_dirty_chunks"].as_u64() > Some(0), "{step}: {status}");
+        assert!(!self.knowledge.background_active() && !self.knowledge.has_background_work().unwrap(), "{step}: {status}");
+    }
+
+    /// Runs background ticks until maintenance has taken in every dirty chunk.
+    fn tick_until_maintained(&mut self) {
+        self.tick_until(|f| f.maintained() && f.dirty() == 0 && f.knowledge.statistics().unwrap()["index_maintenance"] == "idle");
+    }
+
+    /// A retrieval without its timing.
+    fn answer(&mut self, query: &str) -> Value {
+        let mut value = self.retrieve(query, 10);
+        value["elapsed_ms"] = Value::Null;
+        value
     }
 }
 
@@ -505,6 +540,77 @@ fn vector_versions_left_by_maintenance_are_deleted_once_they_have_aged() {
     fixture.tick_until(|f| !f.knowledge.background_active());
     assert_eq!(manifests(&fixture), 1);
     assert_eq!(sources(&fixture.retrieve("retention target", 5))[0], target);
+}
+
+/// Dirty chunks wait until the vector table has had no writes for the quiet period: each
+/// write restarts the wait, and waiting is not background work. Maintenance leaves the results
+/// unchanged.
+#[test]
+fn index_maintenance_waits_until_the_vector_table_is_quiet() {
+    let mut fixture = Fixture::new();
+    fixture.knowledge.set_maintenance_delays(1_000, 600_000);
+    fixture.experience("安静", &[("quiet target passage", 0.9)]);
+    for i in 0..3 {
+        fixture.tick_for(Duration::from_millis(400));
+        fixture.assert_waiting(&format!("write {i}"));
+        fixture.experience(&format!("quiet {i}"), &[(&format!("filler passage q{i}"), 0.3)]);
+    }
+    // 1.2 seconds after the first write, but the last one is new.
+    let last_write = Instant::now();
+    let before = fixture.answer("quiet target");
+    fixture.tick_for(Duration::from_millis(400));
+    fixture.assert_waiting("after the writes");
+    fixture.tick_until_maintained();
+    assert!(last_write.elapsed() >= Duration::from_millis(1_000), "maintained {:?} after the last write", last_write.elapsed());
+    assert!(fixture.dirty() == 0 && fixture.answer("quiet target") == before);
+}
+
+/// 1024 dirty chunks start maintenance without waiting for a quiet vector table.
+#[test]
+fn index_maintenance_starts_at_once_with_1024_dirty_chunks() {
+    let mut fixture = Fixture::new();
+    fixture.knowledge.set_maintenance_delays(600_000, 600_000);
+    let texts: Vec<String> = (0..1023).map(|i| format!("bulk passage b{i}")).collect();
+    let passages: Vec<(&str, f32)> = texts.iter().map(|text| (text.as_str(), 0.3)).collect();
+    fixture.experience("批量", &passages);
+    fixture.tick_for(Duration::from_millis(1_200));
+    fixture.assert_waiting("1023 dirty chunks");
+    fixture.experience("批量目标", &[("bulk target passage", 0.9)]);
+    assert_eq!(fixture.dirty(), 1024);
+    assert!(fixture.knowledge.has_background_work().unwrap());
+    let before = fixture.answer("bulk target");
+    let start = Instant::now();
+    fixture.tick_until_maintained();
+    assert!(start.elapsed() < Duration::from_secs(30), "maintained after {:?}", start.elapsed());
+    assert_eq!(fixture.answer("bulk target"), before);
+}
+
+/// A steady trickle of writes never leaves the vector table quiet; maintenance still starts
+/// once the first dirty chunk has waited the longest delay, and again for the chunks written
+/// while it ran.
+#[test]
+fn index_maintenance_starts_after_the_longest_delay_despite_a_trickle_of_writes() {
+    let mut fixture = Fixture::new();
+    fixture.knowledge.set_maintenance_delays(600_000, 1_500);
+    fixture.experience("涓流", &[("trickle target passage", 0.9)]);
+    let first_write = Instant::now();
+    let mut writes = 0;
+    while !fixture.maintained() {
+        assert!(first_write.elapsed() < Duration::from_secs(30), "no maintenance after {writes} writes");
+        if writes > 0 && first_write.elapsed() < Duration::from_millis(1_400) { fixture.assert_waiting(&format!("write {writes}")); }
+        fixture.experience(&format!("trickle {writes}"), &[(&format!("filler passage t{writes}"), 0.3)]);
+        writes += 1;
+        fixture.tick_for(Duration::from_millis(100));
+    }
+    assert!(first_write.elapsed() >= Duration::from_millis(1_500), "maintained {:?} after the first write", first_write.elapsed());
+    fixture.tick_until(|f| f.knowledge.statistics().unwrap()["index_maintenance"] == "idle");
+    // The writes made during the run wait the longest delay again; the quiet period is far off.
+    if fixture.dirty() == 0 { fixture.experience("涓流结束", &[("filler passage end", 0.3)]); }
+    let before = fixture.answer("trickle target");
+    let dirty_at = Instant::now();
+    fixture.tick_until_maintained();
+    assert!(dirty_at.elapsed() < Duration::from_secs(30));
+    assert_eq!(fixture.answer("trickle target"), before);
 }
 
 /// Retrieves on the read side of a daemon and on the writer; both answers, without timing.

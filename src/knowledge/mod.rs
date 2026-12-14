@@ -20,6 +20,14 @@ pub struct Knowledge {
     index_dirty: usize,
     maintenance_dirty: usize,
     last_maintenance_ms: i64,
+    /// When the vector table was last written (Unix ms); 0 after opening, so dirty chunks left
+    /// by an earlier process are maintained at the first idle moment.
+    last_index_write_ms: i64,
+    /// When the first dirty chunk the next maintenance run takes in was written (Unix ms).
+    dirty_since_ms: Option<i64>,
+    /// MAINTENANCE_QUIET_MS and MAINTENANCE_MAX_DELAY_MS outside tests.
+    maintenance_quiet_ms: i64,
+    maintenance_max_delay_ms: i64,
     background_active: bool,
     /// Index maintenance failed and waits for its next retry; dirty chunks alone are then
     /// not background work, so an idle daemon may exit.
@@ -136,6 +144,17 @@ const VECTOR_INDEX_KEY: &str = "knowledge_vector_index";
 pub const MAINTENANCE_RETRY_MS: i64 = 60_000;
 pub const MAINTENANCE_RETRY_MAX_MS: i64 = 3_600_000;
 
+/// Index maintenance compacts the vector table, which rewrites every row of a table below the
+/// compaction target. Dirty chunks therefore wait until the table has had no writes for this
+/// long, so that a stream of small writes (an import, an agent adding experiences) costs one
+/// rewrite instead of one per write…
+pub const MAINTENANCE_QUIET_MS: i64 = 60_000;
+/// …but no longer than this after the first of them was written, so that a steady trickle of
+/// writes cannot postpone maintenance forever…
+pub const MAINTENANCE_MAX_DELAY_MS: i64 = 600_000;
+/// …and not at all once this many chunks are dirty.
+pub const MAINTENANCE_DIRTY_CHUNKS: usize = 1024;
+
 /// Work done by one retrieval: vector-index rounds and SQLite chunk lookups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RetrieveStats {
@@ -159,7 +178,7 @@ impl Knowledge {
         if !recorded && paths.root.join("vectors").exists() {
             db.connection.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_maintenance','queued') ON CONFLICT(key) DO UPDATE SET value='queued' WHERE value NOT IN ('running','failed')", [])?;
         }
-        Ok(Self { index_dirty, last_maintenance_ms, background_active: true,
+        Ok(Self { index_dirty, last_maintenance_ms, background_active: true, dirty_since_ms: (index_dirty > 0).then(now_ms),
             prune_at_ms: paths.root.join("vectors").exists().then(now_ms), ..Self::assemble(db, paths, Arc::default(), None) })
     }
 
@@ -171,6 +190,7 @@ impl Knowledge {
 
     fn assemble(db: KnowledgeDb, paths: &Paths, visibility: Arc<Visibility>, read_generation: Option<u64>) -> Self {
         Self { db, paths: paths.clone(), vectors: None, parser: None, next_background: Instant::now(), index_dirty: 0, maintenance_dirty: 0, last_maintenance_ms: now_ms(),
+            last_index_write_ms: 0, dirty_since_ms: None, maintenance_quiet_ms: MAINTENANCE_QUIET_MS, maintenance_max_delay_ms: MAINTENANCE_MAX_DELAY_MS,
             background_active: false, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default(), gate: GATE, vector_waiting: false,
             min_index_rows: MIN_INDEX_ROWS, recall_waiting: false, prune_at_ms: None, version_retention_ms: vectors::VERSION_RETENTION_MS,
             visibility, read_generation, vector_error: None }
@@ -276,6 +296,13 @@ impl Knowledge {
     pub fn set_version_retention_ms(&mut self, retention_ms: i64) {
         self.version_retention_ms = retention_ms.max(0);
         if let Some(vectors) = self.vectors.as_mut() { vectors.set_version_retention_ms(self.version_retention_ms); }
+    }
+
+    /// How long dirty chunks wait for a quiet vector table, and at most; tests shorten both.
+    #[doc(hidden)]
+    pub fn set_maintenance_delays(&mut self, quiet_ms: i64, max_delay_ms: i64) {
+        self.maintenance_quiet_ms = quiet_ms.max(0);
+        self.maintenance_max_delay_ms = max_delay_ms.max(0);
     }
 
     /// Replaces the admission rules; only calibration runs use other rules than `GATE`.
@@ -558,7 +585,7 @@ impl Knowledge {
         }
         transaction.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_dirty',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [(self.index_dirty + rows.len()).to_string()])?;
         transaction.commit()?;
-        self.index_dirty += rows.len();
+        self.note_index_writes(rows.len());
         Ok(())
     }
 
@@ -576,7 +603,30 @@ impl Knowledge {
 
     pub fn background_active(&self) -> bool { self.background_active || self.maintenance_due() || self.parser.is_some() }
 
-    fn maintenance_due(&self) -> bool { self.index_dirty > 0 && !self.maintenance_backoff }
+    /// Whether maintenance starts at the next tick that reaches it: dirty chunks waiting for a
+    /// quiet vector table are not background work yet, so ticks slow down and an idle daemon
+    /// may exit (the next process maintains them when it is first idle).
+    fn maintenance_due(&self) -> bool {
+        let now = now_ms();
+        self.index_dirty > 0 && !self.maintenance_backoff && (self.index_dirty >= MAINTENANCE_DIRTY_CHUNKS || self.maintenance_overdue(now) || self.index_quiet(now))
+    }
+
+    /// Dirty chunks have waited the longest delay, whatever writes followed them.
+    fn maintenance_overdue(&self, now: i64) -> bool {
+        self.index_dirty > 0 && self.dirty_since_ms.is_some_and(|since| now.saturating_sub(since) >= self.maintenance_max_delay_ms)
+    }
+
+    /// The vector table has had no writes for the quiet period.
+    fn index_quiet(&self, now: i64) -> bool { now.saturating_sub(self.last_index_write_ms) >= self.maintenance_quiet_ms }
+
+    /// Counts vector-table writes (upserts and deletes) of `count` chunks toward maintenance.
+    fn note_index_writes(&mut self, count: usize) {
+        if count == 0 { return; }
+        let now = now_ms();
+        self.index_dirty += count;
+        self.last_index_write_ms = now;
+        self.dirty_since_ms.get_or_insert(now);
+    }
 
     pub fn has_background_work(&self) -> Result<bool> {
         if self.vectors.as_ref().is_some_and(Vectors::busy) || self.prune_at_ms.is_some_and(|at| now_ms() >= at) { return Ok(true); }
@@ -649,8 +699,12 @@ impl Knowledge {
         // A failure recorded without a retry time (older versions) is retried immediately.
         let retry_due = failed && self.metadata_integer("knowledge_index_retry_at")?.is_none_or(|at| now_ms() >= at);
         self.maintenance_backoff = failed && !retry_due;
-        let daily = now_ms().saturating_sub(self.last_maintenance_ms) >= 86_400_000 && self.paths.root.join("vectors").exists();
-        if maintenance.as_deref() == Some("queued") || retry_due || ((self.index_dirty >= 1024 || daily) && !failed) {
+        let now = now_ms();
+        let daily = now.saturating_sub(self.last_maintenance_ms) >= 86_400_000 && self.paths.root.join("vectors").exists();
+        if self.index_dirty > 0 && self.dirty_since_ms.is_none() { self.dirty_since_ms = Some(now); }
+        // Many dirty chunks, or dirty chunks that have waited the longest delay, are maintained
+        // even while other background work goes on; the rest wait for an idle quiet moment below.
+        if maintenance.as_deref() == Some("queued") || retry_due || ((self.index_dirty >= MAINTENANCE_DIRTY_CHUNKS || self.maintenance_overdue(now) || daily) && !failed) {
             let state = self.index_state()?;
             // An IVF index is checked with questions embedded by the model; the engine loads it
             // for the next tick when it is installed but not loaded yet.
@@ -660,6 +714,8 @@ impl Knowledge {
                 else { self.recall_waiting = false; Vec::new() };
             self.vectors()?.start_maintenance(state, queries);
             self.maintenance_dirty = self.index_dirty;
+            // Writes from here on are left for the next run.
+            self.dirty_since_ms = None;
             self.maintenance_backoff = false;
             self.set_maintenance("running")?;
             return Ok(());
@@ -709,7 +765,7 @@ impl Knowledge {
         if self.rebuild_text_index()? { return Ok(()); }
         if self.rebuild_vectors(model)? { return Ok(()); }
         self.cleanup()?;
-        if self.index_dirty > 0 && maintenance.as_deref() != Some("failed") { self.set_maintenance("queued")?; }
+        if self.index_dirty > 0 && !failed && self.index_quiet(now_ms()) { self.set_maintenance("queued")?; }
         Ok(())
     }
 
@@ -758,7 +814,7 @@ impl Knowledge {
         }
         transaction.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_dirty',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [(self.index_dirty + rows.len()).to_string()])?;
         transaction.commit()?;
-        self.index_dirty += rows.len();
+        self.note_index_writes(rows.len());
         Ok(true)
     }
 
@@ -809,7 +865,7 @@ impl Knowledge {
                 }
                 transaction.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_dirty',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [(self.index_dirty + failed.len()).to_string()])?;
                 transaction.commit()?;
-                self.index_dirty += failed.len();
+                self.note_index_writes(failed.len());
                 return Ok(());
             }
             let obsolete: Option<(String, String)> = self.db.connection.query_row("SELECT id,original_path FROM kb_versions WHERE state='obsolete' AND NOT EXISTS(SELECT 1 FROM kb_chunks WHERE version_id=kb_versions.id) LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
@@ -844,7 +900,7 @@ impl Knowledge {
         }
         transaction.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_dirty',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [(self.index_dirty + removed).to_string()])?;
         transaction.commit()?;
-        self.index_dirty += removed;
+        self.note_index_writes(removed);
         Ok(())
     }
 
