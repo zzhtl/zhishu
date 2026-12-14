@@ -151,6 +151,9 @@ fn main() -> anyhow::Result<()> {
             vector[i%DIMENSIONS] += (i%17) as f32*0.0001;
             let chunks = [EmbeddedChunk { start:0,end:input.body.len(),vector }];
             corpus.put(&uuid::Uuid::now_v7().to_string(),&input,&chunks)?;
+            // Each experience is a commit of the vector table: compact now and then, as the
+            // service's maintenance would, or every commit slows down with the fragments.
+            if unified && (i+1)%500==0 { corpus.settle(&mut embedder)?; }
             if (i+1)%10000==0 { eprintln!("Inserted {} synthetic entries",i+1); }
         }
     }
