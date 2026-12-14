@@ -211,7 +211,11 @@ cargo run --release --example evaluate_retrieve -- --model-dir .local/validation
 # 加评 retrieve.rerank 路线；--rerank-calibrate 只用标定集确定无关门槛，--rerank-model 换用 src/rerank.rs 里登记的其他候选模型（如 jina-reranker-v2-base-multilingual）对比。
 cargo run --release --example evaluate_retrieve -- --model-dir .local/validation/model --rerank .local/validation/rerank-model --rerank-calibrate --output .local/retrieve-rerank-report.json
 # 合成规模性能测试：包含查询向量化，不使用查询向量缓存。模板正文 + 独立扰动向量，不冒充真实经验。
+# --scenario 为 search（默认）或 retrieve（需要 server 功能）；报告 P50/P95、冷启动（模型加载、打开索引、第一次查询）、RSS 和硬件。
 cargo run --release --example benchmark -- --data-dir .local/benchmark --model-dir .local/validation/model --entries 100000 --queries 30 --output .local/benchmark.json
+cargo run --release --example benchmark -- --data-dir .local/benchmark-retrieve --model-dir .local/validation/model --entries 100000 --scenario retrieve --limit 10 --output .local/benchmark-retrieve.json
+# 测已有数据目录（只用副本，不要指向正式库）：--existing 不加合成条目，--queries-file 是查询字符串的 JSON 数组。
+cargo run --release --example benchmark -- --data-dir .local/data-copy --model-dir .local/validation/model --existing --scenario retrieve --limit 10 --queries-file my-queries.json
 ```
 
 测试覆盖持久化、索引替换/删除、注入失败后的回滚、修订冲突、评分顺序、过滤与分块去重、关键词漏召回与错误码误匹配、摘要字节边界、缓存对本地及外部写入的可见性、余弦结果与 SQLite 的数值对照、协议边界、并发启动、进程终止后的持久化及空闲退出。`tests/context.rs` 覆盖 `retrieve` 与 `context` 操作返回的相邻分块（文首、文尾、跨版本、合并后的命中），`tests/dedup.rs` 覆盖同来源重叠合并、跨来源去重和 tags 顺序不同的导入去重，向量索引的重训触发与召回自检用合成向量在 `src/knowledge/vectors.rs` 的单元测试中验证。`tests/server.rs` 在进程内启动网页服务（本机回环地址、临时数据目录），覆盖令牌与会话鉴权、跨来源写入、`--trusted-proxy`、RPC 白名单、统一错误结构与远程 CLI 错误码、v2→v3 迁移、无模型时的关键词检索与降级为全文检索的 `retrieve`；导入及问答（正常完成、代码中的方括号、取消、模型报错、客户端中途断开）需要真实模型。网页引用规则与服务端共用 `web/src/citation-cases.json`，由 `bun test` 检查。真实模型测试与普通存储测试分开，模型缺失时不会伪造语义测试通过。
