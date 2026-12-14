@@ -122,6 +122,35 @@ impl Gate {
     }
 }
 
+/// Thresholds of `Retrieval::match_quality`: a retrieval is a strong match when any passage
+/// it assembled reaches either value, and a weak one otherwise. The values come from the
+/// calibration split of a labelled set of real field questions (including questions with no
+/// answer in the knowledge base), which is not in the repository: weak flags at most 2% of the
+/// answerable questions there and as many unanswerable ones as possible. One value each serves
+/// every query and passage script, because no script cell had enough questions to tune it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quality {
+    /// Cosine similarity of the passage closest in meaning.
+    pub similarity: f64,
+    /// IDF-weighted share of the query's content units in the best-covered full-text passage.
+    pub coverage: f64,
+}
+
+pub const QUALITY: Quality = Quality { similarity: 0.908, coverage: 0.42 };
+
+impl Quality {
+    /// The quality of hits whose best passages reach `similarity` and `coverage`; `None` is a
+    /// signal no passage had (no vector, or no full-text match).
+    pub fn judge(&self, similarity: Option<f64>, coverage: Option<f64>) -> MatchQuality {
+        if similarity.is_some_and(|value| value >= self.similarity) || coverage.is_some_and(|value| value >= self.coverage) { MatchQuality::Strong } else { MatchQuality::Weak }
+    }
+}
+
+/// The larger of two optional signals; a missing one does not count.
+fn higher(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) { (Some(a), Some(b)) => Some(a.max(b)), (a, b) => a.or(b) }
+}
+
 /// One candidate passage of a query before any gate or fusion, for calibration.
 #[doc(hidden)]
 #[derive(Clone, Debug)]
@@ -383,6 +412,7 @@ impl Knowledge {
         let supported: HashSet<i64> = semantic.iter().filter(|(_, _, above)| *above).map(|(id, _, _)| *id).collect();
         let admitted: Vec<i64> = lexical.iter().filter(|candidate| truncated || candidate.coverage >= self.gate.coverage || candidate.anchored || supported.contains(&candidate.id))
             .map(|candidate| candidate.id).collect();
+        let coverage: HashMap<i64, f64> = lexical.iter().filter(|candidate| admitted.contains(&candidate.id)).map(|candidate| (candidate.id, candidate.coverage)).collect();
         let mut ranks: HashMap<i64, (f64, Option<f64>)> = HashMap::new();
         for (index, id) in admitted.iter().enumerate() { ranks.insert(*id, (1.0 / (61 + index) as f64, None)); }
         let admitted: HashSet<i64> = admitted.into_iter().collect();
@@ -415,7 +445,9 @@ impl Knowledge {
         // Hits are assembled for the largest limit and cut afterwards: whether a passage merges
         // into, or is listed as a duplicate of, a higher-ranked hit never depends on the
         // requested limit, so a smaller limit returns a prefix of a larger one (reranking widens
-        // the limit and relies on this).
+        // the limit and relies on this). Match quality and relative scores are judged on the
+        // assembled hits for the same reason.
+        let (mut best_similarity, mut best_coverage) = (None::<f64>, None::<f64>);
         for (id, (rank, similarity)) in ranked {
             let Some((mut chunk, true)) = chunks.remove(&id) else { continue; };
             if !anchors.is_empty() {
@@ -427,6 +459,10 @@ impl Knowledge {
                 };
                 if !matched { continue; }
             }
+            // Every passage that survives the identifier check counts, also when it merges into
+            // a hit, is listed as a duplicate or exceeds its source's share.
+            best_similarity = higher(best_similarity, similarity);
+            best_coverage = higher(best_coverage, coverage.get(&id).copied());
             // A passage that largely overlaps a hit of the same source extends that hit.
             if let Some(index) = hits.iter().position(|hit| hit.source_id == chunk.source_id && dedup::overlap_share(&hit.location, &chunk.location) >= dedup::MERGE_OVERLAP)
                 && dedup::merge(&mut hits[index], &chunk.text, &chunk.location) {
@@ -450,6 +486,10 @@ impl Knowledge {
             hits.push(evidence);
             if hits.len() >= MAX_RETRIEVE_LIMIT { break; }
         }
+        let match_quality = if hits.is_empty() { MatchQuality::Empty } else { QUALITY.judge(best_similarity, best_coverage) };
+        let top = hits.iter().map(|hit| hit.relevance).fold(0.0, f64::max);
+        for hit in &mut hits { hit.relative_score = Some(if top > 0.0 { hit.relevance / top } else { 0.0 }); }
+        if request.drop_weak && match_quality == MatchQuality::Weak { hits.clear(); }
         hits.truncate(request.limit);
         shown.truncate(request.limit);
         for hit in &mut hits { self.db.describe(hit)?; }
@@ -460,8 +500,8 @@ impl Knowledge {
             }
         }
         let mut retrieval = Retrieval { hits, elapsed_ms: start.elapsed().as_millis() as u64, indexing_pending: self.db.pending()? + self.db.rebuild_pending()? + self.db.vector_rebuild_pending()?,
-            policy: if request.keyword { "chunk-keyword-v2" } else { "chunk-rrf-v2" }.into(), degraded: false, degraded_reason: None,
-            rerank_applied: false, rerank_reason: None };
+            policy: if request.keyword { "chunk-keyword-v3" } else { "chunk-rrf-v3" }.into(), degraded: false, degraded_reason: None,
+            rerank_applied: false, rerank_reason: None, match_quality };
         if let Some(reason) = degraded { retrieval.degrade(reason); }
         Ok(retrieval)
     }
@@ -951,7 +991,7 @@ impl Knowledge {
             "indexed_chunks":count("SELECT chunks FROM kb_stats WHERE id=1")?,
             "pending":self.db.pending()?,"index_rebuild_pending":self.db.rebuild_pending()?,
             "vector_rebuild_pending":self.db.vector_rebuild_pending()?,"vector_rebuild_waiting_for_model":vector_waiting,"failed_jobs":count("SELECT count(*) FROM kb_jobs WHERE state='failed'")?,
-            "background_error":background_error.as_ref().or(maintenance_error.as_ref()),"index_dirty_chunks":index_dirty,"index_maintenance":maintenance.unwrap_or_else(|| "idle".into()),"retrieval_policy":"chunk-rrf-v2",
+            "background_error":background_error.as_ref().or(maintenance_error.as_ref()),"index_dirty_chunks":index_dirty,"index_maintenance":maintenance.unwrap_or_else(|| "idle".into()),"retrieval_policy":"chunk-rrf-v3",
             "index_maintenance_error":maintenance_error,"index_maintenance_failures":failures,"index_maintenance_retry_at_ms":retry_at,
             "vector_index":self.vector_index_status()?}))
     }
@@ -1003,4 +1043,24 @@ fn passage_input(model: &Embedder, chunk: &db::Chunk) -> Result<(String, bool)> 
     let context = if chunk.kind == "experience" { crate::embedding::PassageContext::Experience { applicability: &chunk.applicability, tags: &chunk.tags } }
         else { crate::embedding::PassageContext::Document { path: chunk.section_path.as_deref().unwrap_or_default(), page: chunk.location.page } };
     model.passage_input(&chunk.title, &context, &chunk.text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_quality_is_strong_from_either_bar_on() {
+        assert_eq!(QUALITY.judge(Some(QUALITY.similarity), None), MatchQuality::Strong);
+        assert_eq!(QUALITY.judge(None, Some(QUALITY.coverage)), MatchQuality::Strong);
+        assert_eq!(QUALITY.judge(Some(QUALITY.similarity - 1e-9), Some(QUALITY.coverage - 1e-9)), MatchQuality::Weak);
+        assert_eq!(QUALITY.judge(None, None), MatchQuality::Weak);
+        assert_eq!((higher(None, Some(0.3)), higher(Some(0.5), Some(0.3)), higher(Some(0.2), None), higher(None, None)), (Some(0.3), Some(0.5), Some(0.2), None));
+    }
+
+    #[test]
+    fn match_quality_names_do_not_change() {
+        let names: Vec<String> = [MatchQuality::Strong, MatchQuality::Weak, MatchQuality::Empty].iter().map(|quality| serde_json::to_string(quality).unwrap()).collect();
+        assert_eq!(names, ["\"strong\"", "\"weak\"", "\"none\""]);
+    }
 }

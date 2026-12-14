@@ -664,7 +664,7 @@ mod tests {
     }
 
     fn request(exact: bool) -> RetrieveRequest {
-        RetrieveRequest { excerpt_chars: None, fields: None, query: String::new(), filter: Default::default(), kind: None, limit: 5, keyword: false, exact, context: 0, rerank: None }
+        RetrieveRequest { excerpt_chars: None, fields: None, drop_weak: false, query: String::new(), filter: Default::default(), kind: None, limit: 5, keyword: false, exact, context: 0, rerank: None }
     }
 
     #[test]

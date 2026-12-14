@@ -47,6 +47,8 @@ zhishu rerank-settings --enable --candidates 30
 
 `retrieve` 另有 `--excerpt-chars N`（每条摘录最多 N 个字符）和 `--fields a,b`（只返回列出的证据字段），用来缩小交给 AI 的响应；不传时结果不变。可选字段见 [HTTP 与 AI 调用契约](docs/api.md)。
 
+`retrieve` 的响应带 `match_quality`（`strong`/`weak`/`none`）：`weak` 表示有命中但没有一条与问题足够接近，知识库多半没有答案，AI 不应把这些命中当作答案。加 `--drop-weak`（HTTP 为 `drop_weak=true`）时，`weak` 的检索不返回命中。每条证据的 `relative_score` 是它的排名值与本次最高排名值之比。判断规则和数值见 [HTTP 与 AI 调用契约](docs/api.md)。
+
 ## AI 调用契约
 
 CLI 结果为单个 JSON 对象，stdout 只输出结果，诊断写 stderr。`protocol_version=1`；成功退出码为 0，运行失败为 1，命令参数错误为 2。

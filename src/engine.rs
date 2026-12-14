@@ -172,7 +172,7 @@ impl Engine {
     /// reads. Nothing is written to the query log, and the query-vector cache stays empty.
     #[cfg(feature = "server")]
     pub fn warm_up(&mut self) -> Result<()> {
-        let request = crate::knowledge::types::RetrieveRequest { excerpt_chars: None, fields: None, query: WARM_UP_QUERY.into(), filter: Filter::default(), kind: None, limit: 10,
+        let request = crate::knowledge::types::RetrieveRequest { excerpt_chars: None, fields: None, drop_weak: false, query: WARM_UP_QUERY.into(), filter: Filter::default(), kind: None, limit: 10,
             keyword: false, exact: false, context: 0, rerank: Some(false) };
         let result = self.retrieve(&request);
         self.query_vectors.clear();
@@ -326,7 +326,7 @@ impl Engine {
             Operation::DeleteConversation { id } => { self.knowledge.db.delete_conversation(&id)?; Ok(json!({"deleted":true})) }
             #[cfg(feature = "server")]
             Operation::PrepareAsk { request, retrieval_query } => {
-                let retrieval_request = crate::knowledge::types::RetrieveRequest { excerpt_chars: None, fields: None, query: retrieval_query.unwrap_or_else(|| request.question.clone()), filter: request.filter.clone(), kind: request.kind.clone(), limit: 10, keyword: false, exact: false, context: 1, rerank: None };
+                let retrieval_request = crate::knowledge::types::RetrieveRequest { excerpt_chars: None, fields: None, drop_weak: false, query: retrieval_query.unwrap_or_else(|| request.question.clone()), filter: request.filter.clone(), kind: request.kind.clone(), limit: 10, keyword: false, exact: false, context: 1, rerank: None };
                 let retrieval = self.retrieve(&retrieval_request)?;
                 log_failure(self.knowledge.db.log_retrieval(&retrieval_request, &retrieval, Some("ask")));
                 let (conversation_id, message_id, history) = self.knowledge.db.prepare_messages(&request)?;

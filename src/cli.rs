@@ -65,7 +65,8 @@ pub enum Commands {
         #[arg(long,help="Do not rerank this retrieval")] no_rerank: bool,
         #[arg(long,default_value_t=0,help="Also return 0..2 neighbouring chunks before and after each hit")] context: usize,
         #[arg(long,help="Cut each excerpt to at most this many characters")] excerpt_chars: Option<usize>,
-        #[arg(long,value_delimiter=',',help="Return only these hit fields (comma separated)")] fields: Option<Vec<String>> },
+        #[arg(long,value_delimiter=',',help="Return only these hit fields (comma separated)")] fields: Option<Vec<String>>,
+        #[arg(long,help="Return no hits when the best match is weak (match_quality=weak)")] drop_weak: bool },
     /// Read a retrieved chunk with its neighbouring chunks from the current source version.
     #[cfg(feature = "server")]
     Context { chunk_id: i64, #[arg(long,default_value_t=1)] before: usize, #[arg(long,default_value_t=1)] after: usize },
@@ -179,7 +180,7 @@ fn execute(cli: Cli) -> Result<Option<Response>> {
         #[cfg(feature = "server")]
         Commands::Import { path, title, project, tags, document_id, if_revision } => Operation::Import { path, options: crate::knowledge::types::ImportOptions { title, project, tags, document_id, if_revision } },
         #[cfg(feature = "server")]
-        Commands::Retrieve { query, limit, project, tags, kind, keyword, exact, context, rerank, no_rerank, excerpt_chars, fields } => Operation::Retrieve { request: crate::knowledge::types::RetrieveRequest { excerpt_chars, fields, query, limit, filter: Filter { project, tags }, kind, keyword, exact, context,
+        Commands::Retrieve { query, limit, project, tags, kind, keyword, exact, context, rerank, no_rerank, excerpt_chars, fields, drop_weak } => Operation::Retrieve { request: crate::knowledge::types::RetrieveRequest { excerpt_chars, fields, drop_weak, query, limit, filter: Filter { project, tags }, kind, keyword, exact, context,
             rerank: if rerank { Some(true) } else if no_rerank { Some(false) } else { None } } },
         #[cfg(feature = "server")]
         Commands::Context { chunk_id, before, after } => Operation::Context { chunk_id, before, after },

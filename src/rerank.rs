@@ -17,7 +17,7 @@ use fastembed::{OnnxSource, RerankInitOptionsUserDefined, TextRerank, TokenizerF
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::{embedding::{ModelFile, hash_file}, error::{Error, Result},
-    knowledge::{Knowledge, types::{Evidence, Retrieval, RetrieveRequest}}, paths::Paths};
+    knowledge::{Knowledge, types::{Evidence, MatchQuality, Retrieval, RetrieveRequest}}, paths::Paths};
 
 /// A pinned reranking model. `threshold` is the relevance gate on the raw model logit,
 /// computed by `evaluate_retrieve --rerank-calibrate` from the calibration split only.
@@ -390,6 +390,8 @@ pub fn retrieve_with(knowledge: &mut Knowledge, reranker: &mut Reranker, request
         Ok(()) => {
             retrieval.rerank_applied = true;
             retrieval.policy = format!("{}+{}", retrieval.policy, reranker.policy());
+            // The reranker's gate may leave nothing to return.
+            if retrieval.hits.is_empty() { retrieval.match_quality = MatchQuality::Empty; }
         }
         Err(error) => {
             // Keep exactly what the unreranked request would have returned.
@@ -471,7 +473,7 @@ mod tests {
     fn hit(source: &str) -> Evidence {
         Evidence { excerpt_truncated: false, citation: 0, chunk_id: 1, source_id: source.into(), kind: "document".into(), revision: 1, title: format!("title {source}"),
             project: String::new(), tags: Vec::new(), excerpt: format!("excerpt {source}"), location: Location::default(), relevance: 0.1,
-            semantic_similarity: None, score: None, sources: Vec::new(), applicability: None, score_reason: None, updated_at_ms: None, section_path: None,
+            relative_score: None, semantic_similarity: None, score: None, sources: Vec::new(), applicability: None, score_reason: None, updated_at_ms: None, section_path: None,
             context: None, duplicates: Vec::new(), rerank_score: None }
     }
 

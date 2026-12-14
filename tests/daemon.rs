@@ -51,7 +51,7 @@ impl Drop for Daemon {
 }
 
 fn keyword(query: &str) -> Operation {
-    Operation::Retrieve { request: RetrieveRequest { excerpt_chars: None, fields: None, query: query.into(), filter: Filter::default(), kind: None, limit: 5, keyword: true, exact: false, context: 0, rerank: None } }
+    Operation::Retrieve { request: RetrieveRequest { excerpt_chars: None, fields: None, drop_weak: false, query: query.into(), filter: Filter::default(), kind: None, limit: 5, keyword: true, exact: false, context: 0, rerank: None } }
 }
 
 /// Median time of 20 sequential requests, after three to warm up.

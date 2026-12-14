@@ -67,7 +67,7 @@ fn main() -> Result<()> {
     let other_sql = args.lexical_sql.as_deref().map(std::fs::read_to_string).transpose()?;
     for (index, query) in queries.iter().enumerate() {
         for keyword in [false, true] {
-            let request = RetrieveRequest { excerpt_chars: None, fields: None, query: query.clone(), filter: Default::default(), kind: None, limit: 30, keyword, exact: false, context: 0, rerank: None };
+            let request = RetrieveRequest { excerpt_chars: None, fields: None, drop_weak: false, query: query.clone(), filter: Default::default(), kind: None, limit: 30, keyword, exact: false, context: 0, rerank: None };
             let plan = db.explain_lexical(&request, None)?;
             let (candidates, lexical_ms) = timed(args.repeat, || Ok(db.lexical(&request, 100)?))?;
             let (matched, match_ms): (i64, f64) = if plan.expression.is_empty() { (0, 0.0) } else {

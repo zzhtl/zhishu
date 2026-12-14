@@ -35,7 +35,7 @@ fn distinct_vector(similarity: f32) -> Vec<f32> {
 }
 
 fn request(query: &str, limit: usize, rerank: Option<bool>) -> RetrieveRequest {
-    RetrieveRequest { excerpt_chars: None, fields: None, query: query.into(), filter: Filter::default(), kind: None, limit, keyword: false, exact: false, context: 0, rerank }
+    RetrieveRequest { excerpt_chars: None, fields: None, drop_weak: false, query: query.into(), filter: Filter::default(), kind: None, limit, keyword: false, exact: false, context: 0, rerank }
 }
 
 /// Puts an experience with explicit chunk ranges (which may overlap) and similarities;
@@ -185,7 +185,8 @@ fn reranking_reorders_widened_candidates_and_the_gate_drops_the_rest() {
     assert_eq!(sources(&retrieval)[1..], ordinary[..2]);
     assert_eq!(retrieval.hits.iter().map(|hit| hit.citation).collect::<Vec<_>>(), [1, 2, 3]);
     assert!((retrieval.hits[0].rerank_score.unwrap() - rerank::probability(4.0)).abs() < 1e-12);
-    assert!(retrieval.policy.starts_with("chunk-rrf-v2+rerank:"), "{}", retrieval.policy);
+    assert!(retrieval.policy.starts_with("chunk-rrf-v3+rerank:"), "{}", retrieval.policy);
+    assert_eq!(retrieval.match_quality, MatchQuality::Strong);
     assert_eq!(reranker.last_stats().candidates, 9);
 
     // With the gate, everything scored below it is dropped.
@@ -198,6 +199,8 @@ fn reranking_reorders_widened_candidates_and_the_gate_drops_the_rest() {
     rerank::update_settings(&fixture.knowledge.db.connection, &rerank::RerankSettingsUpdate { enabled: Some(true), candidates: Some(5) }).unwrap();
     let retrieval = rerank::retrieve(&mut fixture.knowledge, &mut reranker, &request("retry backoff", 3, None), Some(&vector(1.0))).unwrap();
     assert!(retrieval.rerank_applied && retrieval.hits.is_empty(), "the decisive passage is outside a window of 5");
+    // Nothing is left to judge once the gate has dropped every hit.
+    assert_eq!(retrieval.match_quality, MatchQuality::Empty);
     assert_eq!(reranker.last_stats().candidates, 5);
 
     // Keyword retrieval never reranks.

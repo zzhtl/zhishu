@@ -132,7 +132,7 @@ mod tests {
         let body = "0123456789abcdefghij";
         let mut hit = Evidence { excerpt_truncated: false, citation: 1, chunk_id: 1, source_id: "s".into(), kind: "document".into(), revision: 1, title: String::new(),
             project: String::new(), tags: Vec::new(), excerpt: body[5..12].into(), location: location(5, 12), relevance: 1.0,
-            semantic_similarity: None, score: None, sources: Vec::new(), applicability: None, score_reason: None, updated_at_ms: None, section_path: None,
+            relative_score: None, semantic_similarity: None, score: None, sources: Vec::new(), applicability: None, score_reason: None, updated_at_ms: None, section_path: None,
             context: None, duplicates: Vec::new(), rerank_score: None };
         assert!(merge(&mut hit, &body[10..16], &location(10, 16)));
         assert_eq!((hit.excerpt.as_str(), hit.location.start, hit.location.end), (&body[5..16], 5, 16));

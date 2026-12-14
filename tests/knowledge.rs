@@ -2,7 +2,7 @@
 #![cfg(feature = "server")]
 use std::time::{Duration, Instant};
 use serde_json::Value;
-use zhishu::{embedding, engine::Engine, knowledge::{Knowledge, types::RetrieveRequest}, model::*, paths::Paths, protocol::*, store::Store};
+use zhishu::{embedding, engine::Engine, knowledge::{GATE, Knowledge, QUALITY, types::{MatchQuality, RetrieveRequest}}, model::*, paths::Paths, protocol::*, store::Store};
 
 fn directory() -> tempfile::TempDir {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-data");
@@ -24,7 +24,7 @@ fn vector(similarity: f32) -> Vec<f32> {
 }
 
 fn request(query: &str, limit: usize) -> RetrieveRequest {
-    RetrieveRequest { excerpt_chars: None, fields: None, query: query.into(), filter: Filter::default(), kind: None, limit, keyword: false, exact: false, context: 0, rerank: None }
+    RetrieveRequest { excerpt_chars: None, fields: None, drop_weak: false, query: query.into(), filter: Filter::default(), kind: None, limit, keyword: false, exact: false, context: 0, rerank: None }
 }
 
 /// Puts an experience whose body is the given passages, one chunk (with its similarity to
@@ -751,4 +751,54 @@ fn retrieve_cuts_excerpts_and_selects_hit_fields_on_request() {
         RetrieveRequest { fields: Some(vec!["body".into()]), ..base.clone() }] {
         assert!(matches!(engine.handle(Request::new(Operation::Retrieve { request: invalid })).result, Outcome::Error { ref error } if error.code == "invalid_input"));
     }
+}
+
+fn quality(retrieval: &Value) -> &str { retrieval["match_quality"].as_str().unwrap() }
+
+/// `match_quality` judges the best passage `retrieve` assembled: close enough in meaning
+/// (`QUALITY.similarity`) or containing enough of the query's words (`QUALITY.coverage`) is a
+/// strong match, anything else that passed the admission gates a weak one. `drop_weak`
+/// withholds weak hits only and still says why the result is empty.
+#[test]
+fn match_quality_flags_weak_matches_and_drop_weak_withholds_only_them() {
+    // Passes the experience gate for Chinese text but not the quality bar.
+    let below = ((GATE.similarity("experience", false, false) + QUALITY.similarity) / 2.0) as f32;
+    let mut fixture = Fixture::new();
+    // No word in common with the query, so only the meaning counts.
+    let related = fixture.experience("磁盘告警", &[("磁盘空间不足时清理日志", below)]);
+    let query = "证书过期以后怎么续期";
+    let dropping = RetrieveRequest { drop_weak: true, ..request(query, 10) };
+    let weak = fixture.retrieve(query, 10);
+    assert_eq!((quality(&weak), sources(&weak)), ("weak", vec![related.clone()]), "{weak}");
+    assert_eq!(weak["hits"][0]["relative_score"], 1.0);
+    let dropped = serde_json::to_value(fixture.knowledge.retrieve(&dropping, Some(&vector(1.0))).unwrap()).unwrap();
+    assert_eq!((quality(&dropped), sources(&dropped)), ("weak", Vec::new()), "{dropped}");
+
+    // One passage at the similarity bar makes the retrieval strong; drop_weak then keeps every hit.
+    let close = fixture.experience("证书续期", &[("证书到期前在控制台续签", QUALITY.similarity as f32 + 0.002)]);
+    let strong = fixture.retrieve(query, 10);
+    assert_eq!((quality(&strong), sources(&strong)), ("strong", vec![close.clone(), related.clone()]), "{strong}");
+    let kept = serde_json::to_value(fixture.knowledge.retrieve(&dropping, Some(&vector(1.0))).unwrap()).unwrap();
+    assert_eq!(kept["hits"], strong["hits"]);
+    // Relevance relative to the best hit, the same for every limit.
+    let hits = strong["hits"].as_array().unwrap();
+    let top = hits[0]["relevance"].as_f64().unwrap();
+    for hit in hits { assert_eq!(hit["relative_score"].as_f64().unwrap(), hit["relevance"].as_f64().unwrap() / top); }
+    assert!(hits[1]["relative_score"].as_f64().unwrap() < 1.0);
+    let first = fixture.retrieve(query, 1);
+    assert_eq!((quality(&first), &first["hits"][0]), ("strong", &hits[0]));
+
+    // Nothing passes the gates: no hits.
+    let mut fixture = Fixture::new();
+    fixture.experience("无关", &[("内存泄漏排查", 0.5)]);
+    let empty = fixture.retrieve(query, 10);
+    assert_eq!((quality(&empty), sources(&empty)), ("none", Vec::new()), "{empty}");
+
+    // A passage containing every word of the query is strong however far its meaning seems,
+    // in the default and the keyword retrieval.
+    let literal = fixture.experience("续期步骤", &[("证书过期以后怎么续期：在控制台续签", 0.2)]);
+    let covered = fixture.retrieve(query, 10);
+    assert_eq!((quality(&covered), sources(&covered)), ("strong", vec![literal.clone()]), "{covered}");
+    let keyword = fixture.knowledge.retrieve(&RetrieveRequest { keyword: true, drop_weak: true, ..request(query, 10) }, None).unwrap();
+    assert_eq!((keyword.match_quality, keyword.policy.as_str(), keyword.hits.len()), (MatchQuality::Strong, "chunk-keyword-v3", 1));
 }

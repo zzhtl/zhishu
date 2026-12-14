@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use zhishu::{embedding::{self, Embedder}, knowledge::{CandidateSignal, GATE, Gate, Knowledge, dedup, ingest, types::{ImportOptions, Location, RetrieveRequest}},
+use zhishu::{embedding::{self, Embedder}, knowledge::{CandidateSignal, GATE, Gate, Knowledge, dedup, ingest, types::{ImportOptions, Location, MatchQuality, RetrieveRequest}},
     model::*, paths::Paths, rerank::{self, Reranker}, store::Store};
 
 #[path = "support/provenance.rs"]
@@ -166,7 +166,7 @@ struct Corpus {
 
 /// `response_bytes` is the serialized retrieve result (0 for search).
 struct Outcome { hits: Vec<Hit>, total: Duration, embedding: Option<Duration>, policy: String, degraded_reason: Option<String>, response_bytes: usize,
-    rerank: Option<rerank::RerankStats> }
+    rerank: Option<rerank::RerankStats>, match_quality: Option<MatchQuality> }
 
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -250,6 +250,7 @@ fn main() -> Result<()> {
         }
     }
     let mut tallies: BTreeMap<(Route, &str), Groups> = BTreeMap::new();
+    let mut qualities: BTreeMap<(Route, &str, &str), BTreeMap<String, usize>> = BTreeMap::new();
     let mut filtered: BTreeMap<(Route, &str, &str), Tally> = BTreeMap::new();
     let mut latency: BTreeMap<Route, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
     let mut identities: HashMap<(Route, usize), Vec<(String, usize)>> = HashMap::new();
@@ -295,6 +296,10 @@ fn main() -> Result<()> {
                     if !case.adjacent.is_empty() { run["answer_visible"] = json!(VISIBLE_AT.map(|k| answer_visible(case, &outcome.hits, k))); }
                     let slots = duplicate_slots(&outcome.hits, &duplicate_groups);
                     if slots > 0 { run["duplicate_slots"] = json!(slots); }
+                }
+                if let Some(quality) = outcome.match_quality {
+                    run["match_quality"] = json!(quality);
+                    *qualities.entry((route, case.split, if targets.is_empty() { "negatives" } else { "positives" })).or_default().entry(json!(quality).as_str().unwrap_or_default().to_owned()).or_default() += 1;
                 }
                 // Only present when retrieve degraded, so a degraded run is visible per query.
                 if let Some(reason) = &outcome.degraded_reason { run["degraded_reason"] = json!(reason); }
@@ -350,6 +355,11 @@ fn main() -> Result<()> {
         value.insert("unstable_results".into(), json!(unstable.get(route.name()).copied().unwrap_or(0)));
         for &split in &splits {
             if let Some(groups) = tallies.get(&(route, split)) { value.insert(split.into(), groups.report(route.is_search())); }
+        }
+        if !route.is_search() {
+            let per_split: serde_json::Map<String, Value> = splits.iter().map(|&split| (split.to_owned(),
+                json!(["positives", "negatives"].map(|group| (group, qualities.get(&(route, split, group)))).into_iter().collect::<BTreeMap<_, _>>()))).collect();
+            value.insert("match_quality".into(), Value::Object(per_split));
         }
         if matches!(route, Route::RetrieveDefault | Route::RetrieveKeyword) {
             let mut kinds = serde_json::Map::new();
@@ -577,9 +587,9 @@ fn execute(corpus: &mut Corpus, embedder: &mut Embedder, reranker: &mut Reranker
         let total = start.elapsed();
         let hits = hits.into_iter().map(|hit| Hit { source_id: hit.experience.id, kind: "experience".into(), section: None, start: hit.excerpt_start, excerpt: hit.excerpt,
             context: String::new(), rerank_score: None }).collect();
-        return Ok(Outcome { hits, total, embedding, policy: embedding::RETRIEVAL_POLICY.into(), degraded_reason: None, response_bytes: 0, rerank: None });
+        return Ok(Outcome { hits, total, embedding, policy: embedding::RETRIEVAL_POLICY.into(), degraded_reason: None, response_bytes: 0, rerank: None, match_quality: None });
     }
-    let request = RetrieveRequest { excerpt_chars: None, fields: None, query: case.query.clone(), filter: case.filter.clone(), kind: kind.map(str::to_owned), limit,
+    let request = RetrieveRequest { excerpt_chars: None, fields: None, drop_weak: false, query: case.query.clone(), filter: case.filter.clone(), kind: kind.map(str::to_owned), limit,
         keyword: route == Route::RetrieveKeyword, exact: false, context, rerank: (route == Route::RetrieveRerank).then_some(true) };
     request.validate()?;
     let start = Instant::now();
@@ -603,7 +613,7 @@ fn execute(corpus: &mut Corpus, embedder: &mut Embedder, reranker: &mut Reranker
         let context = hit.context.map(|context| context.before.iter().chain(&context.after).map(|passage| passage.text.as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
         Hit { source_id: hit.source_id, kind: hit.kind, section: hit.location.section, start: hit.location.start, excerpt: hit.excerpt, context, rerank_score: hit.rerank_score }
     }).collect();
-    Ok(Outcome { hits, total, embedding, policy: result.policy, degraded_reason: result.degraded_reason, response_bytes, rerank: stats })
+    Ok(Outcome { hits, total, embedding, policy: result.policy, degraded_reason: result.degraded_reason, response_bytes, rerank: stats, match_quality: Some(result.match_quality) })
 }
 
 /// Grid steps of the calibrated values: each is the smallest grid value above every
@@ -625,7 +635,7 @@ fn above(value: f64, step: f64) -> f64 { (((value / step + 1e-9).floor() + 1.0) 
 fn calibrate(corpus: &mut Corpus, embedder: &mut Embedder, cases: &[Case], output: Option<&Path>) -> Result<Gate> {
     let mut rows: Vec<(&Case, bool, Vec<CandidateSignal>)> = Vec::new();
     for case in cases.iter().filter(|case| case.split == "calibration") {
-        let request = RetrieveRequest { excerpt_chars: None, fields: None, query: case.query.clone(), filter: case.filter.clone(), kind: None, limit: 10, keyword: false, exact: false, context: 0, rerank: None };
+        let request = RetrieveRequest { excerpt_chars: None, fields: None, drop_weak: false, query: case.query.clone(), filter: case.filter.clone(), kind: None, limit: 10, keyword: false, exact: false, context: 0, rerank: None };
         let (vector, _) = embedder.query_prefix(case.query.trim())?;
         let signals = corpus.knowledge.candidate_signals(&request, &vector, 1000)?;
         rows.push((case, embedding::latin(&case.query), signals));

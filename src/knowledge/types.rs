@@ -103,6 +103,9 @@ pub struct RetrieveRequest {
     /// Hit fields to return, from EVIDENCE_FIELDS; omitted returns every field. Only the
     /// hits are reduced, not the rest of the response.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub fields: Option<Vec<String>>,
+    /// Return no hits when the best evidence is only a weak match (`MatchQuality::Weak`); the
+    /// response still says `match_quality: "weak"`. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub drop_weak: bool,
 }
 
 fn default_limit() -> usize { 10 }
@@ -112,8 +115,8 @@ pub const MAX_RETRIEVE_CONTEXT: usize = 2;
 pub const MAX_EXCERPT_CHARS: usize = 65_536;
 /// Names of the hit (`Evidence`) fields that `retrieve.fields` can select.
 pub const EVIDENCE_FIELDS: &[&str] = &["citation", "chunk_id", "source_id", "kind", "revision", "title", "project", "tags", "excerpt", "excerpt_truncated",
-    "location", "relevance", "semantic_similarity", "score", "sources", "applicability", "score_reason", "updated_at_ms", "section_path", "context",
-    "duplicates", "rerank_score"];
+    "location", "relevance", "relative_score", "semantic_similarity", "score", "sources", "applicability", "score_reason", "updated_at_ms", "section_path",
+    "context", "duplicates", "rerank_score"];
 /// Largest `retrieve.limit`. Hits are always assembled for this many and then cut to the
 /// requested limit, so the results for a smaller limit are a prefix of those for a larger one.
 pub const MAX_RETRIEVE_LIMIT: usize = 50;
@@ -161,6 +164,10 @@ pub struct Evidence {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub excerpt_truncated: bool,
     pub location: Location,
     pub relevance: f64,
+    /// `relevance` divided by the highest relevance among the hits `retrieve` assembled (before
+    /// the limit cut it), so in 0..=1 and the same for every limit. Null outside `retrieve` and
+    /// in older responses.
+    #[serde(default)] pub relative_score: Option<f64>,
     pub semantic_similarity: Option<f64>,
     pub score: Option<u8>,
     pub sources: Vec<String>,
@@ -261,6 +268,24 @@ pub struct Retrieval {
     #[serde(default)] pub rerank_applied: bool,
     /// Why reranking did not apply (disabled, keyword, model_missing, ...); null when it did.
     #[serde(default)] pub rerank_reason: Option<String>,
+    /// How well the best evidence matches the query, judged before the limit and reranking
+    /// cut the hits. Absent in older responses.
+    #[serde(default)] pub match_quality: MatchQuality,
+}
+
+/// `Retrieval::match_quality`. The serialized names are part of the API and do not change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MatchQuality {
+    /// Some passage is close in meaning to the query or contains enough of its words.
+    #[default]
+    Strong,
+    /// There are hits, but none is close in meaning and none contains enough of the query's
+    /// words: the knowledge base probably has no answer and the hits are only related.
+    Weak,
+    /// No hits.
+    #[serde(rename = "none")]
+    Empty,
 }
 
 impl Retrieval {

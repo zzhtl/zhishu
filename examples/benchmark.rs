@@ -107,7 +107,7 @@ impl Corpus {
             "retrieve" => {
                 let knowledge = self.knowledge.as_mut().ok_or_else(|| anyhow::anyhow!("The unified index was not opened"))?;
                 let request = zhishu::knowledge::types::RetrieveRequest { query:query.into(),filter:Filter::default(),kind:None,limit,keyword:false,exact:false,
-                    context:0,rerank:Some(false),excerpt_chars:None,fields:None };
+                    context:0,rerank:Some(false),excerpt_chars:None,fields:None,drop_weak:false };
                 Ok(knowledge.retrieve(&request,Some(vector))?.hits.len())
             }
             other => anyhow::bail!("Unknown scenario {other:?}"),

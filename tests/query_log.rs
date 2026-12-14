@@ -40,7 +40,7 @@ fn search(query: &str) -> Operation {
 }
 
 fn retrieve(query: &str) -> Operation {
-    Operation::Retrieve { request: RetrieveRequest { excerpt_chars: None, fields: None, query: query.into(), filter: Filter { project: Some(String::new()), tags: Vec::new() },
+    Operation::Retrieve { request: RetrieveRequest { excerpt_chars: None, fields: None, drop_weak: false, query: query.into(), filter: Filter { project: Some(String::new()), tags: Vec::new() },
         kind: Some("experience".into()), limit: 3, keyword: true, exact: false, context: 0, rerank: None } }
 }
 
@@ -93,7 +93,7 @@ fn search_and_retrieve_are_logged_with_hits_index_staleness_and_zero_hit_filter(
     assert!(indexed.id > pending.id && pending.id > missing.id && missing.id > legacy.id);
 
     assert_eq!((indexed.command.as_str(), indexed.mode.as_str(), indexed.kind.as_deref(), indexed.limit), ("retrieve", "keyword", Some("experience"), 3));
-    assert_eq!((indexed.hit_count, indexed.degraded, indexed.index_stale, indexed.policy.as_str()), (1, false, false, "chunk-keyword-v2"));
+    assert_eq!((indexed.hit_count, indexed.degraded, indexed.index_stale, indexed.policy.as_str()), (1, false, false, "chunk-keyword-v3"));
     assert_eq!(indexed.degraded_reason, None);
     assert_eq!(indexed.filter.project.as_deref(), Some(""));
     let hit = &indexed.hits[0];
@@ -136,7 +136,7 @@ fn degraded_retrievals_are_logged_with_the_reason_from_the_response() {
     let id = add(&mut engine, "缓存击穿 err_degraded_log_63 时使用互斥锁");
     synchronize(&mut engine);
     // No embedding model in the data directory: retrieve falls back to full-text search.
-    let mut request = RetrieveRequest { excerpt_chars: None, fields: None, query: "err_degraded_log_63".into(), filter: Filter::default(), kind: None, limit: 5, keyword: false, exact: false, context: 0, rerank: None };
+    let mut request = RetrieveRequest { excerpt_chars: None, fields: None, drop_weak: false, query: "err_degraded_log_63".into(), filter: Filter::default(), kind: None, limit: 5, keyword: false, exact: false, context: 0, rerank: None };
     let response = call(&mut engine, Operation::Retrieve { request: request.clone() });
     assert_eq!(response["hits"][0]["source_id"].as_str(), Some(id.as_str()));
     assert_eq!(response["degraded"], true);
@@ -148,7 +148,7 @@ fn degraded_retrievals_are_logged_with_the_reason_from_the_response() {
 
     let page = log(&mut engine, QueryLogRequest::default());
     let [keyword_entry, degraded] = &page.entries[..] else { panic!("expected two entries") };
-    assert_eq!((degraded.mode.as_str(), degraded.policy.as_str(), degraded.hit_count), ("default", "chunk-rrf-v2", 1));
+    assert_eq!((degraded.mode.as_str(), degraded.policy.as_str(), degraded.hit_count), ("default", "chunk-rrf-v3", 1));
     assert_eq!((degraded.degraded, degraded.degraded_reason.as_deref(), degraded.index_stale), (true, Some(reason), false));
     assert_eq!((keyword_entry.mode.as_str(), keyword_entry.degraded, keyword_entry.degraded_reason.as_deref()), ("keyword", false, None));
 }

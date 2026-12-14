@@ -51,7 +51,7 @@ RPC 请求和响应沿用协议版本 1：
 
 | command | 主要字段 | data |
 |---|---|---|
-| `retrieve` | `request.query/filter/kind/limit/keyword/exact/context/rerank/excerpt_chars/fields` | `hits, elapsed_ms, indexing_pending, policy, degraded, degraded_reason, rerank_applied, rerank_reason` |
+| `retrieve` | `request.query/filter/kind/limit/keyword/exact/context/rerank/excerpt_chars/fields/drop_weak` | `hits, elapsed_ms, indexing_pending, policy, degraded, degraded_reason, rerank_applied, rerank_reason, match_quality` |
 | `context` | `chunk_id, before, after` | 分块所在来源的元数据、`chunk`、`before`、`after`、`more_before`、`more_after`；只读 |
 | `documents` | `filter, offset, limit` | 文档元数据数组，limit 1–100 |
 | `experience_summaries` | `filter, offset, limit` | 经验列表摘要，不传输整篇正文；正文仍通过 `get` 获取 |
@@ -73,9 +73,22 @@ RPC 请求和响应沿用协议版本 1：
 
 两个可选字段用来缩小响应，不改变排序和命中：
 - `excerpt_chars`（1–65536）：`excerpt` 超过这个字符数（Unicode 标量值）时截到该长度，并在这条证据上加 `excerpt_truncated=true`。`location` 仍是整个片段的范围，`context` 的相邻分块不截。
-- `fields`：只返回列出的证据字段，可选 `citation`、`chunk_id`、`source_id`、`kind`、`revision`、`title`、`project`、`tags`、`excerpt`、`excerpt_truncated`、`location`、`relevance`、`semantic_similarity`、`score`、`sources`、`applicability`、`score_reason`、`updated_at_ms`、`section_path`、`context`、`duplicates`、`rerank_score`。名字未知或列表为空时返回 `invalid_input`。只裁剪 `hits` 里的证据，响应的其他字段不变；列出 `excerpt_truncated` 才能看到截断标记。
+- `fields`：只返回列出的证据字段，可选 `citation`、`chunk_id`、`source_id`、`kind`、`revision`、`title`、`project`、`tags`、`excerpt`、`excerpt_truncated`、`location`、`relevance`、`relative_score`、`semantic_similarity`、`score`、`sources`、`applicability`、`score_reason`、`updated_at_ms`、`section_path`、`context`、`duplicates`、`rerank_score`。名字未知或列表为空时返回 `invalid_input`。只裁剪 `hits` 里的证据，响应的其他字段不变；列出 `excerpt_truncated` 才能看到截断标记。
 
-两者都省略时响应与旧版本逐字节相同，`excerpt_truncated` 字段也不出现。CLI 对应 `--excerpt-chars` 和 `--fields`（逗号分隔）。
+两者都省略时，响应只多出下面的 `match_quality` 和 `relative_score`，`excerpt_truncated` 字段不出现。CLI 对应 `--excerpt-chars` 和 `--fields`（逗号分隔）。
+
+`match_quality` 说明最好的证据与问题的匹配程度，取值固定为 `strong`、`weak`、`none`，以后不改名、不增减：
+- `strong`：至少一个片段与问题的语义相似度达到 0.908，或包含问题按 IDF 加权 42% 以上的内容词。
+- `weak`：有命中，但没有一个片段达到上面任一条件。知识库多半没有这个问题的答案，命中只是主题相关；AI 应说明“没有找到直接相关的资料”，不要把这些命中当作答案引用。
+- `none`：没有命中（包括重排门槛去掉了全部候选）。
+
+判断依据是按最多 50 条组装的全部命中（截断到 `limit` 和重排之前，并入或列为重复的片段也算），所以同一个查询在不同 `limit` 下结果相同。两个数值在真实现场问题的标注集上选择，规则是有答案的问题判为 `weak` 不超过约 2%，在此前提下标出尽量多的无关问题；它是提示，不是正确性保证：有答案的问题也可能被判为 `weak`（英文提问的语义相似度偏低，更容易如此），无关问题也可能是 `strong`。`keyword=true` 和降级为全文检索时没有语义相似度，只按内容词覆盖判断。旧版服务的响应没有这个字段，应按未判断处理。
+
+请求带 `drop_weak=true` 时，`match_quality` 为 `weak` 的检索不返回命中（`hits` 为空，`match_quality` 仍为 `weak`，查询日志记为零命中）；`strong` 和 `none` 不受影响。默认 `false`。CLI 对应 `--drop-weak`。
+
+每条证据新增 `relative_score`：`relevance` 除以组装出的命中中最高的 `relevance`，取值 0–1，与 `limit` 无关。标识符分组可能让第一条命中的值小于 1。它只反映本次结果内部的相对差距，不能跨查询比较；`relevance` 本身是 RRF 排序量，有答案和无关问题的取值没有区分度。旧版服务的响应、`search` 和已保存的问答引用中没有这个字段（按 `null` 处理）。
+
+`policy` 为 `chunk-rrf-v3`（默认）或 `chunk-keyword-v3`（`keyword=true`），启用重排时后接 `+rerank:…`；v3 起响应带 `match_quality` 和 `relative_score`，排序与 v2 相同。
 
 不同来源的内容相同（去掉 Markdown 标题行、空白、标点并忽略大小写后文本相同，或一段至少 64 个字符的文本包含在另一段中）或向量余弦相似度大于 0.97 时视为重复，只保留排名最高的一条，其余列在它的 `duplicates` 中（`source_id/chunk_id`，按排名）。没有重复时省略该字段。被合并或列为重复的分块不占用 `limit` 名额，也不计入每个来源最多 3 条的上限。合并与重复的判断按最多 50 条命中组装后再截断到 `limit`，排在 `limit` 之后的候选也会并入或列入前面的命中，所以较小 `limit` 的结果总是较大 `limit` 结果的前缀（重排扩大候选数时依赖这一点）。
 
