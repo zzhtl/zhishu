@@ -3,7 +3,16 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::{error::{Error, Result}, lexical::{self, Lexicon}, model::{Filter, now_ms}, paths::Paths};
 use super::types::*;
 
-pub struct KnowledgeDb { pub connection: Connection, lexicon: RefCell<Rc<Lexicon>> }
+pub struct KnowledgeDb { pub connection: Connection, lexicon: RefCell<Rc<Lexicon>>, frequencies: RefCell<Frequencies> }
+
+/// Document frequencies of query units, valid for one state of the full-text index: FTS5
+/// rewrites its structure record (row 10 of `kb_fts_data`) with every change it commits, so
+/// a different record means the counts may have changed.
+#[derive(Default)]
+struct Frequencies { structure: Option<Vec<u8>>, counts: std::collections::HashMap<String, i64>, misses: usize }
+
+/// Units whose frequency is kept per index state; a full cache starts over.
+const FREQUENCY_CACHE_UNITS: usize = 4096;
 
 pub struct Chunk {
     pub id: i64,
@@ -67,7 +76,7 @@ impl KnowledgeDb {
         let settings = query_log_settings(&connection)?;
         prune_query_log(&connection, &settings)?;
         let lexicon = Lexicon::load(&connection)?;
-        Ok(Self { connection, lexicon: RefCell::new(Rc::new(lexicon)) })
+        Ok(Self { connection, lexicon: RefCell::new(Rc::new(lexicon)), frequencies: Default::default() })
     }
 
     /// The database's current lexicon; reloaded when a writer added terms.
@@ -307,10 +316,29 @@ impl KnowledgeDb {
     /// BM25 inverse document frequency of each unit over the indexed passages.
     fn unit_weights(&self, units: &[lexical::Unit]) -> Result<Vec<f64>> {
         let passages = self.connection.query_row("SELECT chunks FROM kb_stats WHERE id=1", [], |row| row.get::<_, i64>(0)).optional()?.unwrap_or(0).max(1) as f64;
+        Ok(self.document_frequencies(units)?.into_iter().map(|frequency| {
+            let frequency = (frequency as f64).min(passages);
+            (1.0 + (passages - frequency + 0.5) / (frequency + 0.5)).ln()
+        }).collect())
+    }
+
+    /// Full-text rows containing each unit (as a phrase, in the title or the text), counted
+    /// once per unit and state of the full-text index.
+    fn document_frequencies(&self, units: &[lexical::Unit]) -> Result<Vec<i64>> {
+        let structure: Option<Vec<u8>> = self.connection.prepare_cached("SELECT block FROM kb_fts_data WHERE id=10")?.query_row([], |row| row.get(0)).optional()?;
+        let mut cache = self.frequencies.borrow_mut();
+        if cache.structure != structure || cache.counts.len() >= FREQUENCY_CACHE_UNITS {
+            cache.structure = structure;
+            cache.counts.clear();
+        }
         let mut statement = self.connection.prepare_cached("SELECT count(*) FROM kb_fts WHERE kb_fts MATCH ?1")?;
         units.iter().map(|unit| {
-            let frequency = (statement.query_row([unit.phrase()], |row| row.get::<_, i64>(0))? as f64).min(passages);
-            Ok((1.0 + (passages - frequency + 0.5) / (frequency + 0.5)).ln())
+            let phrase = unit.phrase();
+            if let Some(count) = cache.counts.get(&phrase) { return Ok(*count); }
+            let count: i64 = statement.query_row([&phrase], |row| row.get(0))?;
+            cache.misses += 1;
+            cache.counts.insert(phrase, count);
+            Ok(count)
         }).collect()
     }
 
@@ -943,5 +971,43 @@ mod tests {
                 .map(|(id, (chunk, current))| (id, (chunk.version, chunk.text, current))).collect();
             assert_eq!(loaded, expected);
         }
+    }
+
+    #[test]
+    fn document_frequencies_are_cached_until_the_full_text_index_changes() {
+        let mut random = Random(13);
+        let (_dir, db, chunks) = corpus(&mut random);
+        let unit = |word: &str| lexical::Unit { tokens: vec![word.to_owned()], literal: word.to_owned(), identifier: false };
+        let units = vec![unit("w1"), unit("w7"), unit("zebra")];
+        let counted = |db: &KnowledgeDb| -> Vec<i64> {
+            units.iter().map(|unit| db.connection.query_row("SELECT count(*) FROM kb_fts WHERE kb_fts MATCH ?1", [unit.phrase()], |row| row.get(0)).unwrap()).collect()
+        };
+        let misses = |db: &KnowledgeDb| db.frequencies.borrow().misses;
+        let before = counted(&db);
+        assert_eq!((db.document_frequencies(&units).unwrap(), misses(&db)), (before.clone(), 3));
+        assert_eq!((db.document_frequencies(&units).unwrap(), misses(&db)), (before.clone(), 3), "an unchanged index answers from the cache");
+        // Every write to the index is seen: a new row, a replaced row, a row written by the
+        // indexing path inside a transaction, a deleted row.
+        let chunk = Chunk { id: chunks[0], version: String::new(), source_id: String::new(), kind: "document".into(), revision: 1, title: "zebra".into(),
+            project: String::new(), tags: Vec::new(), text: "w7 zebra".into(), location: Location::default(), vector: None, applicability: String::new(), section_path: None };
+        type Write<'a> = (&'static str, Box<dyn Fn(&KnowledgeDb) + 'a>);
+        let writes: [Write; 4] = [
+            ("insert", Box::new(|db| { db.connection.execute("INSERT INTO kb_fts(rowid,title,body) VALUES(1000000,'zebra','w1 w7')", []).unwrap(); })),
+            ("replace", Box::new(|db| { db.connection.execute("INSERT OR REPLACE INTO kb_fts(rowid,title,body) VALUES(1000000,'zebra zebra','w9')", []).unwrap(); })),
+            ("write_fts", Box::new(|db| {
+                let transaction = db.connection.unchecked_transaction().unwrap();
+                KnowledgeDb::write_fts(&transaction, &Lexicon::default(), &chunk).unwrap();
+                transaction.commit().unwrap();
+            })),
+            ("delete", Box::new(|db| { db.connection.execute("DELETE FROM kb_fts WHERE rowid=1000000", []).unwrap(); })),
+        ];
+        let mut seen = vec![before];
+        for (name, write) in writes {
+            write(&db);
+            let now = counted(&db);
+            assert_eq!(db.document_frequencies(&units).unwrap(), now, "after {name}");
+            seen.push(now);
+        }
+        assert!(seen.windows(2).all(|pair| pair[0] != pair[1]), "every write changed a count: {seen:?}");
     }
 }
