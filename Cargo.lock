@@ -9150,6 +9150,7 @@ dependencies = [
  "interprocess",
  "jieba-rs 0.8.1",
  "lance",
+ "lance-linalg",
  "lancedb",
  "pdf-extract",
  "reqwest 0.13.5",

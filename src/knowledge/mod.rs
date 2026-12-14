@@ -47,6 +47,8 @@ pub struct Knowledge {
     /// once after opening, then when the versions left by the last run have aged.
     prune_at_ms: Option<i64>,
     version_retention_ms: i64,
+    /// Exact vector queries may use the in-memory copy of the table (`Vectors::set_matrix_enabled`).
+    vector_matrix: bool,
     visibility: Arc<Visibility>,
     /// Read side only: the writer generation its vector-table handle has caught up with.
     /// None on the writer.
@@ -192,7 +194,7 @@ impl Knowledge {
         Self { db, paths: paths.clone(), vectors: None, parser: None, next_background: Instant::now(), index_dirty: 0, maintenance_dirty: 0, last_maintenance_ms: now_ms(),
             last_index_write_ms: 0, dirty_since_ms: None, maintenance_quiet_ms: MAINTENANCE_QUIET_MS, maintenance_max_delay_ms: MAINTENANCE_MAX_DELAY_MS,
             background_active: false, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default(), gate: GATE, vector_waiting: false,
-            min_index_rows: MIN_INDEX_ROWS, recall_waiting: false, prune_at_ms: None, version_retention_ms: vectors::VERSION_RETENTION_MS,
+            min_index_rows: MIN_INDEX_ROWS, recall_waiting: false, prune_at_ms: None, version_retention_ms: vectors::VERSION_RETENTION_MS, vector_matrix: true,
             visibility, read_generation, vector_error: None }
     }
 
@@ -216,7 +218,10 @@ impl Knowledge {
         if generation != seen {
             let refreshed = match self.vectors.as_mut() {
                 Some(vectors) => vectors.refresh(),
-                None => Vectors::open_existing(&self.paths.root.join("vectors")).map(|opened| self.vectors = opened),
+                None => Vectors::open_existing(&self.paths.root.join("vectors")).map(|opened| self.vectors = opened.map(|mut vectors| {
+                    vectors.set_matrix_enabled(self.vector_matrix);
+                    vectors
+                })),
             };
             match refreshed {
                 Ok(()) => { self.vector_error = None; self.read_generation = Some(generation); }
@@ -266,6 +271,7 @@ impl Knowledge {
             vectors.follow(&self.index_state()?);
             vectors.set_min_index_rows(self.min_index_rows);
             vectors.set_version_retention_ms(self.version_retention_ms);
+            vectors.set_matrix_enabled(self.vector_matrix);
             self.vectors = Some(vectors);
         }
         self.vectors.as_mut().ok_or_else(|| Error::Internal("Vector index was not initialized".into()))
@@ -289,6 +295,14 @@ impl Knowledge {
     pub fn set_min_index_rows(&mut self, rows: usize) {
         self.min_index_rows = rows.max(1);
         if let Some(vectors) = self.vectors.as_mut() { vectors.set_min_index_rows(self.min_index_rows); }
+    }
+
+    /// Whether exact vector queries may use the in-memory copy of the table; on by default.
+    /// Parity checks turn it off to compare with Lance's exact scan.
+    #[doc(hidden)]
+    pub fn set_vector_matrix(&mut self, enabled: bool) {
+        self.vector_matrix = enabled;
+        if let Some(vectors) = self.vectors.as_mut() { vectors.set_matrix_enabled(enabled); }
     }
 
     /// How long superseded vector-table versions are kept; tests shorten it.

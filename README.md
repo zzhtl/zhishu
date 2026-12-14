@@ -211,7 +211,7 @@ cargo run --release --example evaluate_retrieve -- --model-dir .local/validation
 # 加评 retrieve.rerank 路线；--rerank-calibrate 只用标定集确定无关门槛，--rerank-model 换用 src/rerank.rs 里登记的其他候选模型（如 jina-reranker-v2-base-multilingual）对比。
 cargo run --release --example evaluate_retrieve -- --model-dir .local/validation/model --rerank .local/validation/rerank-model --rerank-calibrate --output .local/retrieve-rerank-report.json
 # 合成规模性能测试：包含查询向量化，不使用查询向量缓存。模板正文 + 独立扰动向量，不冒充真实经验。
-# --scenario 为 search（默认）或 retrieve（需要 server 功能）；报告 P50/P95、冷启动（模型加载、打开索引、第一次查询）、RSS 和硬件。
+# --scenario 为 search（默认）或 retrieve（需要 server 功能）；报告 P50/P95、冷启动（模型加载、打开索引、第一次查询）、RSS 和硬件。retrieve 加 --no-vector-matrix 时精确向量检索不用内存副本、改由 Lance 扫描，用于前后对比。
 cargo run --release --example benchmark -- --data-dir .local/benchmark --model-dir .local/validation/model --entries 100000 --queries 30 --output .local/benchmark.json
 cargo run --release --example benchmark -- --data-dir .local/benchmark-retrieve --model-dir .local/validation/model --entries 100000 --scenario retrieve --limit 10 --output .local/benchmark-retrieve.json
 # 测已有数据目录（只用副本，不要指向正式库）：--existing 不加合成条目，--queries-file 是查询字符串的 JSON 数组。

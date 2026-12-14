@@ -1,5 +1,5 @@
 use std::{collections::HashSet, path::Path, sync::Arc, time::Instant};
-use arrow_array::{Array, FixedSizeListArray, Float32Array, Int64Array, RecordBatch, RecordBatchIterator, StringArray, builder::{ListBuilder, StringBuilder}, types::Float32Type};
+use arrow_array::{Array, FixedSizeListArray, Float32Array, Int64Array, ListArray, RecordBatch, RecordBatchIterator, StringArray, UInt64Array, builder::{ListBuilder, StringBuilder}, types::Float32Type};
 use arrow_schema::{DataType, Field, Schema};
 use futures_util::TryStreamExt;
 use lancedb::{DistanceType, Table, index::{Index, scalar::{BTreeIndexBuilder, BitmapIndexBuilder, LabelListIndexBuilder}, vector::IvfFlatIndexBuilder}, query::{ExecutableQuery, QueryBase, Select}, table::OptimizeAction};
@@ -130,6 +130,32 @@ pub struct Vectors {
     exact: bool,
     min_index_rows: usize,
     retention_ms: i64,
+    /// Exact-mode copy of the table version the handle reads; see `Matrix`.
+    matrix: Option<Matrix>,
+    matrix_enabled: bool,
+}
+
+/// The rows of one table version in memory, for exact queries on tables below the IVF
+/// threshold. It answers exactly as Lance's exact scan: the same cosine kernel on the same
+/// float32 values, the same filters applied before the top-k cut, and distance ties broken by
+/// `_rowid` as Lance's sort does. It is read again whenever the handle's version changes,
+/// that is after every committed write, maintenance or refresh, so it never mixes versions.
+struct Matrix {
+    version: u64,
+    /// None when the version has MIN_INDEX_ROWS rows or more: queries scan the table.
+    rows: Option<MatrixRows>,
+}
+
+#[derive(Default)]
+struct MatrixRows {
+    /// Per row in `_rowid` order: the chunk id, `_rowid`, project, kind and tags.
+    ids: Vec<i64>,
+    row_ids: Vec<u64>,
+    projects: Vec<String>,
+    kinds: Vec<String>,
+    tags: Vec<Vec<String>>,
+    /// The vectors, row after row, DIMENSIONS values each.
+    values: Vec<f32>,
 }
 
 /// Maintenance or pruning running on the Lance runtime.
@@ -165,7 +191,7 @@ impl Vectors {
         let Some((table, created)) = opened else { return Ok(None); };
         let indexed_columns = runtime.block_on(table.list_indices()).map_err(index_error)?.into_iter().flat_map(|index| index.columns).collect();
         Ok(Some(Self { runtime, table, maintenance: None, pruning: None, prune_due_ms: None, created, indexed_columns, nprobes: LEGACY_NPROBES, exact: true,
-            min_index_rows: MIN_INDEX_ROWS, retention_ms: VERSION_RETENTION_MS }))
+            min_index_rows: MIN_INDEX_ROWS, retention_ms: VERSION_RETENTION_MS, matrix: None, matrix_enabled: true }))
     }
 
     /// Moves a query handle to the latest committed version of the table.
@@ -222,17 +248,31 @@ impl Vectors {
     /// How long superseded versions are kept; VERSION_RETENTION_MS outside tests.
     pub fn set_version_retention_ms(&mut self, retention_ms: i64) { self.retention_ms = retention_ms.max(0); }
 
-    pub fn search(&self, vector: &[f32], request: &RetrieveRequest, limit: usize) -> Result<Vec<(i64, f64)>> {
+    /// Whether exact queries may use the in-memory copy (`Matrix`); on by default. Off, every
+    /// query runs on Lance, which the parity checks compare against.
+    pub fn set_matrix_enabled(&mut self, enabled: bool) {
+        self.matrix_enabled = enabled;
+        if !enabled { self.matrix = None; }
+    }
+
+    pub fn search(&mut self, vector: &[f32], request: &RetrieveRequest, limit: usize) -> Result<Vec<(i64, f64)>> {
         self.nearest(vector, request, limit, None)
     }
 
     /// Exact similarities of the given chunks that also satisfy the request filters.
-    pub fn similarities(&self, vector: &[f32], request: &RetrieveRequest, ids: &[i64]) -> Result<Vec<(i64, f64)>> {
+    pub fn similarities(&mut self, vector: &[f32], request: &RetrieveRequest, ids: &[i64]) -> Result<Vec<(i64, f64)>> {
         if ids.is_empty() { return Ok(Vec::new()); }
         self.nearest(vector, request, ids.len(), Some(ids))
     }
 
-    fn nearest(&self, vector: &[f32], request: &RetrieveRequest, limit: usize, ids: Option<&[i64]>) -> Result<Vec<(i64, f64)>> {
+    fn nearest(&mut self, vector: &[f32], request: &RetrieveRequest, limit: usize, ids: Option<&[i64]>) -> Result<Vec<(i64, f64)>> {
+        let exact = self.exact || request.exact || ids.is_some();
+        if exact && let Some(hits) = self.matrix_nearest(vector, request, limit, ids)? { return Ok(hits); }
+        self.scan(vector, request, limit, ids)
+    }
+
+    /// `nearest` on Lance: an exact scan, or the IVF index with the recorded probes.
+    fn scan(&self, vector: &[f32], request: &RetrieveRequest, limit: usize, ids: Option<&[i64]>) -> Result<Vec<(i64, f64)>> {
         let mut filters = Vec::new();
         if let Some(ids) = ids { filters.push(format!("id IN ({})", ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(","))); }
         if let Some(project) = &request.filter.project { filters.push(format!("project = '{}'", project.replace('\'', "''"))); }
@@ -262,6 +302,37 @@ impl Vectors {
         }
         hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         Ok(hits)
+    }
+
+    /// The exact scan of `nearest` on the in-memory copy of the table version this handle
+    /// reads; None when the copy does not apply (disabled, a table of MIN_INDEX_ROWS rows or
+    /// more, or a version that changed while it was read), and Lance answers instead.
+    fn matrix_nearest(&mut self, vector: &[f32], request: &RetrieveRequest, limit: usize, ids: Option<&[i64]>) -> Result<Option<Vec<(i64, f64)>>> {
+        if !self.matrix_enabled || vector.len() != DIMENSIONS { return Ok(None); }
+        let version = self.runtime.block_on(self.table.version()).map_err(index_error)?;
+        if self.matrix.as_ref().is_none_or(|matrix| matrix.version != version) {
+            self.matrix = None;
+            self.matrix = self.runtime.block_on(read_matrix(&self.table, self.min_index_rows)).map_err(index_error)?;
+        }
+        let Some(rows) = self.matrix.as_ref().and_then(|matrix| matrix.rows.as_ref()) else { return Ok(None); };
+        let ids: Option<HashSet<i64>> = ids.map(|ids| ids.iter().copied().collect());
+        let project = request.filter.project.as_deref();
+        let kind = request.kind.as_deref();
+        // Lance computes the distances of the rows that pass the filters with this kernel, drops
+        // NaN, sorts by (distance, _rowid) and keeps `limit`; a row's distance does not depend
+        // on the other rows of its batch.
+        let mut candidates: Vec<(f32, u64, i64)> = lance_linalg::distance::cosine_distance_batch(vector, &rows.values, DIMENSIONS).enumerate()
+            .filter(|(row, distance)| !distance.is_nan()
+                && ids.as_ref().is_none_or(|ids| ids.contains(&rows.ids[*row]))
+                && project.is_none_or(|project| rows.projects[*row] == project)
+                && kind.is_none_or(|kind| rows.kinds[*row] == kind)
+                && request.filter.tags.iter().all(|tag| rows.tags[*row].contains(tag)))
+            .map(|(row, distance)| (distance, rows.row_ids[row], rows.ids[row])).collect();
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.truncate(limit);
+        let mut hits: Vec<(i64, f64)> = candidates.into_iter().map(|(distance, _, id)| (id, (1.0 - f64::from(distance)).clamp(-1.0, 1.0))).collect();
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(Some(hits))
     }
 
     pub fn delete(&self, ids: &[i64]) -> Result<()> {
@@ -409,6 +480,58 @@ async fn sampled_recall(table: &Table, queries: &[Vec<f32>], nprobes: usize) -> 
         found += exact.iter().filter(|id| approximate.contains(id)).count();
     }
     Ok((expected > 0).then(|| (found as f64 / expected as f64, queries.len())))
+}
+
+/// One row read for `Matrix`: `_rowid`, chunk id, project, kind, tags and vector.
+type ScannedRow = (u64, i64, String, String, Vec<String>, Vec<f32>);
+
+/// Reads every row of the table's current version for `Matrix`, in `_rowid` order; only the
+/// row count when there are `max_rows` or more. None when a commit replaced the version
+/// while it was being read.
+async fn read_matrix(table: &Table, max_rows: usize) -> std::result::Result<Option<Matrix>, lancedb::Error> {
+    let version = table.version().await?;
+    if table.count_rows(None).await? >= max_rows {
+        return Ok((table.version().await? == version).then_some(Matrix { version, rows: None }));
+    }
+    let batches = table.query().with_row_id().select(Select::columns(&["id", "project", "kind", "tags", "vector"]))
+        .execute().await?.try_collect::<Vec<_>>().await?;
+    if table.version().await? != version { return Ok(None); }
+    let mut rows: Vec<ScannedRow> = Vec::new();
+    for batch in &batches {
+        let column = |name: &str| batch.column_by_name(name).ok_or_else(|| lancedb::Error::Runtime { message: format!("Vector table scan lacks {name}") });
+        let missing = |name: &str| lancedb::Error::Runtime { message: format!("Vector table column {name} has an unexpected type") };
+        let row_ids = column("_rowid")?.as_any().downcast_ref::<UInt64Array>().ok_or_else(|| missing("_rowid"))?;
+        let ids = column("id")?.as_any().downcast_ref::<Int64Array>().ok_or_else(|| missing("id"))?;
+        let projects = column("project")?.as_any().downcast_ref::<StringArray>().ok_or_else(|| missing("project"))?;
+        let kinds = column("kind")?.as_any().downcast_ref::<StringArray>().ok_or_else(|| missing("kind"))?;
+        let tags = column("tags")?.as_any().downcast_ref::<ListArray>().ok_or_else(|| missing("tags"))?;
+        let vectors = column("vector")?.as_any().downcast_ref::<FixedSizeListArray>().ok_or_else(|| missing("vector"))?;
+        let values = vectors.values().as_any().downcast_ref::<Float32Array>().ok_or_else(|| missing("vector"))?;
+        if vectors.value_length() as usize != DIMENSIONS { return Err(missing("vector")); }
+        for index in 0..batch.num_rows() {
+            // Lance's scan gives a null vector a null distance and leaves it out.
+            if vectors.is_null(index) || row_ids.is_null(index) || ids.is_null(index) { continue; }
+            let row_tags = if tags.is_null(index) { Vec::new() } else {
+                let list = tags.value(index);
+                let list = list.as_any().downcast_ref::<StringArray>().ok_or_else(|| missing("tags"))?;
+                list.iter().flatten().map(str::to_owned).collect()
+            };
+            let start = vectors.value_offset(index) as usize;
+            rows.push((row_ids.value(index), ids.value(index), projects.value(index).to_owned(), kinds.value(index).to_owned(), row_tags,
+                values.values()[start..start + DIMENSIONS].to_vec()));
+        }
+    }
+    rows.sort_by_key(|row| row.0);
+    let mut matrix = MatrixRows { values: Vec::with_capacity(rows.len() * DIMENSIONS), ..Default::default() };
+    for (row_id, id, project, kind, tags, values) in rows {
+        matrix.row_ids.push(row_id);
+        matrix.ids.push(id);
+        matrix.projects.push(project);
+        matrix.kinds.push(kind);
+        matrix.tags.push(tags);
+        matrix.values.extend_from_slice(&values);
+    }
+    Ok(Some(Matrix { version, rows: Some(matrix) }))
 }
 
 /// Name of the table's vector index, if it has one.
@@ -575,6 +698,91 @@ mod tests {
         assert_eq!(shrunk.rebuild_reason(20_000, true, 1024).as_deref(), Some("shrink"));
         assert_eq!(shrunk.rebuild_reason(30_000, true, 1024), None);
         assert_eq!(shrunk.rebuild_reason(30_000, true, MIN_INDEX_ROWS), None, "below the index threshold again");
+    }
+
+    /// Rows for the parity test: written in descending id order, so `_rowid` order differs
+    /// from id order; every fifth row repeats one vector, so distances tie; projects, kinds and
+    /// tags vary, including a project with a quote and a backslash.
+    fn shaped(ids: impl Iterator<Item = i64>, repeated: &[f32]) -> Vec<VectorRow> {
+        ids.map(|id| {
+            let mut row = rows(id..id + 1, 4).remove(0);
+            if id % 5 == 0 { row.vector = repeated.to_vec(); }
+            row.project = ["", "alpha", "o'brien\\x"][(id % 3) as usize].into();
+            row.kind = if id % 2 == 0 { "document" } else { "experience" }.into();
+            row.tags = [vec![], vec!["red".to_owned()], vec!["red".to_owned(), "blue".to_owned()], vec!["blue".to_owned()]][(id % 4) as usize].clone();
+            row
+        }).collect()
+    }
+
+    /// Every exact query of `queries` with each filter and limit, and the similarities of a
+    /// set of ids, answered from the in-memory copy and by Lance: they must be identical.
+    fn assert_parity(vectors: &mut Vectors, queries: &[Vec<f32>], step: &str) {
+        let filters: Vec<(Option<&str>, Option<&str>, Vec<&str>)> = vec![(None, None, vec![]), (Some("alpha"), None, vec![]), (Some("o'brien\\x"), None, vec![]),
+            (Some(""), None, vec![]), (None, Some("experience"), vec![]), (None, None, vec!["red"]), (None, None, vec!["red", "blue"]),
+            (Some("alpha"), Some("document"), vec!["blue"]), (Some("missing"), None, vec![])];
+        let ids: Vec<i64> = (0..700).step_by(7).chain([10_000]).collect();
+        for (number, query) in queries.iter().enumerate() {
+            for (project, kind, tags) in &filters {
+                let mut request = request(true);
+                request.filter.project = project.map(str::to_owned);
+                request.kind = kind.map(str::to_owned);
+                request.filter.tags = tags.iter().map(|tag| (*tag).to_owned()).collect();
+                for limit in [1, 3, 7, 50, 1000] {
+                    let copied = vectors.search(query, &request, limit).unwrap();
+                    assert!(vectors.matrix.as_ref().is_some_and(|matrix| matrix.rows.is_some()), "{step}: the copy answered");
+                    let scanned = vectors.scan(query, &request, limit, None).unwrap();
+                    assert_eq!(copied, scanned, "{step}: query {number}, {project:?} {kind:?} {tags:?}, limit {limit}");
+                }
+                let copied = vectors.similarities(query, &request, &ids).unwrap();
+                assert_eq!(copied, vectors.scan(query, &request, ids.len(), Some(&ids)).unwrap(), "{step}: similarities of query {number}, {project:?} {kind:?} {tags:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_in_memory_copy_answers_exact_queries_like_the_lance_scan() {
+        let dir = directory();
+        let mut vectors = Vectors::open(dir.path()).unwrap();
+        let repeated = rows(10_000..10_001, 4).remove(0).vector;
+        let mut queries = vec![repeated.clone(), rows(7..8, 4).remove(0).vector];
+        queries.extend(question_queries().into_iter().take(3));
+        // Six batches, the highest ids first: rows 599, 598, ... get the lowest `_rowid`.
+        for first in [500, 400, 300, 200, 100, 0] { vectors.upsert(&shaped((first..first + 100).rev(), &repeated)).unwrap(); }
+        let mut reader = Vectors::open_existing(dir.path()).unwrap().unwrap();
+        // 120 rows share the repeated vector; Lance keeps the lowest `_rowid` among them.
+        let tied: Vec<i64> = vectors.scan(&repeated, &request(true), 3, None).unwrap().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(tied, [585, 590, 595], "Lance breaks distance ties by _rowid, not by id");
+        assert_parity(&mut vectors, &queries, "written");
+        assert_parity(&mut reader, &queries, "reader");
+
+        // Updates move rows to new `_rowid`s; deletions leave holes; every commit is a new
+        // version, which the copy follows.
+        // The updated rows repeat another vector: a copy that kept the old version would
+        // still return the old one.
+        let other = queries[1].clone();
+        vectors.upsert(&shaped((0..100).rev(), &other)).unwrap();
+        assert_parity(&mut vectors, &queries, "updated");
+        vectors.delete(&(100..150).collect::<Vec<_>>()).unwrap();
+        assert_parity(&mut vectors, &queries, "deleted");
+        // A reader keeps its version until it refreshes, and its copy with it.
+        assert_parity(&mut reader, &queries, "reader before refresh");
+        assert!(reader.search(&repeated, &request(true), 1000).unwrap().iter().any(|(id, _)| (100..150).contains(id)), "the reader still reads its version");
+        reader.refresh().unwrap();
+        assert_parity(&mut reader, &queries, "reader after refresh");
+
+        // Compaction rewrites the fragments and with them `_rowid`.
+        let state = run(&mut vectors, IndexState::default(), &[]);
+        assert_eq!(state.mode(), "exact");
+        assert_parity(&mut vectors, &queries, "compacted");
+
+        // From the index threshold on the copy is not kept and Lance answers.
+        vectors.set_min_index_rows(500);
+        vectors.upsert(&shaped(600..601, &repeated)).unwrap();
+        let found = vectors.search(&repeated, &request(true), 5).unwrap();
+        assert!(vectors.matrix.as_ref().is_some_and(|matrix| matrix.rows.is_none()), "no copy at the threshold");
+        assert_eq!(found, vectors.scan(&repeated, &request(true), 5, None).unwrap());
+        vectors.set_matrix_enabled(false);
+        assert!(vectors.matrix.is_none(), "switching the copy off releases it");
     }
 
     fn reason(state: &IndexState) -> &str { state.build.as_ref().map_or("", |build| build.reason.as_str()) }

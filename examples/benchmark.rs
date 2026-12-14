@@ -28,6 +28,9 @@ struct Args {
     #[arg(long)] existing: bool,
     /// JSON array of query strings to use instead of the fixture's evaluation questions.
     #[arg(long)] queries_file: Option<PathBuf>,
+    /// Retrieve scenario: answer exact vector queries with Lance's scan instead of the
+    /// in-memory copy of the vector table, for a before/after comparison.
+    #[arg(long)] no_vector_matrix: bool,
 }
 
 fn percentile(times:&[f64],fraction:f64) -> f64 {
@@ -52,7 +55,7 @@ struct Corpus {
 }
 
 impl Corpus {
-    fn open(paths:&zhishu::paths::Paths,_unified:bool) -> anyhow::Result<Self> {
+    fn open(paths:&zhishu::paths::Paths,_unified:bool,_matrix:bool) -> anyhow::Result<Self> {
         let store = Store::open(&paths.database())?;
         #[cfg(feature = "server")]
         let knowledge = if _unified {
@@ -60,6 +63,7 @@ impl Corpus {
             // Maintenance compacts the synthetic writes and prunes old versions before queries run.
             knowledge.set_maintenance_delays(0,zhishu::knowledge::MAINTENANCE_MAX_DELAY_MS);
             knowledge.set_version_retention_ms(0);
+            knowledge.set_vector_matrix(_matrix);
             Some(knowledge)
         } else { None };
         Ok(Self { store,#[cfg(feature = "server")] knowledge })
@@ -119,7 +123,7 @@ fn main() -> anyhow::Result<()> {
         "Unknown scenario {:?}; this build supports {}",args.scenario,if cfg!(feature = "server") { "search and retrieve" } else { "search" });
     std::fs::create_dir_all(&args.data_dir)?;
     let paths = zhishu::paths::Paths::new(Some(args.data_dir.clone()))?;
-    let mut corpus = Corpus::open(&paths,unified)?;
+    let mut corpus = Corpus::open(&paths,unified,!args.no_vector_matrix)?;
     let started = Instant::now();
     let mut embedder = Embedder::load(&args.model_dir)?;
     let model_load_ms = milliseconds(started);
@@ -161,7 +165,7 @@ fn main() -> anyhow::Result<()> {
     // Cold start of the index: reopen it, so the first query opens the tables and caches again.
     drop(corpus);
     let opened = Instant::now();
-    let mut corpus = Corpus::open(&paths,unified)?;
+    let mut corpus = Corpus::open(&paths,unified,!args.no_vector_matrix)?;
     let open_ms = milliseconds(opened);
     let rss_before_queries = rss_kib();
     let mut embedding_ms = Vec::new();
@@ -185,7 +189,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let report = serde_json::json!({"scenario":args.scenario,"limit":args.limit,"entries":corpus.store.count()?,"vectors":corpus.chunks()?,"queries":args.queries,"warmups":3,
-        "synthetic":!args.existing,"query_vector_cache":false,"retrieval_policy":zhishu::embedding::RETRIEVAL_POLICY,
+        "synthetic":!args.existing,"vector_matrix":unified && !args.no_vector_matrix,"query_vector_cache":false,"retrieval_policy":zhishu::embedding::RETRIEVAL_POLICY,
         "corpus":if args.existing { "existing data directory (a copy)" } else { "16 technical templates, independently perturbed float32 vectors; not 100k unique embedded documents" },
         "query_source":if args.queries_file.is_some() { "queries file" } else { "fixture evaluation questions with expected results" },
         "model":FINGERPRINT,"ingestion_seconds":ingestion_seconds,
