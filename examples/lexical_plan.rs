@@ -3,7 +3,8 @@
 //! query, and the time of the candidate query, of the per-unit document frequencies and of
 //! loading the candidates' chunks. The data directory is copied to --work first; the source is
 //! only read. Queries come from a JSON file (`{"queries":[{"query":..}]}` or a list of strings).
-//! With --model-dir it also times the query embedding of each query.
+//! With --model-dir it also times the query embedding of each query. First it explains and
+//! times the counts of pending background work that every `retrieve` runs.
 use std::{path::PathBuf, time::Instant};
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -57,7 +58,11 @@ fn main() -> Result<()> {
         .map(|query| query.get("query").unwrap_or(query).as_str().map(str::to_owned).context("query text")).collect::<Result<_>>()?;
     eprintln!("sqlite {} ({} queries)", rusqlite::version(), queries.len());
     let (_, status_ms) = timed(args.repeat, || Ok(db.pending()? + db.rebuild_pending()? + db.vector_rebuild_pending()?))?;
-    println!("{}", json!({"status_counts_ms": status_ms}));
+    let (_, pending_ms) = timed(args.repeat, || Ok(db.pending()?))?;
+    let (_, rebuild_ms) = timed(args.repeat, || Ok(db.rebuild_pending()?))?;
+    let (_, vector_ms) = timed(args.repeat, || Ok(db.vector_rebuild_pending()?))?;
+    println!("{}", json!({"status_counts_ms": status_ms, "pending_ms": pending_ms, "rebuild_pending_ms": rebuild_ms, "vector_rebuild_pending_ms": vector_ms,
+        "status_plans": db.explain_status()?.into_iter().map(|(name, plan)| (name.to_owned(), json!(plan))).collect::<serde_json::Map<_, _>>()}));
     let mut model = args.model_dir.as_deref().map(Embedder::load).transpose()?;
     let other_sql = args.lexical_sql.as_deref().map(std::fs::read_to_string).transpose()?;
     for (index, query) in queries.iter().enumerate() {

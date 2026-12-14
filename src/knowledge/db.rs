@@ -91,8 +91,7 @@ impl KnowledgeDb {
     /// Published chunks whose full-text row was analysed with an older tokenizer policy or
     /// lexicon. They are still found by their old analysis until the background rewrites them.
     pub fn rebuild_pending(&self) -> Result<usize> {
-        let count: i64 = self.connection.query_row("SELECT count(*) FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id
-            WHERE c.fts_policy<?1 AND c.indexed=1 AND v.state='ready'", [lexical::TOKENIZER_POLICY], |row| row.get(0))?;
+        let count: i64 = self.connection.prepare_cached(REBUILD_PENDING_SQL)?.query_row([lexical::TOKENIZER_POLICY], |row| row.get(0))?;
         Ok(count as usize + usize::from(self.lexicon_unapplied()?))
     }
 
@@ -126,8 +125,7 @@ impl KnowledgeDb {
     /// Published chunks whose embedding was computed with an older passage prefix. They are
     /// still found by their old embedding until the background embeds them again.
     pub fn vector_rebuild_pending(&self) -> Result<usize> {
-        let count: i64 = self.connection.query_row("SELECT count(*) FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id
-            WHERE c.vector_policy<?1 AND c.indexed=1 AND v.state='ready'", [crate::embedding::VECTOR_POLICY], |row| row.get(0))?;
+        let count: i64 = self.connection.prepare_cached(VECTOR_REBUILD_PENDING_SQL)?.query_row([crate::embedding::VECTOR_POLICY], |row| row.get(0))?;
         Ok(count as usize)
     }
 
@@ -187,7 +185,7 @@ impl KnowledgeDb {
     }
 
     pub fn pending(&self) -> Result<usize> {
-        let count: i64 = self.connection.query_row("SELECT (SELECT count(*) FROM kb_jobs WHERE state IN ('queued','parsing','embedding','publishing'))+(SELECT count(*) FROM kb_changes)+(SELECT count(*) FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.indexed=0 AND v.state='ready')+(SELECT count(*) FROM metadata WHERE key='knowledge_index_maintenance' AND value IN ('queued','running'))", [], |row| row.get(0))?;
+        let count: i64 = self.connection.prepare_cached(PENDING_SQL)?.query_row([], |row| row.get(0))?;
         Ok(count as usize)
     }
 
@@ -278,6 +276,15 @@ impl KnowledgeDb {
         let plan = if expression.is_empty() { Vec::new() } else { self.query_plan(sql, self.lexical_parameters(&expression, request, 100)?)? };
         let load_plan = self.query_plan(&load_sql(true, true), ["[1,2,3]"])?;
         Ok(LexicalPlan { units: units.iter().map(lexical::Unit::phrase).collect(), expression, sql: sql.into(), plan, load_plan })
+    }
+
+    /// Diagnostics (examples/lexical_plan.rs): SQLite's plans for the counts of pending
+    /// background work.
+    #[doc(hidden)]
+    pub fn explain_status(&self) -> Result<Vec<(&'static str, Vec<String>)>> {
+        Ok(vec![("pending", self.query_plan(PENDING_SQL, [])?),
+            ("rebuild_pending", self.query_plan(REBUILD_PENDING_SQL, [lexical::TOKENIZER_POLICY])?),
+            ("vector_rebuild_pending", self.query_plan(VECTOR_REBUILD_PENDING_SQL, [crate::embedding::VECTOR_POLICY])?)])
     }
 
     /// Runs a full-text candidate query with the parameters of `lexical`; diagnostics only.
@@ -609,6 +616,19 @@ const LEXICAL_SQL: &str = "SELECT r.id,f.title,f.body FROM (SELECT c.id AS id,bm
     AND ((v.kind='document' AND EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id))
       OR (v.kind='experience' AND EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)))
     ORDER BY score,c.id LIMIT ?5) r CROSS JOIN kb_fts f ON f.rowid=r.id ORDER BY r.score,r.id";
+
+/// Counts of pending background work, run by every `retrieve` (for `indexing_pending`) and
+/// every background tick. Each join starts from the chunk index of its selective condition
+/// (`CROSS JOIN`; `+c.indexed` keeps the planner off `kb_chunks_indexed`, which matches nearly
+/// every chunk), so with nothing pending no chunk row is read. With a plain join the planner
+/// may visit every chunk of every ready version and read its row.
+const PENDING_SQL: &str = "SELECT (SELECT count(*) FROM kb_jobs WHERE state IN ('queued','parsing','embedding','publishing'))+(SELECT count(*) FROM kb_changes)
+    +(SELECT count(*) FROM kb_chunks c CROSS JOIN kb_versions v ON v.id=c.version_id WHERE c.indexed=0 AND v.state='ready')
+    +(SELECT count(*) FROM metadata WHERE key='knowledge_index_maintenance' AND value IN ('queued','running'))";
+const REBUILD_PENDING_SQL: &str = "SELECT count(*) FROM kb_chunks c CROSS JOIN kb_versions v ON v.id=c.version_id
+    WHERE c.fts_policy<?1 AND +c.indexed=1 AND v.state='ready'";
+const VECTOR_REBUILD_PENDING_SQL: &str = "SELECT count(*) FROM kb_chunks c CROSS JOIN kb_versions v ON v.id=c.version_id
+    WHERE c.vector_policy<?1 AND +c.indexed=1 AND v.state='ready'";
 
 /// Published chunks with their current-version status; `text` and `vector` select whether the
 /// chunk text and embedding are read. The chunk ids drive the join (`CROSS JOIN`): with a
@@ -971,6 +991,36 @@ mod tests {
                 .map(|(id, (chunk, current))| (id, (chunk.version, chunk.text, current))).collect();
             assert_eq!(loaded, expected);
         }
+    }
+
+    #[test]
+    fn pending_counts_match_the_original_queries() {
+        let mut random = Random(14);
+        let (_dir, db, chunks) = corpus(&mut random);
+        let original = |db: &KnowledgeDb| -> (i64, i64, i64) {
+            let count = |sql: &str, policy: i64| db.connection.query_row(sql, [policy], |row| row.get::<_, i64>(0)).unwrap();
+            (count("SELECT (SELECT count(*) FROM kb_jobs WHERE state IN ('queued','parsing','embedding','publishing'))+(SELECT count(*) FROM kb_changes)+(SELECT count(*) FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.indexed=0 AND v.state='ready')+(SELECT count(*) FROM metadata WHERE key='knowledge_index_maintenance' AND value IN ('queued','running'))+0*?1", 0),
+             count("SELECT count(*) FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.fts_policy<?1 AND c.indexed=1 AND v.state='ready'", lexical::TOKENIZER_POLICY),
+             count("SELECT count(*) FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE c.vector_policy<?1 AND c.indexed=1 AND v.state='ready'", crate::embedding::VECTOR_POLICY))
+        };
+        db.connection.execute("UPDATE kb_chunks SET fts_policy=?1,vector_policy=?2", [lexical::TOKENIZER_POLICY, crate::embedding::VECTOR_POLICY]).unwrap();
+        assert_eq!((db.rebuild_pending().unwrap() - usize::from(db.lexicon_unapplied().unwrap()), db.vector_rebuild_pending().unwrap()), (0, 0));
+        assert_eq!(db.pending().unwrap() as i64, original(&db).0);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..30 {
+            for &chunk in &chunks {
+                if random.below(4) == 0 {
+                    db.connection.execute("UPDATE kb_chunks SET indexed=?2,fts_policy=?3,vector_policy=?4 WHERE id=?1", params![chunk, random.below(5) != 0,
+                        lexical::TOKENIZER_POLICY - random.below(2) as i64, crate::embedding::VECTOR_POLICY - random.below(2) as i64]).unwrap();
+                }
+            }
+            let (pending, rebuild, vector) = original(&db);
+            assert_eq!(db.pending().unwrap() as i64, pending);
+            assert_eq!(db.rebuild_pending().unwrap() as i64 - i64::from(db.lexicon_unapplied().unwrap()), rebuild);
+            assert_eq!(db.vector_rebuild_pending().unwrap() as i64, vector);
+            seen.insert((pending > 0, rebuild > 0, vector > 0));
+        }
+        assert!(seen.contains(&(true, true, true)), "{seen:?}");
     }
 
     #[test]
