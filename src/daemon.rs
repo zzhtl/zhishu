@@ -55,7 +55,8 @@ fn run_inner(paths: Paths, idle_seconds: Option<u64>, ready: Option<mpsc::SyncSe
     }
     let mut engine = Engine::open(paths.clone())?;
     let (read_sender, read_receiver) = mpsc::sync_channel::<Message>(32);
-    let reader = start_reader(paths.clone(), engine.shared(), read_receiver)?;
+    // A resident service (no idle exit) prepares its read side for the first query.
+    let reader = start_reader(paths.clone(), engine.shared(), read_receiver, idle_seconds.is_none())?;
     let options = ListenerOptions::new().name(socket_name(&paths)?).try_overwrite(true);
     #[cfg(windows)]
     let options = {
@@ -138,14 +139,25 @@ fn serve(engine: &mut Engine, receiver: &mpsc::Receiver<Message>, activity: &Act
 }
 
 /// Opens the read side on a thread of its own (its engine stays on that thread) and waits
-/// until it is ready.
-fn start_reader(paths: Paths, shared: Arc<Shared>, receiver: mpsc::Receiver<Message>) -> Result<JoinHandle<Result<()>>> {
+/// until it is open. With `warm_up` it then loads the model and the vector table before the
+/// first request (see `Engine::warm_up`); requests that arrive meanwhile wait for it.
+fn start_reader(paths: Paths, shared: Arc<Shared>, receiver: mpsc::Receiver<Message>, warm_up: bool) -> Result<JoinHandle<Result<()>>> {
     let (opened_sender, opened) = mpsc::sync_channel(1);
     let reader = std::thread::Builder::new().name("zhishu-reader".into()).spawn(move || {
         let mut engine = match Engine::open_reader(paths, shared) {
             Ok(engine) => { let _ = opened_sender.send(Ok(())); engine }
             Err(error) => { let message = error.to_string(); let _ = opened_sender.send(Err(error)); return Err(Error::Internal(message)); }
         };
+        #[cfg(feature = "server")]
+        if warm_up {
+            let start = Instant::now();
+            match engine.warm_up() {
+                Ok(()) => eprintln!("Query side warmed up in {} ms", start.elapsed().as_millis()),
+                Err(error) => eprintln!("Query side warm-up failed after {} ms: {error}", start.elapsed().as_millis()),
+            }
+        }
+        #[cfg(not(feature = "server"))]
+        let _ = warm_up;
         loop {
             match receiver.recv_timeout(Duration::from_secs(10)) {
                 Ok(Message::Request(request, reply)) => { let _ = reply.send(engine.handle(request)); }

@@ -21,6 +21,11 @@ pub struct Shared {
 /// takes about 1 GB of memory.
 const WRITER_MODEL_IDLE: Duration = Duration::from_secs(300);
 
+/// The retrieval a resident service runs once at startup (`Engine::warm_up`): Chinese and
+/// English words, so that both analysers and the model's vocabulary are exercised.
+#[cfg(feature = "server")]
+const WARM_UP_QUERY: &str = "服务启动预热 retrieval warm-up";
+
 /// Operations the read side of a daemon answers. They change no knowledge: the read side
 /// writes only the query log and the messages of a prepared question, each in a short
 /// transaction of its own.
@@ -159,6 +164,18 @@ impl Engine {
         for reason in reasons { result.degrade(reason); }
         result.elapsed_ms = start.elapsed().as_millis() as u64;
         Ok(result)
+    }
+
+    /// Loads what the first query needs, so that it is answered as fast as later ones: the
+    /// embedding model with one inference, the vector table, and the pages one retrieval
+    /// reads. Nothing is written to the query log, and the query-vector cache stays empty.
+    #[cfg(feature = "server")]
+    pub fn warm_up(&mut self) -> Result<()> {
+        let request = crate::knowledge::types::RetrieveRequest { query: WARM_UP_QUERY.into(), filter: Filter::default(), kind: None, limit: 10,
+            keyword: false, exact: false, context: 0, rerank: Some(false) };
+        let result = self.retrieve(&request);
+        self.query_vectors.clear();
+        result.map(|_| ())
     }
 
     pub fn handle(&mut self, request: Request) -> Response {

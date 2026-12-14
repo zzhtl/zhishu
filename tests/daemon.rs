@@ -15,8 +15,19 @@ fn directory() -> tempfile::TempDir {
 struct Daemon { paths: Paths, worker: Option<std::thread::JoinHandle<Result<()>>>, _dir: tempfile::TempDir }
 
 impl Daemon {
-    fn start() -> Self {
+    fn start() -> Self { Self::start_in(directory()) }
+
+    /// With the pinned model installed (real-model tests only).
+    #[cfg(unix)]
+    fn start_with_model() -> Self {
         let dir = directory();
+        let model = std::env::var_os("ZHISHU_MODEL_DIR").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/validation/model"), Into::into);
+        let paths = Paths::new(Some(dir.path().to_owned())).unwrap();
+        std::os::unix::fs::symlink(model.canonicalize().unwrap(), paths.model()).unwrap();
+        Self::start_in(dir)
+    }
+
+    fn start_in(dir: tempfile::TempDir) -> Self {
         let paths = Paths::new(Some(dir.path().to_owned())).unwrap();
         let (ready, started) = mpsc::sync_channel(1);
         let worker_paths = paths.clone();
@@ -104,4 +115,29 @@ fn a_write_is_visible_to_the_next_query() {
         daemon.data(Operation::RerankSettings { update: RerankSettingsUpdate { enabled: Some(enabled), candidates: None } });
         assert_eq!(daemon.data(Operation::Status)["rerank"]["settings"]["enabled"], enabled);
     }
+}
+
+fn logged(daemon: &Daemon) -> u64 {
+    daemon.data(Operation::QueryLog { request: serde_json::from_value(serde_json::json!({})).unwrap() })["total"].as_u64().unwrap()
+}
+
+/// The service runs one retrieval at startup to prepare its read side; it is not a query and
+/// is not logged. Without a model it degrades like any retrieval and the service still starts.
+#[test]
+fn the_startup_warm_up_is_not_logged() {
+    let daemon = Daemon::start();
+    assert_eq!(logged(&daemon), 0);
+    daemon.data(keyword("anything"));
+    assert_eq!(logged(&daemon), 1);
+}
+
+/// The first request on the read side waits for the warm-up, which has loaded the model.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires the pinned model in ZHISHU_MODEL_DIR or .local/validation/model"]
+fn the_service_loads_the_model_before_the_first_query() {
+    let daemon = Daemon::start_with_model();
+    let status = daemon.data(Operation::Status);
+    assert_eq!(status["model_loaded"], true, "{status}");
+    assert_eq!(logged(&daemon), 0);
 }
