@@ -567,12 +567,20 @@ const KB_FTS_LEXICON: &str = "kb_fts_lexicon";
 
 /// Full-text candidates of `lexical`: chunks of current source versions that match the
 /// expression and the request's filters, in BM25 order (title weight 3).
-const LEXICAL_SQL: &str = "SELECT c.id,kb_fts.title,kb_fts.body FROM kb_fts JOIN kb_chunks c ON c.id=kb_fts.rowid JOIN kb_versions v ON v.id=c.version_id
+///
+/// The full-text match drives the join: `CROSS JOIN` keeps that order. With a plain join the
+/// planner may start from the versions (by `kb_versions_state`) and their chunks (by
+/// `kb_chunks_neighbours`) and run the MATCH again, restricted to one rowid, for every chunk
+/// of the corpus. Title and text are read only for the rows within the limit; the inner
+/// query computes BM25 and the filters for every match, so the result is the same as
+/// filtering all matches and ordering them.
+const LEXICAL_SQL: &str = "SELECT r.id,f.title,f.body FROM (SELECT c.id AS id,bm25(kb_fts,3.0,1.0) AS score
+    FROM kb_fts CROSS JOIN kb_chunks c ON c.id=kb_fts.rowid CROSS JOIN kb_versions v ON v.id=c.version_id
     WHERE kb_fts MATCH ?1 AND v.state='ready' AND (?2 IS NULL OR v.project=?2) AND (?3 IS NULL OR v.kind=?3)
     AND NOT EXISTS(SELECT 1 FROM json_each(?4) t WHERE t.value NOT IN (SELECT value FROM json_each(v.tags)))
     AND ((v.kind='document' AND EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id))
       OR (v.kind='experience' AND EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)))
-    ORDER BY bm25(kb_fts,3.0,1.0),c.id LIMIT ?5";
+    ORDER BY score,c.id LIMIT ?5) r CROSS JOIN kb_fts f ON f.rowid=r.id ORDER BY r.score,r.id";
 
 /// Published chunks with their current-version status; `text` and `vector` select whether the
 /// chunk text and embedding are read.
@@ -806,4 +814,110 @@ fn read_query_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueryLogEntry> {
         filter: parse_json(&filter)?, kind: row.get(6)?, limit: unsigned(row, 7)? as usize, hit_count: unsigned(row, 8)? as usize,
         hits: parse_json(&hits)?, elapsed_ms: unsigned(row, 10)?, policy: row.get(11)?, degraded: row.get(12)?,
         degraded_reason: row.get(13)?, index_stale: row.get(14)? })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    /// The candidate query before the join order was fixed: the reference the rewritten
+    /// query must reproduce row for row.
+    const LEXICAL_SQL_V1: &str = "SELECT c.id,kb_fts.title,kb_fts.body FROM kb_fts JOIN kb_chunks c ON c.id=kb_fts.rowid JOIN kb_versions v ON v.id=c.version_id
+        WHERE kb_fts MATCH ?1 AND v.state='ready' AND (?2 IS NULL OR v.project=?2) AND (?3 IS NULL OR v.kind=?3)
+        AND NOT EXISTS(SELECT 1 FROM json_each(?4) t WHERE t.value NOT IN (SELECT value FROM json_each(v.tags)))
+        AND ((v.kind='document' AND EXISTS(SELECT 1 FROM kb_documents d WHERE d.id=v.source_id AND d.version_id=v.id))
+          OR (v.kind='experience' AND EXISTS(SELECT 1 FROM experiences e WHERE e.id=v.source_id AND e.revision=v.revision)))
+        ORDER BY bm25(kb_fts,3.0,1.0),c.id LIMIT ?5";
+
+    struct Random(u64);
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut value = self.0;
+            value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            value ^ (value >> 31)
+        }
+        fn below(&mut self, bound: usize) -> usize { (self.next() % bound as u64) as usize }
+        /// Skewed towards the first words, so some words are common and some rare.
+        fn word(&mut self) -> String {
+            let bound = self.below(40) + 1;
+            format!("w{}", self.below(bound))
+        }
+        fn text(&mut self, words: usize) -> String { (0..words).map(|_| self.word()).collect::<Vec<_>>().join(" ") }
+    }
+
+    fn directory() -> tempfile::TempDir {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-data");
+        std::fs::create_dir_all(&root).unwrap();
+        tempfile::tempdir_in(root).unwrap()
+    }
+
+    /// Documents and experiences with several versions each in every state; the source row
+    /// names the current version, which is not always the ready one. Every chunk of a version
+    /// that is not staging has a full-text row.
+    fn corpus(random: &mut Random) -> (tempfile::TempDir, KnowledgeDb, Vec<i64>) {
+        let dir = directory();
+        let paths = Paths::new(Some(dir.path().to_owned())).unwrap();
+        drop(Store::open(&paths.database()).unwrap());
+        let db = KnowledgeDb::open(&paths).unwrap();
+        let mut chunks = Vec::new();
+        for source in 0..80 {
+            let kind = if source % 2 == 0 { "document" } else { "experience" };
+            let id = format!("s{source}");
+            let project = ["alpha", "beta", ""][random.below(3)];
+            let versions = random.below(3) + 1;
+            let current = random.below(versions + 1) + 1;
+            for revision in 1..=versions {
+                let version = format!("{id}-v{revision}");
+                let state = ["ready", "ready", "ready", "obsolete", "staging", "failed"][random.below(6)];
+                let tags: Vec<&str> = ["red", "green", "blue"].into_iter().filter(|_| random.below(2) == 0).collect();
+                db.connection.execute("INSERT INTO kb_versions(id,source_id,kind,revision,title,project,tags,body,state,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,'',?8,0)",
+                    params![version, id, kind, revision as i64, random.text(3), project, serde_json::to_string(&tags).unwrap(), state]).unwrap();
+                for _ in 0..random.below(5) + 1 {
+                    db.connection.execute("INSERT INTO kb_chunks(version_id,text,location,vector,indexed) VALUES(?1,?2,'{\"start\":0,\"end\":1}',NULL,1)",
+                        params![version, random.text(8)]).unwrap();
+                    let chunk = db.connection.last_insert_rowid();
+                    chunks.push(chunk);
+                    if state != "staging" || random.below(2) == 0 {
+                        db.connection.execute("INSERT INTO kb_fts(rowid,title,body) VALUES(?1,?2,?3)", params![chunk, random.text(4), random.text(12)]).unwrap();
+                    }
+                }
+            }
+            if kind == "document" {
+                db.connection.execute("INSERT INTO kb_documents(id,version_id,created_at_ms,updated_at_ms) VALUES(?1,?2,0,0)", params![id, format!("{id}-v{current}")]).unwrap();
+            } else {
+                db.connection.execute("INSERT INTO experiences(id,title,body,project,tags,applicability,sources,score_reason,revision,created_at_ms,updated_at_ms) VALUES(?1,'','',?2,'[]','','[]','',?3,0,0)",
+                    params![id, project, current as i64]).unwrap();
+            }
+        }
+        (dir, db, chunks)
+    }
+
+    fn request(random: &mut Random) -> RetrieveRequest {
+        let tags: Vec<String> = ["red", "green", "blue"].into_iter().filter(|_| random.below(4) == 0).map(str::to_owned).collect();
+        RetrieveRequest { query: String::new(), filter: Filter { project: [None, None, Some("alpha".to_owned()), Some(String::new())][random.below(4)].clone(), tags },
+            kind: [None, None, Some("document".to_owned()), Some("experience".to_owned())][random.below(4)].clone(),
+            limit: 10, keyword: false, exact: false, context: 0, rerank: None }
+    }
+
+    #[test]
+    fn lexical_candidates_match_the_original_query_row_for_row() {
+        let mut random = Random(11);
+        let (_dir, db, _) = corpus(&mut random);
+        let mut compared = 0;
+        for round in 0..400 {
+            let request = request(&mut random);
+            let words: Vec<String> = (0..random.below(6) + 1).map(|_| format!("\"{}\"", random.word())).collect();
+            let expression = words.join(if round % 5 == 0 { " AND " } else { " OR " });
+            let limit = [1, 3, 10, 100][random.below(4)];
+            let expected: Vec<(i64, String, String)> = db.connection.prepare(LEXICAL_SQL_V1).unwrap()
+                .query_map(params![expression, request.filter.project, request.kind, serde_json::to_string(&request.filter.tags).unwrap(), limit as i64],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap().collect::<std::result::Result<_, _>>().unwrap();
+            assert_eq!(db.lexical_rows(&expression, &request, limit).unwrap(), expected, "{expression} {:?} {:?} {limit}", request.filter, request.kind);
+            compared += expected.len();
+        }
+        assert!(compared > 2000, "the corpus produced too few candidates: {compared}");
+    }
 }
