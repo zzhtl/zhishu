@@ -79,6 +79,21 @@ impl KnowledgeDb {
         Ok(Self { connection, lexicon: RefCell::new(Rc::new(lexicon)), frequencies: Default::default() })
     }
 
+    /// A connection for the read side of a daemon whose writer has already opened (and
+    /// migrated) the database: no schema changes and no recovery of interrupted work, which
+    /// belongs to the writer. It still writes the query log and the messages of a prepared
+    /// question.
+    pub fn open_reader(paths: &Paths) -> Result<Self> {
+        let connection = Connection::open(paths.database())?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA cache_size=-16384;")?;
+        let log = paths.root.join("query-log.sqlite3");
+        connection.execute("ATTACH DATABASE ?1 AS query_log", [log.to_str().ok_or_else(|| Error::Invalid("Data directory path must be UTF-8".into()))?])?;
+        connection.execute_batch("PRAGMA query_log.synchronous=NORMAL;")?;
+        let lexicon = Lexicon::load(&connection)?;
+        Ok(Self { connection, lexicon: RefCell::new(Rc::new(lexicon)), frequencies: Default::default() })
+    }
+
     /// The database's current lexicon; reloaded when a writer added terms.
     pub fn lexicon(&self) -> Result<Rc<Lexicon>> {
         let generation = lexical::generation(&self.connection)?;

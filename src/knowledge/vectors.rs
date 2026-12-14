@@ -139,19 +139,38 @@ fn index_error(error: impl std::fmt::Display) -> Error { Error::Unavailable(form
 
 impl Vectors {
     pub fn open(directory: &Path) -> Result<Self> {
+        Self::open_with(directory, true)?.ok_or_else(|| Error::Internal("Vector table was not created".into()))
+    }
+
+    /// Opens the table for queries only, on a runtime of its own so that maintenance on the
+    /// writer's runtime never delays it; None while the table does not exist. The handle keeps
+    /// the version it opened until `refresh`.
+    pub fn open_existing(directory: &Path) -> Result<Option<Self>> {
+        if !directory.exists() { return Ok(None); }
+        Self::open_with(directory, false)
+    }
+
+    fn open_with(directory: &Path, create: bool) -> Result<Option<Self>> {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(2).enable_all().build()?;
-        let (table, created) = runtime.block_on(async {
+        let opened = runtime.block_on(async {
             let session = Arc::new(lance::session::Session::new(64 * 1024 * 1024, 32 * 1024 * 1024, Default::default()));
             let db = lancedb::connect(directory.to_string_lossy().as_ref()).session(session).execute().await?;
             match db.open_table("chunks").execute().await {
-                Ok(table) => Ok((table, false)),
-                Err(lancedb::Error::TableNotFound { .. }) => db.create_empty_table("chunks", schema()).execute().await.map(|table| (table, true)),
+                Ok(table) => Ok(Some((table, false))),
+                Err(lancedb::Error::TableNotFound { .. }) if create => db.create_empty_table("chunks", schema()).execute().await.map(|table| Some((table, true))),
+                Err(lancedb::Error::TableNotFound { .. }) => Ok(None),
                 Err(error) => Err(error),
             }
         }).map_err(index_error)?;
+        let Some((table, created)) = opened else { return Ok(None); };
         let indexed_columns = runtime.block_on(table.list_indices()).map_err(index_error)?.into_iter().flat_map(|index| index.columns).collect();
-        Ok(Self { runtime, table, maintenance: None, pruning: None, prune_due_ms: None, created, indexed_columns, nprobes: LEGACY_NPROBES, exact: true,
-            min_index_rows: MIN_INDEX_ROWS, retention_ms: VERSION_RETENTION_MS })
+        Ok(Some(Self { runtime, table, maintenance: None, pruning: None, prune_due_ms: None, created, indexed_columns, nprobes: LEGACY_NPROBES, exact: true,
+            min_index_rows: MIN_INDEX_ROWS, retention_ms: VERSION_RETENTION_MS }))
+    }
+
+    /// Moves a query handle to the latest committed version of the table.
+    pub fn refresh(&mut self) -> Result<()> {
+        self.runtime.block_on(self.table.checkout_latest()).map_err(index_error)
     }
 
     pub fn upsert(&mut self, rows: &[VectorRow]) -> Result<()> {

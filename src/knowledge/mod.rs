@@ -4,7 +4,7 @@ pub mod ingest;
 pub mod types;
 mod vectors;
 
-use std::{collections::{HashMap, HashSet}, sync::mpsc, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard, atomic::{AtomicU64, Ordering}, mpsc}, time::{Duration, Instant}};
 use rusqlite::{OptionalExtension, params};
 use crate::{embedding::Embedder, error::{Error, Result}, model::{Experience, now_ms}, paths::Paths, store::Store};
 use db::KnowledgeDb;
@@ -39,6 +39,42 @@ pub struct Knowledge {
     /// once after opening, then when the versions left by the last run have aged.
     prune_at_ms: Option<i64>,
     version_retention_ms: i64,
+    visibility: Arc<Visibility>,
+    /// Read side only: the writer generation its vector-table handle has caught up with.
+    /// None on the writer.
+    read_generation: Option<u64>,
+    /// Read side only: why the vector table could not be opened or refreshed. With neither a
+    /// handle nor an error the table does not exist yet and vector search finds nothing, as
+    /// on the writer, which would create it empty.
+    vector_error: Option<String>,
+}
+
+/// What the read side of a daemon shares with its writer.
+///
+/// A request on the read side reads SQLite in one read transaction and the vector table at
+/// the version that was latest when that transaction began; both are committed states. The
+/// writer counts its vector-table changes in `generation`, and the read side moves its own
+/// table handle to the latest version when the count has changed since its last request.
+/// The writer commits new vectors (and counts them) before the SQLite rows that make their
+/// chunks visible, so a snapshot never shows a chunk whose vector is missing. Changes to the
+/// vectors of chunks that a snapshot may still see (re-embedding, and deleting the vectors of
+/// removed chunks) happen under `gate`, which the read side holds only while it starts a
+/// snapshot: its SQLite snapshot and vector version then both fall before or both after
+/// such a change.
+#[derive(Default)]
+pub struct Visibility {
+    gate: RwLock<()>,
+    generation: AtomicU64,
+    status: Mutex<BackgroundStatus>,
+}
+
+/// In-memory state of the writer's background work that `index_status` reports.
+#[derive(Clone, Default)]
+struct BackgroundStatus { error: Option<String>, vector_waiting: bool }
+
+impl Visibility {
+    fn advance(&self) { self.generation.fetch_add(1, Ordering::SeqCst); }
+    fn exclusive(&self) -> RwLockWriteGuard<'_, ()> { self.gate.write().unwrap_or_else(PoisonError::into_inner) }
 }
 
 /// Admission rules of `retrieve`. Every value is reproduced from the calibration split of
@@ -123,16 +159,87 @@ impl Knowledge {
         if !recorded && paths.root.join("vectors").exists() {
             db.connection.execute("INSERT INTO metadata(key,value) VALUES('knowledge_index_maintenance','queued') ON CONFLICT(key) DO UPDATE SET value='queued' WHERE value NOT IN ('running','failed')", [])?;
         }
-        Ok(Self { db, paths: paths.clone(), vectors: None,
-            parser: None, next_background: Instant::now(), index_dirty, maintenance_dirty: 0, last_maintenance_ms, background_active: true, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default(), gate: GATE, vector_waiting: false,
-            min_index_rows: MIN_INDEX_ROWS, recall_waiting: false,
-            prune_at_ms: paths.root.join("vectors").exists().then(now_ms), version_retention_ms: vectors::VERSION_RETENTION_MS })
+        Ok(Self { index_dirty, last_maintenance_ms, background_active: true,
+            prune_at_ms: paths.root.join("vectors").exists().then(now_ms), ..Self::assemble(db, paths, Arc::default(), None) })
+    }
+
+    /// The read side of a daemon whose writer has opened the same data directory and shares
+    /// `visibility`. It answers queries only; see `Visibility` for what a request reads.
+    pub fn open_reader(paths: &Paths, visibility: Arc<Visibility>) -> Result<Self> {
+        Ok(Self::assemble(KnowledgeDb::open_reader(paths)?, paths, visibility, Some(u64::MAX)))
+    }
+
+    fn assemble(db: KnowledgeDb, paths: &Paths, visibility: Arc<Visibility>, read_generation: Option<u64>) -> Self {
+        Self { db, paths: paths.clone(), vectors: None, parser: None, next_background: Instant::now(), index_dirty: 0, maintenance_dirty: 0, last_maintenance_ms: now_ms(),
+            background_active: false, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default(), gate: GATE, vector_waiting: false,
+            min_index_rows: MIN_INDEX_ROWS, recall_waiting: false, prune_at_ms: None, version_retention_ms: vectors::VERSION_RETENTION_MS,
+            visibility, read_generation, vector_error: None }
+    }
+
+    /// What a read side opened with `open_reader` shares with this writer.
+    pub fn visibility(&self) -> Arc<Visibility> { self.visibility.clone() }
+
+    /// Read side: starts the snapshot of one request, a SQLite read transaction and the
+    /// vector-table version that was latest when it began (see `Visibility`); a no-op on the
+    /// writer. Every `begin_read` must be followed by `end_read`.
+    pub fn begin_read(&mut self) -> Result<()> {
+        let Some(seen) = self.read_generation else { return Ok(()); };
+        let visibility = self.visibility.clone();
+        let _gate = visibility.gate.read().unwrap_or_else(PoisonError::into_inner);
+        self.db.connection.execute_batch("BEGIN")?;
+        // The first read fixes the SQLite snapshot; the vector version is taken after it.
+        let state = match self.index_state() {
+            Ok(state) => state,
+            Err(error) => { let _ = self.db.connection.execute_batch("ROLLBACK"); return Err(error); }
+        };
+        let generation = visibility.generation.load(Ordering::SeqCst);
+        if generation != seen {
+            let refreshed = match self.vectors.as_mut() {
+                Some(vectors) => vectors.refresh(),
+                None => Vectors::open_existing(&self.paths.root.join("vectors")).map(|opened| self.vectors = opened),
+            };
+            match refreshed {
+                Ok(()) => { self.vector_error = None; self.read_generation = Some(generation); }
+                // Retried at the next request; until then vector search reports itself unavailable.
+                Err(error) => { self.vectors = None; self.vector_error = Some(error.to_string()); }
+            }
+        }
+        if let Some(vectors) = self.vectors.as_mut() { vectors.follow(&state); }
+        Ok(())
+    }
+
+    /// Read side: ends the snapshot `begin_read` started.
+    pub fn end_read(&mut self) {
+        if self.read_generation.is_some() && !self.db.connection.is_autocommit() { let _ = self.db.connection.execute_batch("COMMIT"); }
+    }
+
+    /// The `limit` nearest passages; none while a read side has no vector table to read.
+    fn vector_search(&mut self, vector: &[f32], request: &RetrieveRequest, limit: usize) -> Result<Vec<(i64, f64)>> {
+        if self.vector_table_missing() { return Ok(Vec::new()); }
+        self.vectors()?.search(vector, request, limit)
+    }
+
+    fn vector_similarities(&mut self, vector: &[f32], request: &RetrieveRequest, ids: &[i64]) -> Result<Vec<(i64, f64)>> {
+        if self.vector_table_missing() { return Ok(Vec::new()); }
+        self.vectors()?.similarities(vector, request, ids)
+    }
+
+    fn vector_table_missing(&self) -> bool { self.read_generation.is_some() && self.vectors.is_none() && self.vector_error.is_none() }
+
+    /// Publishes the writer's background state for `index_status` on the read side.
+    fn publish_status(&self) {
+        *self.visibility.status.lock().unwrap_or_else(PoisonError::into_inner) = BackgroundStatus { error: self.background_error.clone(), vector_waiting: self.vector_waiting };
     }
 
     fn vectors(&mut self) -> Result<&mut Vectors> {
+        if self.read_generation.is_some() {
+            let error = self.vector_error.clone().unwrap_or_else(|| "Vector index is not open".into());
+            return self.vectors.as_mut().ok_or(Error::Unavailable(error));
+        }
         if self.vectors.is_none() {
             let mut vectors = Vectors::open(&self.paths.root.join("vectors"))?;
             if vectors.created {
+                self.visibility.advance();
                 self.db.connection.execute("UPDATE kb_chunks SET indexed=0 WHERE version_id IN (SELECT id FROM kb_versions WHERE state='ready')", [])?;
                 self.save_index_state(&IndexState::default())?;
             }
@@ -182,9 +289,9 @@ impl Knowledge {
     pub fn candidate_signals(&mut self, request: &RetrieveRequest, vector: &[f32], limit: usize) -> Result<Vec<CandidateSignal>> {
         request.validate()?;
         let lexical = self.db.lexical(request, 100)?;
-        let mut similarities: HashMap<i64, f64> = self.vectors()?.search(vector, request, limit)?.into_iter().collect();
+        let mut similarities: HashMap<i64, f64> = self.vector_search(vector, request, limit)?.into_iter().collect();
         let missing: Vec<i64> = lexical.iter().map(|candidate| candidate.id).filter(|id| !similarities.contains_key(id)).collect();
-        similarities.extend(self.vectors()?.similarities(vector, request, &missing)?);
+        similarities.extend(self.vector_similarities(vector, request, &missing)?);
         let mut ids: Vec<i64> = similarities.keys().copied().collect();
         ids.extend(lexical.iter().map(|candidate| candidate.id));
         ids.sort_unstable(); ids.dedup();
@@ -338,7 +445,7 @@ impl Knowledge {
         let mut limit = 100;
         loop {
             self.last_retrieve.vector_rounds += 1;
-            let found = self.vectors()?.search(vector, request, limit)?;
+            let found = self.vector_search(vector, request, limit)?;
             // The passage text decides its script, and with it the threshold.
             self.load(loaded, found.iter().map(|(id, _)| *id).chain(full_text.iter().copied()))?;
             let candidates = &loaded.chunks;
@@ -363,7 +470,7 @@ impl Knowledge {
                 // vector rank, exactly as a wider window would assign it.
                 let seen: HashSet<i64> = found.iter().map(|(id, _)| *id).collect();
                 let missing: Vec<i64> = lexical.iter().copied().filter(|id| !seen.contains(id)).collect();
-                let mut rest = self.vectors()?.similarities(vector, request, &missing)?;
+                let mut rest = self.vector_similarities(vector, request, &missing)?;
                 rest.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 semantic.extend(rest.into_iter().take(100 - semantic.len()).map(|(id, similarity)| (id, similarity, false)));
                 return Ok(semantic);
@@ -441,6 +548,8 @@ impl Knowledge {
             rows.push(VectorRow { id: chunk.id, source_id: chunk.source_id.clone(), kind: chunk.kind.clone(), project: chunk.project.clone(), tags: chunk.tags.clone(), vector });
         }
         self.vectors()?.upsert(&rows)?;
+        // Counted before the commit below makes the chunks visible to a read side.
+        self.visibility.advance();
         let lexicon = self.db.lexicon()?;
         let transaction = self.db.connection.transaction()?;
         for chunk in chunks {
@@ -461,6 +570,9 @@ impl Knowledge {
     }
 
     pub fn background_due(&self) -> bool { Instant::now() >= self.next_background }
+
+    /// When the next background step is due.
+    pub fn next_background(&self) -> Instant { self.next_background }
 
     pub fn background_active(&self) -> bool { self.background_active || self.maintenance_due() || self.parser.is_some() }
 
@@ -485,6 +597,7 @@ impl Knowledge {
             }
             Err(error) => { self.background_active = true; self.background_error = Some(error.to_string()); self.next_background = Instant::now() + Duration::from_secs(10); }
         }
+        self.publish_status();
     }
 
     fn tick_inner(&mut self, store: &Store, model: Option<&mut Embedder>) -> Result<()> {
@@ -501,6 +614,9 @@ impl Knowledge {
                 Ok(Some(None)) => return Ok(()),
                 Ok(Some(Some(state))) => {
                     self.prune_at_ms = vectors.prune_due_ms;
+                    // Compaction and index changes are committed; the read side follows them
+                    // (and the index state saved below) from its next request.
+                    self.visibility.advance();
                     self.save_index_state(&state)?;
                     self.index_dirty = self.index_dirty.saturating_sub(self.maintenance_dirty);
                     self.db.connection.execute("UPDATE metadata SET value=?1 WHERE key='knowledge_index_dirty'", [self.index_dirty.to_string()])?;
@@ -512,6 +628,8 @@ impl Knowledge {
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    // A failed run may have committed part of its work.
+                    self.visibility.advance();
                     // Retry with exponential backoff instead of staying failed (and busy) forever.
                     let failures = self.metadata_integer("knowledge_index_failures")?.unwrap_or(0).saturating_add(1).max(1);
                     let delay = MAINTENANCE_RETRY_MS.saturating_mul(1_i64 << (failures - 1).min(20)).min(MAINTENANCE_RETRY_MAX_MS);
@@ -629,7 +747,10 @@ impl Knowledge {
             rows.push(VectorRow { id: chunk.id, source_id: chunk.source_id.clone(), kind: chunk.kind.clone(), project: chunk.project.clone(), tags: chunk.tags.clone(), vector: vector.clone() });
             chunk.vector = Some(vector);
         }
-        if !rows.is_empty() { self.vectors()?.upsert(&rows)?; }
+        // The chunks are visible: a read side starts no snapshot between the two commits.
+        let visibility = self.visibility.clone();
+        let _gate = visibility.exclusive();
+        if !rows.is_empty() { self.vectors()?.upsert(&rows)?; visibility.advance(); }
         let transaction = self.db.connection.transaction()?;
         for chunk in &chunks {
             let vector = chunk.vector.as_ref().ok_or_else(|| Error::Internal("Chunk embedding is missing".into()))?;
@@ -676,7 +797,11 @@ impl Knowledge {
                 statement.query_map([], |row| row.get(0))?.collect::<std::result::Result<_, _>>()?
             };
             if !failed.is_empty() {
+                // A snapshot taken before the job failed still shows these chunks.
+                let visibility = self.visibility.clone();
+                let _gate = visibility.exclusive();
                 self.vectors()?.delete(&failed)?;
+                visibility.advance();
                 let transaction = self.db.connection.transaction()?;
                 for id in &failed {
                     transaction.execute("DELETE FROM kb_fts WHERE rowid=?1", [id])?;
@@ -706,7 +831,11 @@ impl Knowledge {
             }
             return Ok(());
         }
+        // A snapshot taken before these versions became obsolete still shows their chunks.
+        let visibility = self.visibility.clone();
+        let _gate = visibility.exclusive();
         self.vectors()?.delete(&ids)?;
+        visibility.advance();
         let transaction = self.db.connection.transaction()?;
         let removed = ids.len();
         for id in ids {
@@ -742,11 +871,17 @@ impl Knowledge {
         let failed = maintenance.as_deref() == Some("failed");
         let retry_at = if failed { self.metadata_integer("knowledge_index_retry_at")? } else { None };
         let failures = self.metadata_integer("knowledge_index_failures")?.unwrap_or(0);
+        // The read side takes the writer's in-memory state from what it published; the dirty
+        // count is written to the metadata with every change.
+        let (background_error, vector_waiting, index_dirty) = if self.read_generation.is_some() {
+            let status = self.visibility.status.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            (status.error, status.vector_waiting, self.metadata_integer("knowledge_index_dirty")?.unwrap_or(0).max(0) as usize)
+        } else { (self.background_error.clone(), self.vector_waiting, self.index_dirty) };
         Ok(serde_json::json!({"documents":count("SELECT documents FROM kb_stats WHERE id=1")?,
             "indexed_chunks":count("SELECT chunks FROM kb_stats WHERE id=1")?,
             "pending":self.db.pending()?,"index_rebuild_pending":self.db.rebuild_pending()?,
-            "vector_rebuild_pending":self.db.vector_rebuild_pending()?,"vector_rebuild_waiting_for_model":self.vector_waiting,"failed_jobs":count("SELECT count(*) FROM kb_jobs WHERE state='failed'")?,
-            "background_error":self.background_error.as_ref().or(maintenance_error.as_ref()),"index_dirty_chunks":self.index_dirty,"index_maintenance":maintenance.unwrap_or_else(|| "idle".into()),"retrieval_policy":"chunk-rrf-v2",
+            "vector_rebuild_pending":self.db.vector_rebuild_pending()?,"vector_rebuild_waiting_for_model":vector_waiting,"failed_jobs":count("SELECT count(*) FROM kb_jobs WHERE state='failed'")?,
+            "background_error":background_error.as_ref().or(maintenance_error.as_ref()),"index_dirty_chunks":index_dirty,"index_maintenance":maintenance.unwrap_or_else(|| "idle".into()),"retrieval_policy":"chunk-rrf-v2",
             "index_maintenance_error":maintenance_error,"index_maintenance_failures":failures,"index_maintenance_retry_at_ms":retry_at,
             "vector_index":self.vector_index_status()?}))
     }

@@ -1,11 +1,53 @@
+use std::{sync::Arc, time::{Duration, Instant}};
+#[cfg(feature = "server")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Value, json};
 use crate::{embedding::{self, Embedder}, error::{Error, Result}, model::*, paths::Paths,
     protocol::{Operation, PROTOCOL_VERSION, Request, Response}, store::Store};
 
+/// What the read side of a daemon shares with its writer (see `Engine::open_reader`).
+#[derive(Default)]
+pub struct Shared {
+    #[cfg(feature = "server")]
+    visibility: Arc<crate::knowledge::Visibility>,
+    /// Counts installations of the reranking model; the read side then forgets its reranker,
+    /// which may remember a failed load.
+    #[cfg(feature = "server")]
+    rerank_installs: AtomicU64,
+}
+
+/// The writer's embedding model serves writes and background work only (the read side has
+/// its own for queries); it is released after this long without such work. One loaded model
+/// takes about 1 GB of memory.
+const WRITER_MODEL_IDLE: Duration = Duration::from_secs(300);
+
+/// Operations the read side of a daemon answers. They change no knowledge: the read side
+/// writes only the query log and the messages of a prepared question, each in a short
+/// transaction of its own.
+pub fn read_side(operation: &Operation) -> bool {
+    match operation {
+        Operation::Get { .. } | Operation::List { .. } | Operation::Search { .. } | Operation::Status => true,
+        #[cfg(feature = "server")]
+        Operation::Retrieve { .. } | Operation::Documents { .. } | Operation::ExperienceSummaries { .. } | Operation::Document { .. }
+            | Operation::Context { .. } | Operation::Original { .. } | Operation::Conversations | Operation::Conversation { .. }
+            | Operation::PrepareAsk { .. } | Operation::Settings | Operation::IndexStatus | Operation::QueryLog { .. } => true,
+        #[cfg(feature = "server")]
+        Operation::Jobs { retry, .. } => !retry,
+        _ => false,
+    }
+}
+
 pub struct Engine {
     pub store: Store,
     paths: Paths,
+    shared: Arc<Shared>,
+    /// The read side of a daemon: answers `read_side` operations only.
+    reader: bool,
+    #[cfg(feature = "server")]
+    rerank_installs: u64,
     embedder: Option<Embedder>,
+    /// When the embedding model was last used or needed.
+    model_used: Instant,
     /// Recent query vectors; the flag marks vectors of queries cut to the model window.
     query_vectors: std::collections::VecDeque<(String,Vec<f32>,bool)>,
     #[cfg(feature = "server")]
@@ -22,10 +64,33 @@ impl Engine {
         let knowledge = crate::knowledge::Knowledge::open(&paths)?;
         #[cfg(feature = "server")]
         let reranker = crate::rerank::Reranker::new(crate::rerank::model_dir(&paths));
-        Ok(Self { store, paths, embedder: None, query_vectors: Default::default(),
+        #[cfg(feature = "server")]
+        let shared = Arc::new(Shared { visibility: knowledge.visibility(), rerank_installs: AtomicU64::new(0) });
+        #[cfg(not(feature = "server"))]
+        let shared = Arc::new(Shared::default());
+        Ok(Self { store, paths, shared, reader: false, #[cfg(feature = "server")] rerank_installs: 0, embedder: None, model_used: Instant::now(), query_vectors: Default::default(),
             #[cfg(feature = "server")] knowledge, #[cfg(feature = "server")] reranker })
     }
 
+    /// The read side of a daemon, on its own SQLite connections, vector-table handle,
+    /// embedding model and reranker, so that queries never wait for writes or background
+    /// work. Open it after the writer, which migrates the database. Each request reads one
+    /// committed state (see `knowledge::Visibility`), and a write is visible to every request
+    /// that starts after the writer answered it.
+    pub fn open_reader(paths: Paths, shared: Arc<Shared>) -> Result<Self> {
+        let store = Store::open_reader(&paths.database())?;
+        #[cfg(feature = "server")]
+        let knowledge = crate::knowledge::Knowledge::open_reader(&paths, shared.visibility.clone())?;
+        #[cfg(feature = "server")]
+        let reranker = crate::rerank::Reranker::new(crate::rerank::model_dir(&paths));
+        #[cfg(feature = "server")]
+        let rerank_installs = shared.rerank_installs.load(Ordering::SeqCst);
+        Ok(Self { store, paths, shared, reader: true, #[cfg(feature = "server")] rerank_installs, embedder: None, model_used: Instant::now(), query_vectors: Default::default(),
+            #[cfg(feature = "server")] knowledge, #[cfg(feature = "server")] reranker })
+    }
+
+    /// What `open_reader` needs from this writer.
+    pub fn shared(&self) -> Arc<Shared> { self.shared.clone() }
     /// Replaces the reranking model, e.g. with another pinned model or a test double.
     #[cfg(feature = "server")]
     pub fn set_reranker(&mut self, reranker: crate::rerank::Reranker) { self.reranker = reranker; }
@@ -35,6 +100,7 @@ impl Engine {
 
     fn model(&mut self) -> Result<&mut Embedder> {
         self.store.check_model(embedding::FINGERPRINT)?;
+        self.model_used = Instant::now();
         if self.embedder.is_none() { self.embedder = Some(Embedder::load(&self.paths.model())?); }
         self.embedder.as_mut().ok_or_else(|| Error::Internal("Model initialization failed".into()))
     }
@@ -83,7 +149,11 @@ impl Engine {
         // Reranks when requested and available; never fails because of the reranker. A query
         // cut to the model window keeps full-text admission without the coverage requirement.
         let truncated = reasons.iter().any(|reason| reason.starts_with("query_truncated"));
-        let mut result = crate::rerank::retrieve_with(&mut self.knowledge, &mut self.reranker, request, vector.as_deref(), truncated)?;
+        // The query is embedded before the snapshot starts, which keeps it short.
+        self.knowledge.begin_read()?;
+        let result = crate::rerank::retrieve_with(&mut self.knowledge, &mut self.reranker, request, vector.as_deref(), truncated);
+        self.knowledge.end_read();
+        let mut result = result?;
         if let Some(reason) = result.degraded_reason.take() { reasons.push(reason); }
         result.degraded = false;
         for reason in reasons { result.degrade(reason); }
@@ -94,8 +164,29 @@ impl Engine {
     pub fn handle(&mut self, request: Request) -> Response {
         let result = if request.protocol_version != PROTOCOL_VERSION {
             Err(Error::Invalid(format!("Unsupported protocol version {}; expected {PROTOCOL_VERSION}", request.protocol_version)))
-        } else { self.execute(request.operation) };
+        } else if self.reader { self.read(request.operation) } else { self.execute(request.operation) };
         Response::from_result(request.request_id,result)
+    }
+
+    fn read(&mut self, operation: Operation) -> Result<Value> {
+        if !read_side(&operation) { return Err(Error::Internal("The read side received an operation that writes".into())); }
+        #[cfg(feature = "server")]
+        {
+            let installs = self.shared.rerank_installs.load(Ordering::SeqCst);
+            if installs != self.rerank_installs {
+                self.reranker = crate::rerank::Reranker::new(crate::rerank::model_dir(&self.paths));
+                self.rerank_installs = installs;
+            }
+            // Retrieval, search and ask preparation keep their snapshot around their reads only:
+            // the query log and the prepared messages are written after it.
+            if !matches!(operation, Operation::Retrieve { .. } | Operation::Search { .. } | Operation::PrepareAsk { .. }) {
+                self.knowledge.begin_read()?;
+                let result = self.execute(operation);
+                self.knowledge.end_read();
+                return result;
+            }
+        }
+        self.execute(operation)
     }
 
     fn execute(&mut self, operation: Operation) -> Result<Value> {
@@ -114,6 +205,7 @@ impl Engine {
                         crate::rerank::install(&directory, spec, offline_rerank_model.as_deref())?;
                         // Forget an earlier load failure; the verified model loads on first use.
                         self.reranker = crate::rerank::Reranker::new(directory);
+                        self.shared.rerank_installs.fetch_add(1, Ordering::SeqCst);
                         value["rerank_model"] = json!({"installed":true,"model":spec.repository,"revision":spec.revision,"license":spec.license});
                     }
                     #[cfg(not(feature = "server"))]
@@ -249,15 +341,47 @@ impl Engine {
 
     #[cfg(feature = "server")]
     pub fn background(&mut self) {
-        self.reranker.release_if_idle(crate::rerank::RELEASE_IDLE);
+        if self.reranker.release_if_idle(crate::rerank::RELEASE_IDLE) { trim_heap(); }
         if !self.knowledge.background_due() { return; }
-        if self.knowledge.needs_model().unwrap_or(false) && self.embedder.is_none()
+        let needs_model = self.knowledge.needs_model().unwrap_or(false);
+        if needs_model && self.embedder.is_none()
             && let Err(error) = self.model() { self.knowledge.background_error = Some(error.to_string()); }
+        if needs_model { self.model_used = Instant::now(); }
         self.knowledge.tick(&self.store, self.embedder.as_mut());
     }
 
     #[cfg(feature = "server")]
     pub fn has_pending_work(&self) -> bool { self.knowledge.background_active() }
+
+    /// When the writer's next background step is due; None without background work.
+    pub fn next_background(&self) -> Option<std::time::Instant> {
+        #[cfg(feature = "server")]
+        return Some(self.knowledge.next_background());
+        #[cfg(not(feature = "server"))]
+        None
+    }
+
+    /// Releases models that sat idle: the reranker, and on the writer its embedding model
+    /// after `WRITER_MODEL_IDLE`; the read side keeps its embedding model for queries.
+    pub fn release_idle(&mut self) {
+        #[cfg(feature = "server")]
+        let mut released = self.reranker.release_if_idle(crate::rerank::RELEASE_IDLE);
+        #[cfg(not(feature = "server"))]
+        let mut released = false;
+        if !self.reader && self.embedder.is_some() && self.model_used.elapsed() >= WRITER_MODEL_IDLE { self.embedder = None; released = true; }
+        if released { trim_heap(); }
+    }
+}
+
+/// Hands the memory of a released model back to the system. glibc keeps freed blocks in its
+/// per-thread arenas, where most of a model's memory would otherwise stay resident.
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" { fn malloc_trim(pad: usize) -> std::ffi::c_int; }
+        // SAFETY: malloc_trim takes no pointers and may be called from any thread at any time.
+        unsafe { malloc_trim(0); }
+    }
 }
 
 /// The query log is diagnostic: a failed write never turns a successful search into an error.

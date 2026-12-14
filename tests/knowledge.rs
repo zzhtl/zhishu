@@ -507,6 +507,61 @@ fn vector_versions_left_by_maintenance_are_deleted_once_they_have_aged() {
     assert_eq!(sources(&fixture.retrieve("retention target", 5))[0], target);
 }
 
+/// Retrieves on the read side of a daemon and on the writer; both answers, without timing.
+fn read_and_write(fixture: &mut Fixture, reader: &mut Knowledge, query: &str) -> (Value, Value) {
+    reader.begin_read().unwrap();
+    let read = reader.retrieve(&request(query, 10), Some(&vector(1.0)));
+    reader.end_read();
+    let mut read = serde_json::to_value(read.unwrap()).unwrap();
+    let mut written = fixture.retrieve(query, 10);
+    read["elapsed_ms"] = Value::Null;
+    written["elapsed_ms"] = Value::Null;
+    (read, written)
+}
+
+/// The read side (`Knowledge::open_reader`) answers from its own SQLite connection and
+/// vector-table handle. Each request sees every write committed before it began, vectors
+/// included, and returns exactly what the writer returns.
+#[test]
+fn a_reader_returns_what_the_writer_returns_after_every_kind_of_write() {
+    let mut fixture = Fixture::new();
+    fixture.knowledge.set_version_retention_ms(1_000);
+    let mut reader = Knowledge::open_reader(&fixture.paths, fixture.knowledge.visibility()).unwrap();
+    let check = |fixture: &mut Fixture, reader: &mut Knowledge, step: &str| -> Vec<Vec<String>> {
+        ["wombat burrows", "anything relevant"].into_iter().map(|query| {
+            let (read, written) = read_and_write(fixture, reader, query);
+            assert_eq!(read, written, "{step}: {query}");
+            assert_eq!(read["degraded"], false, "{step}: {query}");
+            sources(&read)
+        }).collect()
+    };
+    // No vector table yet: the reader finds nothing, as the writer, which creates it empty.
+    assert_eq!(check(&mut fixture, &mut reader, "empty"), vec![Vec::<String>::new(), Vec::new()]);
+    let first = fixture.experience("wombat burrows", &[("wombat burrows are deep", 0.9), ("their tunnels connect chambers", 0.7)]);
+    assert!(check(&mut fixture, &mut reader, "added")[0].contains(&first));
+    let second = fixture.experience("unrelated title", &[("completely different words", 0.95)]);
+    assert!(check(&mut fixture, &mut reader, "semantic")[1].contains(&second));
+    let input = ExperienceInput { title: "wombat burrows".into(), body: "wombat burrows have one entrance".into(), ..Default::default() };
+    let chunks = vec![EmbeddedChunk { start: 0, end: input.body.len(), vector: vector(0.88) }];
+    fixture.store.put(&first, &input, Some(1), &chunks, embedding::FINGERPRINT).unwrap();
+    fixture.knowledge.refresh_experience(&first, &fixture.store).unwrap();
+    check(&mut fixture, &mut reader, "updated");
+    fixture.store.delete(&second, 1).unwrap();
+    fixture.knowledge.refresh_experience(&second, &fixture.store).unwrap();
+    assert!(!check(&mut fixture, &mut reader, "deleted")[1].contains(&second));
+    // Cleanup deletes the vectors of the removed versions, maintenance compacts the table, and
+    // pruning deletes the versions the reader read before.
+    fixture.tick_until(|f| f.sql::<i64>("SELECT count(*) FROM kb_chunks c JOIN kb_versions v ON v.id=c.version_id WHERE v.state='obsolete'") == 0
+        && f.sql::<i64>("SELECT count(*) FROM metadata WHERE key='knowledge_index_maintained_at'") == 1
+        && f.knowledge.statistics().unwrap()["index_maintenance"] == "idle");
+    check(&mut fixture, &mut reader, "maintained");
+    let manifests = |fixture: &Fixture| std::fs::read_dir(fixture.paths.root.join("vectors/chunks.lance/_versions")).unwrap()
+        .filter(|entry| entry.as_ref().unwrap().path().extension().is_some_and(|extension| extension == "manifest")).count();
+    fixture.tick_until(|f| manifests(f) == 1);
+    assert!(check(&mut fixture, &mut reader, "pruned")[0].contains(&first));
+    assert_eq!(reader.statistics().unwrap(), fixture.knowledge.statistics().unwrap());
+}
+
 fn model_directory() -> std::path::PathBuf {
     std::env::var_os("ZHISHU_MODEL_DIR").map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/validation/model"), Into::into)
 }

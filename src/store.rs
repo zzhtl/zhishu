@@ -94,6 +94,21 @@ impl Store {
         Ok(Self { connection, search_index: RefCell::new(None), lexicon: RefCell::new(Rc::new(lexicon)) })
     }
 
+    /// A connection for the read side of a daemon whose writer has already opened (and
+    /// migrated) the database; it never changes the schema.
+    pub fn open_reader(path: &Path) -> Result<Self> {
+        register_vectors()?;
+        let connection = Connection::open(path)?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456;")?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if !(2..=3).contains(&version) {
+            return Err(Error::Invalid(format!("Database schema {version} is not one this application writes; open it with the writer first")));
+        }
+        let lexicon = Lexicon::load(&connection)?;
+        Ok(Self { connection, search_index: RefCell::new(None), lexicon: RefCell::new(Rc::new(lexicon)) })
+    }
+
     /// The database's current lexicon; reloaded when another writer added terms.
     fn lexicon(&self) -> Result<Rc<Lexicon>> {
         let generation = lexical::generation(&self.connection)?;

@@ -47,6 +47,8 @@ RPC 请求和响应沿用协议版本 1：
 
 经验写入先提交权威 SQLite 记录，再同步统一检索索引。若索引同步失败，接口会报错，但正文可能已保存；应先按原 ID 获取最新修订并查看 `index_status`，不要换一个 ID 重复添加。未同步的新修订不会让旧内容冒充当前证据。
 
+查询与写入分开处理：`retrieve`、`search`、`get`、`list`、`documents`、`document`、`experience_summaries`、`context`、`index_status`、`status`、`jobs`（不重试时）等只读操作不等待导入、向量化、大的写入或后台维护。每个查询读到的是一个已提交的状态；写入返回成功后，之后开始的查询都能读到它（包括向量检索）。与查询同时进行的写入，可能被这次查询读到，也可能要到下一次查询才读到，但不会只读到一半。
+
 | command | 主要字段 | data |
 |---|---|---|
 | `retrieve` | `request.query/filter/kind/limit/keyword/exact/context/rerank` | `hits, elapsed_ms, indexing_pending, policy, degraded, degraded_reason, rerank_applied, rerank_reason` |
