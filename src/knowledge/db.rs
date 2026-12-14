@@ -367,7 +367,7 @@ impl KnowledgeDb {
     /// Evidence from the chunk alone; `describe` adds what the source row holds. The excerpt is
     /// the chunk itself; neighbouring text is returned only on request (context).
     pub fn evidence(&self, chunk: Chunk, relevance: f64, similarity: Option<f64>) -> Evidence {
-        Evidence { citation: 0, chunk_id: chunk.id, source_id: chunk.source_id, kind: chunk.kind,
+        Evidence { excerpt_truncated: false, citation: 0, chunk_id: chunk.id, source_id: chunk.source_id, kind: chunk.kind,
             revision: chunk.revision, title: chunk.title, project: chunk.project, tags: chunk.tags, excerpt: chunk.text,
             location: chunk.location, relevance, semantic_similarity: similarity, score: None, sources: Vec::new(),
             applicability: Some(chunk.applicability).filter(|text| !text.is_empty()), score_reason: None,
@@ -968,7 +968,7 @@ mod tests {
 
     fn request(random: &mut Random) -> RetrieveRequest {
         let tags: Vec<String> = ["red", "green", "blue"].into_iter().filter(|_| random.below(4) == 0).map(str::to_owned).collect();
-        RetrieveRequest { query: String::new(), filter: Filter { project: [None, None, Some("alpha".to_owned()), Some(String::new())][random.below(4)].clone(), tags },
+        RetrieveRequest { excerpt_chars: None, fields: None, query: String::new(), filter: Filter { project: [None, None, Some("alpha".to_owned()), Some(String::new())][random.below(4)].clone(), tags },
             kind: [None, None, Some("document".to_owned()), Some("experience".to_owned())][random.below(4)].clone(),
             limit: 10, keyword: false, exact: false, context: 0, rerank: None }
     }

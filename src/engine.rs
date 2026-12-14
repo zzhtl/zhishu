@@ -162,6 +162,7 @@ impl Engine {
         if let Some(reason) = result.degraded_reason.take() { reasons.push(reason); }
         result.degraded = false;
         for reason in reasons { result.degrade(reason); }
+        if let Some(chars) = request.excerpt_chars { result.shorten_excerpts(chars); }
         result.elapsed_ms = start.elapsed().as_millis() as u64;
         Ok(result)
     }
@@ -171,7 +172,7 @@ impl Engine {
     /// reads. Nothing is written to the query log, and the query-vector cache stays empty.
     #[cfg(feature = "server")]
     pub fn warm_up(&mut self) -> Result<()> {
-        let request = crate::knowledge::types::RetrieveRequest { query: WARM_UP_QUERY.into(), filter: Filter::default(), kind: None, limit: 10,
+        let request = crate::knowledge::types::RetrieveRequest { excerpt_chars: None, fields: None, query: WARM_UP_QUERY.into(), filter: Filter::default(), kind: None, limit: 10,
             keyword: false, exact: false, context: 0, rerank: Some(false) };
         let result = self.retrieve(&request);
         self.query_vectors.clear();
@@ -296,7 +297,7 @@ impl Engine {
             Operation::Retrieve { request } => {
                 let result = self.retrieve(&request)?;
                 log_failure(self.knowledge.db.log_retrieval(&request, &result, None));
-                Ok(serde_json::to_value(result)?)
+                result.to_value(request.fields.as_deref())
             }
             #[cfg(feature = "server")]
             Operation::Import { path, options } => Ok(serde_json::to_value(crate::knowledge::ingest::enqueue(&self.knowledge.db, &self.paths, &path, &options)?)?),
@@ -325,7 +326,7 @@ impl Engine {
             Operation::DeleteConversation { id } => { self.knowledge.db.delete_conversation(&id)?; Ok(json!({"deleted":true})) }
             #[cfg(feature = "server")]
             Operation::PrepareAsk { request, retrieval_query } => {
-                let retrieval_request = crate::knowledge::types::RetrieveRequest { query: retrieval_query.unwrap_or_else(|| request.question.clone()), filter: request.filter.clone(), kind: request.kind.clone(), limit: 10, keyword: false, exact: false, context: 1, rerank: None };
+                let retrieval_request = crate::knowledge::types::RetrieveRequest { excerpt_chars: None, fields: None, query: retrieval_query.unwrap_or_else(|| request.question.clone()), filter: request.filter.clone(), kind: request.kind.clone(), limit: 10, keyword: false, exact: false, context: 1, rerank: None };
                 let retrieval = self.retrieve(&retrieval_request)?;
                 log_failure(self.knowledge.db.log_retrieval(&retrieval_request, &retrieval, Some("ask")));
                 let (conversation_id, message_id, history) = self.knowledge.db.prepare_messages(&request)?;

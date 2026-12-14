@@ -579,7 +579,7 @@ fn execute(corpus: &mut Corpus, embedder: &mut Embedder, reranker: &mut Reranker
             context: String::new(), rerank_score: None }).collect();
         return Ok(Outcome { hits, total, embedding, policy: embedding::RETRIEVAL_POLICY.into(), degraded_reason: None, response_bytes: 0, rerank: None });
     }
-    let request = RetrieveRequest { query: case.query.clone(), filter: case.filter.clone(), kind: kind.map(str::to_owned), limit,
+    let request = RetrieveRequest { excerpt_chars: None, fields: None, query: case.query.clone(), filter: case.filter.clone(), kind: kind.map(str::to_owned), limit,
         keyword: route == Route::RetrieveKeyword, exact: false, context, rerank: (route == Route::RetrieveRerank).then_some(true) };
     request.validate()?;
     let start = Instant::now();
@@ -625,7 +625,7 @@ fn above(value: f64, step: f64) -> f64 { (((value / step + 1e-9).floor() + 1.0) 
 fn calibrate(corpus: &mut Corpus, embedder: &mut Embedder, cases: &[Case], output: Option<&Path>) -> Result<Gate> {
     let mut rows: Vec<(&Case, bool, Vec<CandidateSignal>)> = Vec::new();
     for case in cases.iter().filter(|case| case.split == "calibration") {
-        let request = RetrieveRequest { query: case.query.clone(), filter: case.filter.clone(), kind: None, limit: 10, keyword: false, exact: false, context: 0, rerank: None };
+        let request = RetrieveRequest { excerpt_chars: None, fields: None, query: case.query.clone(), filter: case.filter.clone(), kind: None, limit: 10, keyword: false, exact: false, context: 0, rerank: None };
         let (vector, _) = embedder.query_prefix(case.query.trim())?;
         let signals = corpus.knowledge.candidate_signals(&request, &vector, 1000)?;
         rows.push((case, embedding::latin(&case.query), signals));

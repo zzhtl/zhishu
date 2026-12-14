@@ -130,7 +130,7 @@ mod tests {
     #[test]
     fn merge_takes_the_union_of_overlapping_ranges() {
         let body = "0123456789abcdefghij";
-        let mut hit = Evidence { citation: 1, chunk_id: 1, source_id: "s".into(), kind: "document".into(), revision: 1, title: String::new(),
+        let mut hit = Evidence { excerpt_truncated: false, citation: 1, chunk_id: 1, source_id: "s".into(), kind: "document".into(), revision: 1, title: String::new(),
             project: String::new(), tags: Vec::new(), excerpt: body[5..12].into(), location: location(5, 12), relevance: 1.0,
             semantic_similarity: None, score: None, sources: Vec::new(), applicability: None, score_reason: None, updated_at_ms: None, section_path: None,
             context: None, duplicates: Vec::new(), rerank_score: None };

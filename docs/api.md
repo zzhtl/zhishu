@@ -51,7 +51,7 @@ RPC 请求和响应沿用协议版本 1：
 
 | command | 主要字段 | data |
 |---|---|---|
-| `retrieve` | `request.query/filter/kind/limit/keyword/exact/context/rerank` | `hits, elapsed_ms, indexing_pending, policy, degraded, degraded_reason, rerank_applied, rerank_reason` |
+| `retrieve` | `request.query/filter/kind/limit/keyword/exact/context/rerank/excerpt_chars/fields` | `hits, elapsed_ms, indexing_pending, policy, degraded, degraded_reason, rerank_applied, rerank_reason` |
 | `context` | `chunk_id, before, after` | 分块所在来源的元数据、`chunk`、`before`、`after`、`more_before`、`more_after`；只读 |
 | `documents` | `filter, offset, limit` | 文档元数据数组，limit 1–100 |
 | `experience_summaries` | `filter, offset, limit` | 经验列表摘要，不传输整篇正文；正文仍通过 `get` 获取 |
@@ -70,6 +70,12 @@ RPC 请求和响应沿用协议版本 1：
 `retrieve.kind` 为 `document`、`experience` 或空；limit 为 1–50。每条证据含 `source_id/kind/revision/title/project/tags/excerpt/location`、排名值及可用时的向量相似度、人工评分和重排分数 `rerank_score`。`location.start/end` 是标准化完整正文的 UTF-8 字节范围，PDF 另有 1 开始的 `page`，Markdown 可以附带 `section`。以下字段为新增的可选字段，旧版服务的响应和已保存的问答引用中没有，应按 `null` 处理：`applicability`（经验的适用条件，文档或为空时为 `null`）、`score_reason`（经验评分理由，同上）、`updated_at_ms`（经验当前修订或文档当前版本的更新时间，UTC 毫秒）、`section_path`（Markdown 片段从最外层到所在小节的标题列表，没有标题时为 `null`）。引用和排序分数不代表内容已验证。
 
 `excerpt` 是命中的分块本身，不再自动拼接下一个分块。同一来源中与已有命中重叠达到较短一段 10% 的分块（同一章节相邻的分块重叠 64 token，至少占 1/7）并入该命中，`excerpt` 和 `location` 扩展为两者的并集，合并后不超过 8192 字节。需要前后文时传 `context`（0–2，默认 0）：每条证据附带 `context.before` 和 `context.after`，各含至多 `context` 个相邻分块（`chunk_id/text/location`，按正文顺序），只取同一来源的同一版本，到正文开头或结尾为止。相邻分块与命中及彼此重叠的部分会被裁掉，不重复返回命中正文。`context=0` 时没有 `context` 字段。
+
+两个可选字段用来缩小响应，不改变排序和命中：
+- `excerpt_chars`（1–65536）：`excerpt` 超过这个字符数（Unicode 标量值）时截到该长度，并在这条证据上加 `excerpt_truncated=true`。`location` 仍是整个片段的范围，`context` 的相邻分块不截。
+- `fields`：只返回列出的证据字段，可选 `citation`、`chunk_id`、`source_id`、`kind`、`revision`、`title`、`project`、`tags`、`excerpt`、`excerpt_truncated`、`location`、`relevance`、`semantic_similarity`、`score`、`sources`、`applicability`、`score_reason`、`updated_at_ms`、`section_path`、`context`、`duplicates`、`rerank_score`。名字未知或列表为空时返回 `invalid_input`。只裁剪 `hits` 里的证据，响应的其他字段不变；列出 `excerpt_truncated` 才能看到截断标记。
+
+两者都省略时响应与旧版本逐字节相同，`excerpt_truncated` 字段也不出现。CLI 对应 `--excerpt-chars` 和 `--fields`（逗号分隔）。
 
 不同来源的内容相同（去掉 Markdown 标题行、空白、标点并忽略大小写后文本相同，或一段至少 64 个字符的文本包含在另一段中）或向量余弦相似度大于 0.97 时视为重复，只保留排名最高的一条，其余列在它的 `duplicates` 中（`source_id/chunk_id`，按排名）。没有重复时省略该字段。被合并或列为重复的分块不占用 `limit` 名额，也不计入每个来源最多 3 条的上限。合并与重复的判断按最多 50 条命中组装后再截断到 `limit`，排在 `limit` 之后的候选也会并入或列入前面的命中，所以较小 `limit` 的结果总是较大 `limit` 结果的前缀（重排扩大候选数时依赖这一点）。
 

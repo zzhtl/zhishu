@@ -469,7 +469,7 @@ mod tests {
     use crate::knowledge::types::Location;
 
     fn hit(source: &str) -> Evidence {
-        Evidence { citation: 0, chunk_id: 1, source_id: source.into(), kind: "document".into(), revision: 1, title: format!("title {source}"),
+        Evidence { excerpt_truncated: false, citation: 0, chunk_id: 1, source_id: source.into(), kind: "document".into(), revision: 1, title: format!("title {source}"),
             project: String::new(), tags: Vec::new(), excerpt: format!("excerpt {source}"), location: Location::default(), relevance: 0.1,
             semantic_similarity: None, score: None, sources: Vec::new(), applicability: None, score_reason: None, updated_at_ms: None, section_path: None,
             context: None, duplicates: Vec::new(), rerank_score: None }

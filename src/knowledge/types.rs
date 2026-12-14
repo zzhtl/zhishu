@@ -96,11 +96,24 @@ pub struct RetrieveRequest {
     /// Rerank the fused candidates with the local cross-encoder; omitted follows the global
     /// rerank setting. Ignored for keyword retrieval.
     #[serde(default)] pub rerank: Option<bool>,
+    /// Longest excerpt to return, in characters (1..=MAX_EXCERPT_CHARS). A longer excerpt is
+    /// cut at a character boundary and its hit marked `excerpt_truncated`; `location` still
+    /// spans the whole passage. Omitted returns whole passages.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub excerpt_chars: Option<usize>,
+    /// Hit fields to return, from EVIDENCE_FIELDS; omitted returns every field. Only the
+    /// hits are reduced, not the rest of the response.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub fields: Option<Vec<String>>,
 }
 
 fn default_limit() -> usize { 10 }
 
 pub const MAX_RETRIEVE_CONTEXT: usize = 2;
+/// Upper bound of `retrieve.excerpt_chars`.
+pub const MAX_EXCERPT_CHARS: usize = 65_536;
+/// Names of the hit (`Evidence`) fields that `retrieve.fields` can select.
+pub const EVIDENCE_FIELDS: &[&str] = &["citation", "chunk_id", "source_id", "kind", "revision", "title", "project", "tags", "excerpt", "excerpt_truncated",
+    "location", "relevance", "semantic_similarity", "score", "sources", "applicability", "score_reason", "updated_at_ms", "section_path", "context",
+    "duplicates", "rerank_score"];
 /// Largest `retrieve.limit`. Hits are always assembled for this many and then cut to the
 /// requested limit, so the results for a smaller limit are a prefix of those for a larger one.
 pub const MAX_RETRIEVE_LIMIT: usize = 50;
@@ -116,6 +129,15 @@ impl RetrieveRequest {
             return Err(Error::Invalid("kind must be document or experience".into()));
         }
         if self.context > MAX_RETRIEVE_CONTEXT { return Err(Error::Invalid(format!("context must be 0..={MAX_RETRIEVE_CONTEXT}"))); }
+        if self.excerpt_chars.is_some_and(|chars| !(1..=MAX_EXCERPT_CHARS).contains(&chars)) {
+            return Err(Error::Invalid(format!("excerpt_chars must be 1..={MAX_EXCERPT_CHARS}")));
+        }
+        if let Some(fields) = &self.fields {
+            if fields.is_empty() || fields.len() > EVIDENCE_FIELDS.len() { return Err(Error::Invalid(format!("fields must name 1..={} hit fields", EVIDENCE_FIELDS.len()))); }
+            if let Some(field) = fields.iter().find(|field| !EVIDENCE_FIELDS.contains(&field.as_str())) {
+                return Err(Error::Invalid(format!("Unknown hit field {field:?}; fields are {}", EVIDENCE_FIELDS.join(", "))));
+            }
+        }
         if self.filter.tags.len() > 64 || self.filter.tags.iter().any(|tag| tag.len() > 256)
             || self.filter.project.as_ref().is_some_and(|p| p.len() > 512) {
             return Err(Error::Invalid("Filter exceeds field limits".into()));
@@ -135,6 +157,8 @@ pub struct Evidence {
     pub project: String,
     pub tags: Vec<String>,
     pub excerpt: String,
+    /// The excerpt was cut to the requested `excerpt_chars`; absent when it is whole.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub excerpt_truncated: bool,
     pub location: Location,
     pub relevance: f64,
     pub semantic_similarity: Option<f64>,
@@ -240,6 +264,25 @@ pub struct Retrieval {
 }
 
 impl Retrieval {
+    /// Cuts every excerpt longer than `chars` characters (see `RetrieveRequest::excerpt_chars`).
+    pub fn shorten_excerpts(&mut self, chars: usize) {
+        for hit in &mut self.hits {
+            if let Some((end, _)) = hit.excerpt.char_indices().nth(chars) {
+                hit.excerpt.truncate(end);
+                hit.excerpt_truncated = true;
+            }
+        }
+    }
+
+    /// This retrieval as JSON with only the selected hit fields (`RetrieveRequest::fields`).
+    pub fn to_value(&self, fields: Option<&[String]>) -> Result<serde_json::Value> {
+        let mut value = serde_json::to_value(self)?;
+        if let (Some(fields), Some(hits)) = (fields, value.get_mut("hits").and_then(serde_json::Value::as_array_mut)) {
+            for hit in hits.iter_mut().filter_map(serde_json::Value::as_object_mut) { hit.retain(|key, _| fields.iter().any(|field| field == key)); }
+        }
+        Ok(value)
+    }
+
     pub fn degrade(&mut self, reason: String) {
         self.degraded = true;
         self.degraded_reason = Some(match self.degraded_reason.take() { Some(previous) => format!("{previous}; {reason}"), None => reason });

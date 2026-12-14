@@ -45,6 +45,8 @@ zhishu rerank-settings --enable --candidates 30
 
 重排模型在首次重排时加载，CPU 推理两线程，300 秒未使用后释放。模型缺失、校验失败或推理出错时，检索照常返回原来的融合排序，响应以 `rerank_applied=false` 和 `rerank_reason` 说明原因，不报错也不伪造重排。字段与门槛规则见 [服务器接口](docs/api.md#重排可选)。
 
+`retrieve` 另有 `--excerpt-chars N`（每条摘录最多 N 个字符）和 `--fields a,b`（只返回列出的证据字段），用来缩小交给 AI 的响应；不传时结果不变。可选字段见 [HTTP 与 AI 调用契约](docs/api.md)。
+
 ## AI 调用契约
 
 CLI 结果为单个 JSON 对象，stdout 只输出结果，诊断写 stderr。`protocol_version=1`；成功退出码为 0，运行失败为 1，命令参数错误为 2。

@@ -35,7 +35,7 @@ fn distinct_vector(similarity: f32) -> Vec<f32> {
 }
 
 fn request(query: &str, limit: usize, rerank: Option<bool>) -> RetrieveRequest {
-    RetrieveRequest { query: query.into(), filter: Filter::default(), kind: None, limit, keyword: false, exact: false, context: 0, rerank }
+    RetrieveRequest { excerpt_chars: None, fields: None, query: query.into(), filter: Filter::default(), kind: None, limit, keyword: false, exact: false, context: 0, rerank }
 }
 
 /// Puts an experience with explicit chunk ranges (which may overlap) and similarities;

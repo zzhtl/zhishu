@@ -24,7 +24,7 @@ fn vector(similarity: f32) -> Vec<f32> {
 }
 
 fn request(query: &str, limit: usize) -> RetrieveRequest {
-    RetrieveRequest { query: query.into(), filter: Filter::default(), kind: None, limit, keyword: false, exact: false, context: 0, rerank: None }
+    RetrieveRequest { excerpt_chars: None, fields: None, query: query.into(), filter: Filter::default(), kind: None, limit, keyword: false, exact: false, context: 0, rerank: None }
 }
 
 /// Puts an experience whose body is the given passages, one chunk (with its similarity to
@@ -701,4 +701,54 @@ fn long_queries_search_vectors_with_the_model_window_and_full_text_with_everythi
     // The legacy search keeps rejecting queries beyond the model window.
     let search = Operation::Search { request: SearchRequest { query, mode: SearchMode::Hybrid, limit: 5, filter: Filter::default() } };
     assert!(matches!(call(&mut engine, search), Outcome::Error { ref error } if error.code == "invalid_input"));
+}
+
+/// `excerpt_chars` and `fields` only shrink the response: the same hits in the same order,
+/// excerpts cut at character boundaries, and nothing else changed.
+#[test]
+fn retrieve_cuts_excerpts_and_selects_hit_fields_on_request() {
+    let dir = directory();
+    let paths = Paths::new(Some(dir.path().to_owned())).unwrap();
+    let long = "缓存击穿 cache stampede 时使用互斥锁。".repeat(20);
+    put(&mut Store::open(&paths.database()).unwrap(), "缓存", &[(long.as_str(), 0.9), ("stampede", 0.5)]);
+    let mut engine = Engine::open(paths).unwrap();
+    let start = Instant::now();
+    while engine.has_pending_work() {
+        assert!(start.elapsed() < Duration::from_secs(60), "indexing did not finish");
+        engine.background();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let base = RetrieveRequest { keyword: true, ..request("stampede", 5) };
+    let call = |engine: &mut Engine, request: RetrieveRequest| match engine.handle(Request::new(Operation::Retrieve { request })).result {
+        Outcome::Ok { mut data } => { data["elapsed_ms"] = Value::Null; data }
+        Outcome::Error { error } => panic!("{}: {}", error.code, error.message),
+    };
+    let full = call(&mut engine, base.clone());
+    let hits = full["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{full}");
+    assert!(hits.iter().all(|hit| hit.get("excerpt_truncated").is_none()));
+
+    let cut = call(&mut engine, RetrieveRequest { excerpt_chars: Some(12), ..base.clone() });
+    for (whole, cut) in hits.iter().zip(cut["hits"].as_array().unwrap()) {
+        let excerpt = whole["excerpt"].as_str().unwrap();
+        let expected: String = excerpt.chars().take(12).collect();
+        assert_eq!(cut["excerpt"], expected.as_str());
+        assert_eq!(cut.get("excerpt_truncated").is_some(), excerpt.chars().count() > 12, "{cut}");
+        let mut rest = cut.clone();
+        rest["excerpt"] = whole["excerpt"].clone();
+        rest.as_object_mut().unwrap().remove("excerpt_truncated");
+        assert_eq!(&rest, whole);
+    }
+    assert_eq!(cut["hits"][0]["excerpt_truncated"], true);
+
+    let fields = vec!["source_id".to_owned(), "excerpt".to_owned()];
+    let selected = call(&mut engine, RetrieveRequest { fields: Some(fields), ..base.clone() });
+    let mut expected = full.clone();
+    for hit in expected["hits"].as_array_mut().unwrap() { hit.as_object_mut().unwrap().retain(|key, _| key == "source_id" || key == "excerpt"); }
+    assert_eq!(selected, expected);
+
+    for invalid in [RetrieveRequest { excerpt_chars: Some(0), ..base.clone() }, RetrieveRequest { fields: Some(Vec::new()), ..base.clone() },
+        RetrieveRequest { fields: Some(vec!["body".into()]), ..base.clone() }] {
+        assert!(matches!(engine.handle(Request::new(Operation::Retrieve { request: invalid })).result, Outcome::Error { ref error } if error.code == "invalid_input"));
+    }
 }

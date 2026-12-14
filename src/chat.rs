@@ -435,7 +435,7 @@ mod tests {
     use super::*;
 
     fn evidence(source: &str, excerpt: &str) -> Evidence {
-        Evidence { citation: 0, chunk_id: 1, source_id: source.into(), kind: "document".into(), revision: 1, title: format!("标题 {source}"),
+        Evidence { excerpt_truncated: false, citation: 0, chunk_id: 1, source_id: source.into(), kind: "document".into(), revision: 1, title: format!("标题 {source}"),
             project: String::new(), tags: Vec::new(), excerpt: excerpt.into(), location: Location::default(), relevance: 1.0,
             semantic_similarity: None, score: None, sources: Vec::new(), applicability: None, score_reason: None, updated_at_ms: None, section_path: None,
             context: None, duplicates: Vec::new(), rerank_score: None }
