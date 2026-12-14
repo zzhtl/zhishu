@@ -88,7 +88,7 @@ RPC 请求和响应沿用协议版本 1：
 
 每条证据新增 `relative_score`：`relevance` 除以组装出的命中中最高的 `relevance`，取值 0–1，与 `limit` 无关。标识符分组可能让第一条命中的值小于 1。它只反映本次结果内部的相对差距，不能跨查询比较；`relevance` 本身是 RRF 排序量，有答案和无关问题的取值没有区分度。旧版服务的响应、`search` 和已保存的问答引用中没有这个字段（按 `null` 处理）。
 
-`policy` 为 `chunk-rrf-v3`（默认）或 `chunk-keyword-v3`（`keyword=true`），启用重排时后接 `+rerank:…`。v3 相对 v2：响应带 `match_quality` 和 `relative_score`；默认检索在全文和向量两个列表之外加入短语列表（见下）；`keyword=true` 的排序与 v2 相同。
+`policy` 为 `chunk-rrf-v3`（默认）或 `chunk-keyword-v3`（`keyword=true`），启用重排时后接 `+rerank:…`。v3 相对 v2：响应带 `match_quality` 和 `relative_score`；默认检索在全文和向量两个列表之外加入短语列表（见下）；英文复合词的一词和两词写法在全文检索中互相匹配（`roll back` 与 `rollback`，默认和 `keyword=true` 都适用，规则见 docs/architecture.md ADR-005）。
 
 短语列表：查询按符号切分（每个汉字、每个拉丁字母数字串各算一个符号，英文小写并做与全文索引相同的词形还原，忽略空白和标点），准入后的候选片段正文中与查询连续相同的最长符号串不少于 6 个时进入该列表，按最长串降序（再按已融合的得分）排列，同样按 RRF `1/(61+名次)` 计入。查询不足 6 个符号时没有这个列表；查询最多取前 128 个符号。它针对的是照抄报错原文或文档原句的提问：这类片段常因篇幅长、语义相似度排不进向量列表，只靠全文一个列表时会被两个列表都有的片段压过。
 

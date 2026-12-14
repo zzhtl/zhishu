@@ -285,19 +285,30 @@ pub fn identifier_anchors(query: &str) -> Vec<String> {
     identifiers(query).into_iter().filter(|identifier| identifier.hard).map(|identifier| identifier.literal).collect()
 }
 
-/// One query unit: a single token or an identifier phrase.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One query unit: a single token, an identifier phrase or a compound.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Unit {
-    /// Analysed tokens; more than one only for identifier phrases.
+    /// Analysed tokens; more than one only for identifier phrases and compounds.
     pub tokens: Vec<String>,
+    /// Other token sequences that match the unit: a compound written as one word or as two.
+    pub alternatives: Vec<Vec<String>>,
     /// Lowercase query text the unit came from, for locating it in the original text.
     pub literal: String,
     pub identifier: bool,
 }
 
 impl Unit {
-    /// FTS5 phrase string.
-    pub fn phrase(&self) -> String { format!("\"{}\"", self.tokens.join(" ")) }
+    /// FTS5 phrase string; with alternatives, every form joined by OR in parentheses.
+    pub fn phrase(&self) -> String {
+        let quoted = |tokens: &Vec<String>| format!("\"{}\"", tokens.join(" "));
+        if self.alternatives.is_empty() { return quoted(&self.tokens); }
+        format!("({})", std::iter::once(&self.tokens).chain(&self.alternatives).map(quoted).collect::<Vec<_>>().join(" OR "))
+    }
+
+    /// Whether analysed `haystack` tokens contain the unit in one of its forms.
+    pub fn found_in(&self, haystack: &[&str]) -> bool {
+        std::iter::once(&self.tokens).chain(&self.alternatives).any(|tokens| contains_phrase(haystack, tokens))
+    }
 }
 
 /// A query reduced to its content: identifiers first, then the remaining tokens without
@@ -319,7 +330,7 @@ pub fn analyze(lexicon: &Lexicon, query: &str) -> Analysis {
     for word in split_keep(&normalized) {
         let trimmed = word.trim_matches(|c: char| matches!(c, '.' | ':' | '-'));
         if !trimmed.is_empty() && identifiers.iter().any(|identifier| identifier.literal == trimmed.to_ascii_lowercase()) {
-            let unit = Unit { tokens: query_tokens(lexicon, trimmed), literal: trimmed.to_ascii_lowercase(), identifier: true };
+            let unit = Unit { tokens: query_tokens(lexicon, trimmed), literal: trimmed.to_ascii_lowercase(), identifier: true, ..Default::default() };
             push(&mut analysis.units, unit.clone());
             push(&mut analysis.literal_units, unit);
             rest.push(' ');
@@ -327,7 +338,7 @@ pub fn analyze(lexicon: &Lexicon, query: &str) -> Analysis {
     }
     analyse(lexicon, &rest, Mode::Query, &mut |token, _| {
         let raw = token.into_owned();
-        let unit = Unit { tokens: vec![raw.clone()], literal: raw.clone(), identifier: false };
+        let unit = Unit { tokens: vec![raw.clone()], literal: raw.clone(), ..Default::default() };
         push(&mut analysis.literal_units, unit.clone());
         if !stop_token(&raw) { push(&mut analysis.units, unit); }
     });
@@ -347,6 +358,61 @@ fn stop_token(token: &str) -> bool { is_stopword(token) || STOP_STEMS.contains(t
 static STOP_STEMS: LazyLock<HashSet<String>> = LazyLock::new(|| {
     STOPWORDS.iter().chain(QUESTION_WORDS).filter(|word| word.len() > 2 && word.bytes().all(|byte| byte.is_ascii_lowercase())).map(|word| stem(word)).collect()
 });
+
+/// Query words tried for splitting into two indexed words, at most.
+const MAX_SPLIT_WORDS: usize = 8;
+
+/// Matches English compounds however the query and the passages write them. Two adjacent
+/// content words of the query whose concatenation is an indexed word become one unit with
+/// that word as an alternative (`roll back` also finds `rollback`); a content word that splits
+/// into two content words occurring as a phrase in the index gets that phrase as an
+/// alternative (`rollback` also finds `roll back`). `occurs` tells whether analysed tokens
+/// occur consecutively in some indexed passage: the index decides, there is no word list.
+/// Identifiers, stopwords and words joined by punctuation are left alone.
+pub fn compounds(analysis: &mut Analysis, query: &str, occurs: &mut dyn FnMut(&[String]) -> Result<bool>) -> Result<()> {
+    // Lowercase ASCII words of the query, each with whether only whitespace separates it from
+    // the word before.
+    let mut words: Vec<(String, bool)> = Vec::new();
+    let mut follows = false;
+    for part in split_keep(&normalize_query(query)) {
+        if part.chars().all(char::is_whitespace) { continue; }
+        let trimmed = part.trim_matches(|c: char| matches!(c, '.' | ':' | '-'));
+        let lower = trimmed.to_ascii_lowercase();
+        let plain = !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_alphabetic())
+            && !analysis.units.iter().any(|unit| unit.identifier && unit.literal == lower);
+        if plain { words.push((lower, follows && part.starts_with(trimmed))); }
+        follows = plain && part.ends_with(trimmed);
+    }
+    let content = |raw: &str| raw.len() >= 2 && !stop_token(&word(raw));
+    let single = |unit: &Unit, token: &str| !unit.identifier && unit.alternatives.is_empty() && unit.tokens.len() == 1 && unit.tokens[0] == token;
+    let mut joined = vec![false; words.len()];
+    for index in 1..words.len() {
+        let ((first, _), (second, follows)) = (&words[index - 1], &words[index]);
+        if joined[index - 1] || !follows || !content(first) || !content(second) { continue; }
+        let compound = word(&format!("{first}{second}")).into_owned();
+        if !occurs(std::slice::from_ref(&compound))? { continue; }
+        let parts = vec![word(first).into_owned(), word(second).into_owned()];
+        let Some(position) = analysis.units.iter().position(|unit| parts.iter().any(|part| single(unit, part))) else { continue; };
+        analysis.units.retain(|unit| !parts.iter().any(|part| single(unit, part)));
+        let unit = Unit { tokens: parts, alternatives: vec![vec![compound]], literal: format!("{first} {second}"), identifier: false };
+        analysis.units.insert(position.min(analysis.units.len()), unit);
+        (joined[index - 1], joined[index]) = (true, true);
+    }
+    let mut tried = 0;
+    for (index, (raw, _)) in words.iter().enumerate() {
+        if joined[index] || raw.len() < 5 || !content(raw) || tried == MAX_SPLIT_WORDS { continue; }
+        let stemmed = word(raw).into_owned();
+        let Some(unit) = analysis.units.iter_mut().find(|unit| single(unit, &stemmed)) else { continue; };
+        tried += 1;
+        for split in 2..=raw.len() - 2 {
+            let (head, tail) = raw.split_at(split);
+            if !content(head) || !content(tail) { continue; }
+            let parts = vec![word(head).into_owned(), word(tail).into_owned()];
+            if occurs(&parts[..1])? && occurs(&parts[1..])? && occurs(&parts)? { unit.alternatives.push(parts); }
+        }
+    }
+    Ok(())
+}
 
 /// Splits text into identifier-candidate words and the separators between them, keeping both.
 fn split_keep(text: &str) -> Vec<&str> {
@@ -605,6 +671,38 @@ mod tests {
         assert_eq!(english.longest("connection-refused"), 2);
         assert_eq!(Phrase::new(&"字".repeat(500)).len(), MAX_PHRASE_SYMBOLS);
         assert!(Phrase::new("“”？！").is_empty());
+    }
+
+    #[test]
+    fn compounds_match_the_one_word_and_the_two_word_spelling() {
+        let lexicon = Lexicon::default();
+        let indexed: HashSet<Vec<String>> = [&["rollback"][..], &["roll"], &["back"], &["roll", "back"], &["user"], &["name"], &["user", "name"],
+            &["releas"], &["timeout"], &["time"], &["out"], &["login"], &["log"]].iter().map(|tokens| tokens.iter().map(|token| token.to_string()).collect()).collect();
+        let units = |query: &str| {
+            let mut analysis = analyze(&lexicon, query);
+            compounds(&mut analysis, query, &mut |tokens| Ok(indexed.contains(tokens))).unwrap();
+            analysis.units.iter().map(Unit::phrase).collect::<Vec<_>>()
+        };
+        assert_eq!(units("how do I roll back a release?"), vec!["(\"roll back\" OR \"rollback\")", "\"releas\""]);
+        assert_eq!(units("Rollback the release"), vec!["(\"rollback\" OR \"roll back\")", "\"releas\""]);
+        assert_eq!(units("where is the username"), vec!["(\"usernam\" OR \"user name\")"]);
+        assert_eq!(units("request time out"), vec!["\"request\"", "(\"time out\" OR \"timeout\")"]);
+        // Not across punctuation, not when the joined word is not indexed, and a split needs
+        // its two words as a phrase in the index, not only each word.
+        assert_eq!(units("roll, back"), vec!["\"roll\"", "\"back\""]);
+        assert_eq!(units("back roll"), vec!["\"back\"", "\"roll\""]);
+        assert_eq!(units("backroll"), vec!["\"backrol\""]);
+        // Stopwords and identifiers are left alone.
+        assert_eq!(units("log in"), vec!["\"log\""]);
+        assert_eq!(units("roll-back of 3.10.2"), vec!["\"roll back\"", "\"3 10 2\""]);
+        // At most MAX_SPLIT_WORDS words are tried for splitting.
+        let long = format!("{} username", ["alpha", "bravo", "charlie", "delta", "echoes", "foxtrot", "golfer", "hotel"].join(" "));
+        assert_eq!(units(&long).last().unwrap(), "\"usernam\"");
+        // Every form of a unit is found in analysed text.
+        let unit = &analyze(&lexicon, "x").units[0];
+        assert!(unit.found_in(&["x"]) && !unit.found_in(&["y"]));
+        let compound = Unit { tokens: vec!["roll".into(), "back".into()], alternatives: vec![vec!["rollback".into()]], ..Default::default() };
+        assert!(compound.found_in(&["a", "rollback"]) && compound.found_in(&["roll", "back"]) && !compound.found_in(&["back", "roll"]));
     }
 
     #[test]

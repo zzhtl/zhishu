@@ -755,6 +755,19 @@ fn retrieve_cuts_excerpts_and_selects_hit_fields_on_request() {
 
 fn quality(retrieval: &Value) -> &str { retrieval["match_quality"].as_str().unwrap() }
 
+/// English compounds match whether the question or the passage writes them as one word or as
+/// two, in the default and the keyword retrieval; far in meaning, only the full text finds them.
+#[test]
+fn compounds_match_the_one_word_and_the_two_word_spelling() {
+    let mut fixture = Fixture::new();
+    let joined = fixture.experience("Runbook", &[("Rollback drills: restore the previous release", 0.3)]);
+    let split = fixture.experience("Accounts", &[("Set up the user name before the first login", 0.3)]);
+    assert_eq!(sources(&fixture.retrieve("how do I roll back a release", 10)), vec![joined.clone()]);
+    assert_eq!(sources(&fixture.retrieve("username setup", 10)), vec![split.clone()]);
+    let keyword = fixture.knowledge.retrieve(&RetrieveRequest { keyword: true, ..request("roll back the release", 10) }, None).unwrap();
+    assert_eq!(keyword.hits.iter().map(|hit| hit.source_id.clone()).collect::<Vec<_>>(), vec![joined]);
+}
+
 /// A passage that contains a long stretch of the question word for word joins a third fusion
 /// list, so it outranks a passage that is close in meaning but shares only a word; without
 /// the list the passage close in meaning wins. Keyword retrieval has no phrase list.

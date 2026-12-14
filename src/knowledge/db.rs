@@ -254,7 +254,7 @@ impl KnowledgeDb {
     /// content units each one contains (title and text). In keyword mode every candidate
     /// contains every word.
     pub fn lexical(&self, request: &RetrieveRequest, limit: usize) -> Result<Vec<LexicalCandidate>> {
-        let analysis = lexical::analyze(&*self.lexicon()?, &request.query);
+        let analysis = self.analysis(&request.query)?;
         let (expression, units) = lexical_query(request, &analysis);
         if expression.is_empty() { return Ok(Vec::new()); }
         let rows = self.lexical_rows(&expression, request, limit)?;
@@ -266,8 +266,8 @@ impl KnowledgeDb {
         Ok(rows.into_iter().map(|(id, title, body)| {
             // The separator keeps phrases from spanning the title and the text.
             let tokens: Vec<&str> = title.split(' ').chain(std::iter::once("\u{1}")).chain(body.split(' ')).collect();
-            let matched: f64 = units.iter().zip(&weights).filter(|(unit, _)| lexical::contains_phrase(&tokens, &unit.tokens)).map(|(_, weight)| weight).sum();
-            let anchored = !anchor_units.is_empty() && anchor_units.iter().all(|unit| lexical::contains_phrase(&tokens, &unit.tokens));
+            let matched: f64 = units.iter().zip(&weights).filter(|(unit, _)| unit.found_in(&tokens)).map(|(_, weight)| weight).sum();
+            let anchored = !anchor_units.is_empty() && anchor_units.iter().all(|unit| unit.found_in(&tokens));
             LexicalCandidate { id, coverage: if total > 0.0 { matched / total } else { 0.0 }, anchored }
         }).collect())
     }
@@ -285,7 +285,7 @@ impl KnowledgeDb {
     /// chunks.
     #[doc(hidden)]
     pub fn explain_lexical(&self, request: &RetrieveRequest, sql: Option<&str>) -> Result<LexicalPlan> {
-        let analysis = lexical::analyze(&*self.lexicon()?, &request.query);
+        let analysis = self.analysis(&request.query)?;
         let (expression, units) = lexical_query(request, &analysis);
         let sql = sql.unwrap_or(LEXICAL_SQL);
         let plan = if expression.is_empty() { Vec::new() } else { self.query_plan(sql, self.lexical_parameters(&expression, request, 100)?)? };
@@ -330,9 +330,20 @@ impl KnowledgeDb {
     /// Content units of a query with the number of indexed passages containing each one.
     #[doc(hidden)]
     pub fn unit_frequencies(&self, query: &str) -> Result<Vec<(String, i64)>> {
-        let analysis = lexical::analyze(&*self.lexicon()?, query);
+        let analysis = self.analysis(query)?;
         let mut statement = self.connection.prepare_cached("SELECT count(*) FROM kb_fts WHERE kb_fts MATCH ?1")?;
         analysis.units.iter().map(|unit| Ok((unit.phrase(), statement.query_row([unit.phrase()], |row| row.get(0))?))).collect()
+    }
+
+    /// The query's content units, with English compounds matched both ways
+    /// (`lexical::compounds`) against the indexed words.
+    fn analysis(&self, query: &str) -> Result<lexical::Analysis> {
+        let mut analysis = lexical::analyze(&*self.lexicon()?, query);
+        let mut occurs = |tokens: &[String]| -> Result<bool> {
+            Ok(self.document_frequencies(&[lexical::Unit { tokens: tokens.to_vec(), ..Default::default() }])?[0] > 0)
+        };
+        lexical::compounds(&mut analysis, query, &mut occurs)?;
+        Ok(analysis)
     }
 
     /// BM25 inverse document frequency of each unit over the indexed passages.
@@ -1042,7 +1053,7 @@ mod tests {
     fn document_frequencies_are_cached_until_the_full_text_index_changes() {
         let mut random = Random(13);
         let (_dir, db, chunks) = corpus(&mut random);
-        let unit = |word: &str| lexical::Unit { tokens: vec![word.to_owned()], literal: word.to_owned(), identifier: false };
+        let unit = |word: &str| lexical::Unit { tokens: vec![word.to_owned()], literal: word.to_owned(), ..Default::default() };
         let units = vec![unit("w1"), unit("w7"), unit("zebra")];
         let counted = |db: &KnowledgeDb| -> Vec<i64> {
             units.iter().map(|unit| db.connection.query_row("SELECT count(*) FROM kb_fts WHERE kb_fts MATCH ?1", [unit.phrase()], |row| row.get(0)).unwrap()).collect()
