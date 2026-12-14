@@ -35,6 +35,8 @@ pub struct Knowledge {
     pub background_error: Option<String>,
     last_retrieve: RetrieveStats,
     gate: Gate,
+    /// Shortest exact run of query symbols that puts a passage on the phrase list; 0 disables it.
+    phrase_min: usize,
     /// Embeddings wait for the next prefix policy but the last background step ran without
     /// the model; the rebuild then does not keep the daemon busy.
     vector_waiting: bool,
@@ -138,6 +140,11 @@ pub struct Quality {
 
 pub const QUALITY: Quality = Quality { similarity: 0.908, coverage: 0.42 };
 
+/// Shortest run of consecutive query symbols (Han characters or words, see
+/// `lexical::Phrase`) that a passage must contain word for word to join the phrase list of
+/// default retrieval.
+pub const PHRASE_MIN: usize = 6;
+
 impl Quality {
     /// The quality of hits whose best passages reach `similarity` and `coverage`; `None` is a
     /// signal no passage had (no vector, or no full-text match).
@@ -147,6 +154,17 @@ impl Quality {
 }
 
 /// The larger of two optional signals; a missing one does not count.
+/// Ids of the passages that contain at least `min` consecutive symbols of `phrase`, the
+/// longest stretch first, then by fused score and id.
+fn phrase_list<'a>(phrase: &crate::lexical::Phrase, min: usize, candidates: impl Iterator<Item = (i64, f64, &'a str)>) -> Vec<i64> {
+    let mut listed: Vec<(usize, f64, i64)> = candidates.filter_map(|(id, score, text)| {
+        let run = phrase.longest(text);
+        (run >= min).then_some((run, score, id))
+    }).collect();
+    listed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+    listed.into_iter().map(|(_, _, id)| id).collect()
+}
+
 fn higher(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     match (a, b) { (Some(a), Some(b)) => Some(a.max(b)), (a, b) => a.or(b) }
 }
@@ -222,7 +240,7 @@ impl Knowledge {
     fn assemble(db: KnowledgeDb, paths: &Paths, visibility: Arc<Visibility>, read_generation: Option<u64>) -> Self {
         Self { db, paths: paths.clone(), vectors: None, parser: None, next_background: Instant::now(), index_dirty: 0, maintenance_dirty: 0, last_maintenance_ms: now_ms(),
             last_index_write_ms: 0, dirty_since_ms: None, maintenance_quiet_ms: MAINTENANCE_QUIET_MS, maintenance_max_delay_ms: MAINTENANCE_MAX_DELAY_MS,
-            background_active: false, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default(), gate: GATE, vector_waiting: false,
+            background_active: false, maintenance_backoff: false, background_error: None, last_retrieve: RetrieveStats::default(), gate: GATE, phrase_min: PHRASE_MIN, vector_waiting: false,
             min_index_rows: MIN_INDEX_ROWS, recall_waiting: false, prune_at_ms: None, version_retention_ms: vectors::VERSION_RETENTION_MS, vector_matrix: true,
             visibility, read_generation, vector_error: None }
     }
@@ -352,6 +370,10 @@ impl Knowledge {
     #[doc(hidden)]
     pub fn set_gate(&mut self, gate: Gate) { self.gate = gate; }
 
+    /// Replaces PHRASE_MIN, for evaluations; 0 turns the phrase list off.
+    #[doc(hidden)]
+    pub fn set_phrase_min(&mut self, symbols: usize) { self.phrase_min = symbols; }
+
     /// Every full-text candidate and the `limit` nearest passages of a query with their raw
     /// signals, before thresholds, the coverage gate and fusion. Passages whose source lacks
     /// a hard identifier of the query are left out, as retrieve leaves them out.
@@ -422,6 +444,19 @@ impl Knowledge {
             rank.0 += 1.0 / (61 + position) as f64;
             rank.1 = Some(similarity);
         }
+        self.load(&mut loaded, ranks.keys().copied())?;
+        if !request.keyword && self.phrase_min > 0 {
+            // Passages that contain a long stretch of the question word for word form a third
+            // list, longest stretch first: the vector list misses them when the stretch is a
+            // small part of a long passage, and BM25 scores the words, not their order.
+            let phrase = crate::lexical::Phrase::new(&request.query);
+            if phrase.len() >= self.phrase_min {
+                let candidates = ranks.iter().filter_map(|(id, (score, _))| Some((*id, *score, loaded.chunks.get(id)?.0.text.as_str())));
+                for (position, id) in phrase_list(&phrase, self.phrase_min, candidates).into_iter().enumerate() {
+                    if let Some(rank) = ranks.get_mut(&id) { rank.0 += 1.0 / (61 + position) as f64; }
+                }
+            }
+        }
         let mut ranked: Vec<_> = ranks.into_iter().collect();
         ranked.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
         let mut hits: Vec<Evidence> = Vec::new();
@@ -430,7 +465,6 @@ impl Knowledge {
         let anchors = crate::store::identifier_anchors(&request.query);
         let mut anchored: HashMap<String, bool> = HashMap::new();
         let mut per_source: HashMap<String, usize> = HashMap::new();
-        self.load(&mut loaded, ranked.iter().map(|(id, _)| *id))?;
         let mut chunks = loaded.chunks;
         let identifiers = crate::lexical::identifiers(&request.query);
         if !identifiers.is_empty() {
@@ -1056,6 +1090,15 @@ mod tests {
         assert_eq!(QUALITY.judge(Some(QUALITY.similarity - 1e-9), Some(QUALITY.coverage - 1e-9)), MatchQuality::Weak);
         assert_eq!(QUALITY.judge(None, None), MatchQuality::Weak);
         assert_eq!((higher(None, Some(0.3)), higher(Some(0.5), Some(0.3)), higher(Some(0.2), None), higher(None, None)), (Some(0.3), Some(0.5), Some(0.2), None));
+    }
+
+    #[test]
+    fn the_phrase_list_puts_the_longest_stretch_first() {
+        let phrase = crate::lexical::Phrase::new("客户端上传日志时提示非法的会话请求");
+        let candidates = [(1, 0.5, "提示非法的会话请求"), (2, 0.1, "客户端上传日志时提示非法的会话请求"), (3, 0.9, "非法的会话请求出现"),
+            (4, 0.9, "会话请求"), (5, 0.8, "提示：非法的会话请求"), (6, 0.8, "提示非法的会话请求")];
+        assert_eq!(phrase_list(&phrase, 6, candidates.into_iter()), vec![2, 5, 6, 1, 3]);
+        assert_eq!(phrase_list(&phrase, 10, candidates.into_iter()), vec![2]);
     }
 
     #[test]

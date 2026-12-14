@@ -36,6 +36,8 @@ struct Args {
     #[arg(long, default_value_t = 10)] limit: usize,
     /// Indexes and queries without the light English stemming, to measure what it adds.
     #[arg(long)] no_stemming: bool,
+    /// Shortest exact phrase run for the phrase list instead of PHRASE_MIN; 0 turns the list off.
+    #[arg(long)] phrase_min: Option<usize>,
     /// Derives the retrieve admission rules (zhishu::knowledge::GATE) from the calibration
     /// split instead of evaluating: prints them, compares them with the compiled values and
     /// writes the per-query signals to --output.
@@ -207,6 +209,7 @@ fn main() -> Result<()> {
         if !args.apply_calibration { return Ok(()); }
         corpus.knowledge.set_gate(gate);
     }
+    if let Some(symbols) = args.phrase_min { corpus.knowledge.set_phrase_min(symbols); }
 
     // retrieve.default never reranks and retrieve.rerank always does, whatever the snapshot's
     // global setting; only the evaluation copy is changed.

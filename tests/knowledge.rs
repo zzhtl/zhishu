@@ -2,7 +2,7 @@
 #![cfg(feature = "server")]
 use std::time::{Duration, Instant};
 use serde_json::Value;
-use zhishu::{embedding, engine::Engine, knowledge::{GATE, Knowledge, QUALITY, types::{MatchQuality, RetrieveRequest}}, model::*, paths::Paths, protocol::*, store::Store};
+use zhishu::{embedding, engine::Engine, knowledge::{GATE, Knowledge, PHRASE_MIN, QUALITY, types::{MatchQuality, RetrieveRequest}}, model::*, paths::Paths, protocol::*, store::Store};
 
 fn directory() -> tempfile::TempDir {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-data");
@@ -754,6 +754,39 @@ fn retrieve_cuts_excerpts_and_selects_hit_fields_on_request() {
 }
 
 fn quality(retrieval: &Value) -> &str { retrieval["match_quality"].as_str().unwrap() }
+
+/// A passage that contains a long stretch of the question word for word joins a third fusion
+/// list, so it outranks a passage that is close in meaning but shares only a word; without
+/// the list the passage close in meaning wins. Keyword retrieval has no phrase list.
+#[test]
+fn exact_phrases_outrank_passages_that_only_share_their_meaning() {
+    let query = "客户端上传日志时提示非法的会话请求";
+    assert_eq!(zhishu::lexical::Phrase::new(query).len(), 17);
+    const { assert!(PHRASE_MIN <= 17) };
+    let mut fixture = Fixture::new();
+    // Far in meaning: a full-text candidate only, admitted because it holds every word.
+    let phrase = fixture.experience("会话失效", &[("网关日志：客户端上传日志时提示非法的会话请求，重新登录后恢复", 0.3)]);
+    // Close in meaning and sharing one word: first on the vector list, second on the full-text one.
+    let close = fixture.experience("日志轮转", &[("日志轮转配置", 0.95)]);
+    // Close in meaning only, so that the phrase passage is third on the vector list.
+    let other = fixture.experience("磁盘清理", &[("磁盘空间清理", 0.94)]);
+    assert_eq!(sources(&fixture.retrieve(query, 10)), vec![phrase.clone(), close.clone(), other.clone()]);
+    let keyword = |fixture: &mut Fixture| {
+        let retrieval = fixture.knowledge.retrieve(&RetrieveRequest { keyword: true, ..request(query, 10) }, None).unwrap();
+        retrieval.hits.iter().map(|hit| (hit.source_id.clone(), hit.relevance)).collect::<Vec<_>>()
+    };
+    let with_phrases = keyword(&mut fixture);
+    assert_eq!(with_phrases.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), vec![phrase.clone()]);
+    // The phrase passage holds all 17 symbols of the question: a minimum of 17 still counts,
+    // 18 does not; 0 turns the list off. Keyword retrieval is the same either way.
+    fixture.knowledge.set_phrase_min(17);
+    assert_eq!(sources(&fixture.retrieve(query, 10)), vec![phrase.clone(), close.clone(), other.clone()]);
+    fixture.knowledge.set_phrase_min(18);
+    assert_eq!(sources(&fixture.retrieve(query, 10)), vec![close.clone(), phrase.clone(), other.clone()]);
+    fixture.knowledge.set_phrase_min(0);
+    assert_eq!(sources(&fixture.retrieve(query, 10)), vec![close, phrase, other]);
+    assert_eq!(keyword(&mut fixture), with_phrases);
+}
 
 /// `match_quality` judges the best passage `retrieve` assembled: close enough in meaning
 /// (`QUALITY.similarity`) or containing enough of the query's words (`QUALITY.coverage`) is a

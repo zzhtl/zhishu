@@ -7,7 +7,7 @@
 //! purely alphabetic ASCII words get a light English stem (plural, past tense, -ing).
 //! The FTS5 tables store this analysed text, so any change here bumps `TOKENIZER_POLICY`
 //! and the stored text is rebuilt.
-use std::{borrow::Cow, collections::HashSet, sync::{LazyLock, atomic::{AtomicBool, Ordering}}};
+use std::{borrow::Cow, collections::{HashMap, HashSet}, sync::{LazyLock, atomic::{AtomicBool, Ordering}}};
 use rusqlite::{Connection, OptionalExtension, params};
 use crate::error::Result;
 
@@ -456,6 +456,74 @@ pub fn contains_phrase(haystack: &[&str], phrase: &[String]) -> bool {
     }
 }
 
+/// Query symbols beyond this many are not used for exact-phrase matching, which bounds the
+/// work per passage for pasted logs and long questions.
+pub const MAX_PHRASE_SYMBOLS: usize = 128;
+
+/// Calls `emit` for every symbol of exact-phrase matching: each Han character and each other
+/// alphanumeric run, lowercased and stemmed like the full-text index. Whitespace and
+/// punctuation are dropped, so a phrase matches across quotes, brackets and spacing.
+fn phrase_symbols(text: &str, emit: &mut dyn FnMut(&str)) {
+    let text = crate::embedding::normalize_punctuation(text);
+    let mut start = None;
+    for (index, character) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        let han = is_han(character);
+        let latin = !han && character.is_alphanumeric();
+        if let Some(begin) = start && !latin {
+            emit(&word(&text[begin..index]));
+            start = None;
+        }
+        if han { emit(&text[index..index + character.len_utf8()]); } else if latin && start.is_none() { start = Some(index); }
+    }
+}
+
+/// A query prepared for exact-phrase matching: where each of its symbols occurs.
+#[derive(Clone, Debug, Default)]
+pub struct Phrase { positions: HashMap<String, Vec<usize>>, len: usize }
+
+impl Phrase {
+    pub fn new(query: &str) -> Self {
+        let mut phrase = Self::default();
+        phrase_symbols(query, &mut |symbol| {
+            if phrase.len < MAX_PHRASE_SYMBOLS {
+                phrase.positions.entry(symbol.to_owned()).or_default().push(phrase.len);
+                phrase.len += 1;
+            }
+        });
+        phrase
+    }
+
+    /// The number of symbols of the query.
+    pub fn len(&self) -> usize { self.len }
+
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+
+    /// Length in symbols of the longest run of consecutive query symbols that `text` contains
+    /// in the same order without gaps.
+    pub fn longest(&self, text: &str) -> usize {
+        if self.len == 0 { return 0; }
+        // run[i]: length of the common run that ends at query symbol i and the current text
+        // symbol; only the positions set for the previous text symbol are non-zero.
+        let mut run = vec![0_usize; self.len];
+        let (mut touched, mut next): (Vec<usize>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
+        let mut best = 0;
+        phrase_symbols(text, &mut |symbol| {
+            next.clear();
+            if let Some(positions) = self.positions.get(symbol) {
+                next.extend(positions.iter().map(|&position| (position, if position > 0 { run[position - 1] } else { 0 } + 1)));
+            }
+            for &position in &touched { run[position] = 0; }
+            touched.clear();
+            for &(position, length) in &next {
+                run[position] = length;
+                touched.push(position);
+                best = best.max(length);
+            }
+        });
+        best
+    }
+}
+
 /// Reads the stored lexicon generation of a consumer (an index that applies lexicon changes).
 pub fn applied(connection: &Connection, key: &str) -> Result<Option<i64>> {
     Ok(connection.query_row("SELECT CAST(value AS INTEGER) FROM metadata WHERE key=?1", [key], |row| row.get(0)).optional()?)
@@ -518,6 +586,25 @@ mod tests {
         assert_eq!(analyze(&lexicon, "怎么设置 LimitNOFILE").all_expression(), "\"设置\" AND \"limitnofil\"");
         assert!(analyze(&lexicon, "what is it").units.is_empty());
         assert_eq!(analyze(&lexicon, "what is it").all_expression(), "\"what\" AND \"is\" AND \"it\"");
+    }
+
+    #[test]
+    fn phrases_match_consecutive_symbols_across_punctuation_and_inflection() {
+        let phrase = Phrase::new("客户端提示“非法的会话请求”怎么办");
+        assert_eq!(phrase.len(), 15);
+        assert_eq!(phrase.longest("日志里出现 非法的 会话请求，随后断开"), 7);
+        assert_eq!(phrase.longest("会话请求非法"), 4);
+        assert_eq!(phrase.longest("提示内容"), 2);
+        assert_eq!(phrase.longest(""), 0);
+        // Repeated symbols restart the run instead of extending a stale one.
+        assert_eq!(Phrase::new("a a a").longest("a a b a a a a"), 3);
+        assert_eq!(Phrase::new("的的的").longest("的的x的"), 2);
+        // Words are lowercased and stemmed like the full-text index; punctuation is ignored.
+        let english = Phrase::new("Connection refused while uploading files");
+        assert_eq!(english.longest("the CONNECTIONS were refused, while upload of files..."), 3);
+        assert_eq!(english.longest("connection-refused"), 2);
+        assert_eq!(Phrase::new(&"字".repeat(500)).len(), MAX_PHRASE_SYMBOLS);
+        assert!(Phrase::new("“”？！").is_empty());
     }
 
     #[test]
