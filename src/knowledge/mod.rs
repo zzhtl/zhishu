@@ -280,6 +280,10 @@ impl Knowledge {
         Ok(())
     }
 
+    /// Whether the vector table's in-memory copy was read again since the last call (see
+    /// `Vectors::take_matrix_reloaded`).
+    pub fn take_matrix_reloaded(&mut self) -> bool { self.vectors.as_mut().is_some_and(Vectors::take_matrix_reloaded) }
+
     /// Read side: ends the snapshot `begin_read` started.
     pub fn end_read(&mut self) {
         if self.read_generation.is_some() && !self.db.connection.is_autocommit() { let _ = self.db.connection.execute_batch("COMMIT"); }

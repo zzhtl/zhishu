@@ -133,6 +133,8 @@ pub struct Vectors {
     /// Exact-mode copy of the table version the handle reads; see `Matrix`.
     matrix: Option<Matrix>,
     matrix_enabled: bool,
+    /// Whether `matrix` was read again since `take_matrix_reloaded`.
+    matrix_reloaded: bool,
 }
 
 /// The rows of one table version in memory, for exact queries on tables below the IVF
@@ -191,8 +193,13 @@ impl Vectors {
         let Some((table, created)) = opened else { return Ok(None); };
         let indexed_columns = runtime.block_on(table.list_indices()).map_err(index_error)?.into_iter().flat_map(|index| index.columns).collect();
         Ok(Some(Self { runtime, table, maintenance: None, pruning: None, prune_due_ms: None, created, indexed_columns, nprobes: LEGACY_NPROBES, exact: true,
-            min_index_rows: MIN_INDEX_ROWS, retention_ms: VERSION_RETENTION_MS, matrix: None, matrix_enabled: true }))
+            min_index_rows: MIN_INDEX_ROWS, retention_ms: VERSION_RETENTION_MS, matrix: None, matrix_enabled: true, matrix_reloaded: false }))
     }
+
+    /// Whether the in-memory copy (`Matrix`) was read again since the last call. The memory of
+    /// the previous copy and of reading the new one is then free, but glibc keeps it resident
+    /// until `heap::trim`.
+    pub fn take_matrix_reloaded(&mut self) -> bool { std::mem::take(&mut self.matrix_reloaded) }
 
     /// Moves a query handle to the latest committed version of the table.
     pub fn refresh(&mut self) -> Result<()> {
@@ -312,6 +319,7 @@ impl Vectors {
         let version = self.runtime.block_on(self.table.version()).map_err(index_error)?;
         if self.matrix.as_ref().is_none_or(|matrix| matrix.version != version) {
             self.matrix = None;
+            self.matrix_reloaded = true;
             self.matrix = self.runtime.block_on(read_matrix(&self.table, self.min_index_rows)).map_err(index_error)?;
         }
         let Some(rows) = self.matrix.as_ref().and_then(|matrix| matrix.rows.as_ref()) else { return Ok(None); };
@@ -737,6 +745,23 @@ mod tests {
                 assert_eq!(copied, vectors.scan(query, &request, ids.len(), Some(&ids)).unwrap(), "{step}: similarities of query {number}, {project:?} {kind:?} {tags:?}");
             }
         }
+    }
+
+    #[test]
+    fn reading_the_copy_again_is_reported_once() {
+        let dir = directory();
+        let mut vectors = Vectors::open(dir.path()).unwrap();
+        vectors.upsert(&rows(0..10, 4)).unwrap();
+        let query = rows(3..4, 4).remove(0).vector;
+        assert!(!vectors.take_matrix_reloaded());
+        vectors.search(&query, &request(true), 3).unwrap();
+        assert!(vectors.take_matrix_reloaded(), "the first exact query reads the copy");
+        assert!(!vectors.take_matrix_reloaded(), "and is reported once");
+        vectors.search(&query, &request(true), 3).unwrap();
+        assert!(!vectors.take_matrix_reloaded(), "the same version keeps its copy");
+        vectors.upsert(&rows(10..11, 4)).unwrap();
+        vectors.search(&query, &request(true), 3).unwrap();
+        assert!(vectors.take_matrix_reloaded(), "a new version is read again");
     }
 
     #[test]

@@ -183,6 +183,10 @@ impl Engine {
             keyword: false, exact: false, context: 0, rerank: Some(false) };
         let result = self.retrieve(&request);
         self.query_vectors.clear();
+        // Loading the model and reading the vector table's in-memory copy leave freed memory
+        // behind; this trim covers the copy just read.
+        self.knowledge.take_matrix_reloaded();
+        crate::heap::trim();
         result.map(|_| ())
     }
 
@@ -366,7 +370,7 @@ impl Engine {
 
     #[cfg(feature = "server")]
     pub fn background(&mut self) {
-        if self.reranker.release_if_idle(crate::rerank::RELEASE_IDLE) { trim_heap(); }
+        if self.reranker.release_if_idle(crate::rerank::RELEASE_IDLE) { crate::heap::trim(); }
         if !self.knowledge.background_due() { return; }
         let needs_model = self.knowledge.needs_model().unwrap_or(false);
         if needs_model && self.embedder.is_none()
@@ -387,25 +391,18 @@ impl Engine {
     }
 
     /// Releases models that sat idle: the reranker, and on the writer its embedding model
-    /// after `WRITER_MODEL_IDLE`; the read side keeps its embedding model for queries.
+    /// after `WRITER_MODEL_IDLE`; the read side keeps its embedding model for queries. Then
+    /// hands the freed memory back to the system, on the read side also after it read a new
+    /// version of the vector table into memory.
     pub fn release_idle(&mut self) {
         #[cfg(feature = "server")]
         let mut released = self.reranker.release_if_idle(crate::rerank::RELEASE_IDLE);
+        #[cfg(feature = "server")]
+        if self.reader && self.knowledge.take_matrix_reloaded() { released = true; }
         #[cfg(not(feature = "server"))]
         let mut released = false;
         if !self.reader && self.embedder.is_some() && self.model_used.elapsed() >= WRITER_MODEL_IDLE { self.embedder = None; released = true; }
-        if released { trim_heap(); }
-    }
-}
-
-/// Hands the memory of a released model back to the system. glibc keeps freed blocks in its
-/// per-thread arenas, where most of a model's memory would otherwise stay resident.
-fn trim_heap() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" { fn malloc_trim(pad: usize) -> std::ffi::c_int; }
-        // SAFETY: malloc_trim takes no pointers and may be called from any thread at any time.
-        unsafe { malloc_trim(0); }
+        if released { crate::heap::trim(); }
     }
 }
 

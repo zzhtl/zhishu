@@ -4,6 +4,7 @@ pub mod daemon;
 pub mod embedding;
 pub mod engine;
 pub mod error;
+pub mod heap;
 #[cfg(target_os = "linux")]
 pub mod install;
 pub mod lexical;
