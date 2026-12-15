@@ -42,7 +42,8 @@ fn real_model_preserves_long_utf8_body_and_rejects_oversized_queries() {
 /// The embedding pipeline must compute bit for bit what fastembed's `TextEmbedding` computed
 /// for the pinned model: stored vectors stay valid and retrieval does not move. Compares
 /// queries (batch 1), unified-index passages (batch 4) and experience chunks (batch 8), with
-/// the word-embedding table mapped from model.onnx and with it copied into memory.
+/// the word-embedding table mapped from model.onnx, with it copied into memory, and with
+/// ONNX Runtime's arena shrunk after every inference as on the writer.
 /// `ZHISHU_PARITY_TEXTS` may name a JSON file `{"queries": [...], "passages": [...]}` with
 /// more texts; the SHA-256 of all vectors is printed for comparison across builds.
 #[cfg(feature = "server")]
@@ -81,12 +82,13 @@ fn real_model_matches_fastembed_bit_for_bit() {
     let passage_reference = reference.embed(passages.clone(), Some(4)).unwrap();
     let input = ExperienceInput { title: "长正文".into(), applicability: "所有租户".into(), body: "缓存键必须包含租户标识。".repeat(300), ..Default::default() };
 
-    // The word-embedding table mapped from model.onnx, and copied as fastembed did.
+    // The word-embedding table mapped from model.onnx, copied as fastembed did, and mapped
+    // with the arena shrunk.
     let tokenizer = SharedTokenizer::default();
-    for options in [LoadOptions::default(), LoadOptions { mapped_table: None }] {
+    for options in [LoadOptions::default(), LoadOptions { mapped_table: None, ..Default::default() }, LoadOptions { shrink_arena: true, ..Default::default() }] {
         let mut embedder = Embedder::load_with(&directory, &tokenizer, options).unwrap();
         assert_eq!(embedder.word_table_mapped(), options.mapped_table.is_some());
-        let label = if embedder.word_table_mapped() { "mapped" } else { "copied" };
+        let label = match (embedder.word_table_mapped(), options.shrink_arena) { (true, false) => "mapped", (false, _) => "copied", (true, true) => "mapped, shrunk" };
         let ours: Vec<Vec<f32>> = queries.iter().map(|query| embedder.query(query).unwrap()).collect();
         assert_eq!(bits(&ours), bits(&query_reference), "{label}: query vectors differ");
         println!("{label}: queries {} sha256 {}", ours.len(), digest(&ours));
@@ -111,7 +113,7 @@ fn real_model_maps_the_word_table_and_falls_back_to_a_copy() {
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/validation/model");
     static ELSEWHERE: zhishu::onnx::Table = zhishu::onnx::Table { name: "no.such.initializer", dims: &[250_037, 384] };
     let tokenizer = SharedTokenizer::default();
-    let mut copied = Embedder::load_with(&directory, &tokenizer, LoadOptions { mapped_table: Some(&ELSEWHERE) }).unwrap();
+    let mut copied = Embedder::load_with(&directory, &tokenizer, LoadOptions { mapped_table: Some(&ELSEWHERE), ..Default::default() }).unwrap();
     assert!(!copied.word_table_mapped(), "a missing initializer falls back to copying the model");
     let before = anonymous_memory();
     let mut mapped = Embedder::load_with(&directory, &tokenizer, LoadOptions::default()).unwrap();
@@ -129,6 +131,31 @@ fn anonymous_memory() -> u64 {
     std::fs::read_to_string("/proc/self/status").ok().and_then(|status| status.lines().find_map(|line| line.strip_prefix("RssAnon:")
         .and_then(|value| value.trim().trim_end_matches("kB").trim().parse::<u64>().ok()))).map_or(0, |kilobytes| kilobytes << 10)
 }
+
+/// The writer shrinks ONNX Runtime's arena after every inference (`LoadOptions::shrink_arena`):
+/// otherwise the working memory of a batch of long passages stays allocated for the next one.
+#[cfg(all(feature = "server", target_os = "linux"))]
+#[test]
+#[ignore = "requires the pinned model at .local/validation/model; run after zhishu init"]
+fn real_model_shrinking_the_arena_hands_back_inference_memory() {
+    let _serial = serial();
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/validation/model");
+    let tokenizer = SharedTokenizer::default();
+    // About 490 tokens each, near the model window, in two batches of four.
+    let passages: Vec<String> = (0..8).map(|number| format!("passage: Notes {number}\n{}", "the ".repeat(480))).collect();
+    let mut retained = Vec::new();
+    for shrink_arena in [true, false] {
+        let mut embedder = Embedder::load_with(&directory, &tokenizer, LoadOptions { shrink_arena, ..Default::default() }).unwrap();
+        embedder.query("warm up").unwrap();
+        let before = anonymous_memory();
+        embedder.passages(passages.clone()).unwrap();
+        retained.push(anonymous_memory().saturating_sub(before) >> 20);
+    }
+    println!("anonymous memory left after the passages: {} MB shrunk, {} MB kept", retained[0], retained[1]);
+    assert!(retained[1] >= 100, "the passages must fill the arena: only {} MB kept without shrinking", retained[1]);
+    assert!(retained[0] < 50, "{} MB stayed allocated after shrinking the arena", retained[0]);
+}
+
 /// ONNX Runtime maps model.onnx while a model is loaded, so installing the model must never
 /// rewrite a file in place: a mapped file changed or truncated under a running process makes
 /// its reads fault. `install_model` writes each file beside the target and renames it over.

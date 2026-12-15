@@ -109,7 +109,11 @@ impl Engine {
     fn model(&mut self) -> Result<&mut Embedder> {
         self.store.check_model(embedding::FINGERPRINT)?;
         self.model_used = Instant::now();
-        if self.embedder.is_none() { self.embedder = Some(Embedder::load_with(&self.paths.model(), &self.shared.tokenizer, embedding::LoadOptions::default())?); }
+        if self.embedder.is_none() {
+            // The writer embeds batches of long passages; queries leave little in the arena.
+            let options = embedding::LoadOptions { shrink_arena: !self.reader, ..Default::default() };
+            self.embedder = Some(Embedder::load_with(&self.paths.model(), &self.shared.tokenizer, options)?);
+        }
         self.embedder.as_mut().ok_or_else(|| Error::Internal("Model initialization failed".into()))
     }
 

@@ -1,7 +1,7 @@
 use std::{fs::File, io::{Read, Write}, path::{Path, PathBuf}, sync::{Arc, Mutex, Weak}, time::Duration};
 use fastembed::{OutputKey, Pooling, SingleBatchOutput};
 use ndarray::Array2;
-use ort::{session::{Session, builder::GraphOptimizationLevel}, value::Value};
+use ort::{session::{RunOptions, Session, builder::GraphOptimizationLevel}, value::Value};
 use sha2::{Digest, Sha256};
 use tokenizers::{AddedToken, PaddingParams, PaddingStrategy, Tokenizer};
 use crate::{error::{Error, Result}, model::{EmbeddedChunk, ExperienceInput}, onnx, store::validate_vector};
@@ -176,10 +176,15 @@ pub struct LoadOptions {
     /// memory (by default the word-embedding table), or None to copy the whole model. When
     /// the file does not have the expected layout the model is copied, with a log line.
     pub mapped_table: Option<&'static onnx::Table>,
+    /// Whether ONNX Runtime hands its working memory back after every inference instead of
+    /// keeping it for the next one. Batches of long passages leave about 200 MB in ONNX
+    /// Runtime's arena otherwise; shrinking costs well under 1% of the inference time, while
+    /// short queries keep their arena small anyway.
+    pub shrink_arena: bool,
 }
 
 impl Default for LoadOptions {
-    fn default() -> Self { Self { mapped_table: Some(&onnx::WORD_EMBEDDINGS) } }
+    fn default() -> Self { Self { mapped_table: Some(&onnx::WORD_EMBEDDINGS), shrink_arena: false } }
 }
 
 /// The pinned embedding model. It computes exactly what fastembed 7.1.1's `TextEmbedding`
@@ -193,6 +198,8 @@ pub struct Embedder {
     token_type_ids: bool,
     /// Whether ONNX Runtime maps the word-embedding table from model.onnx.
     mapped: bool,
+    /// Run options that shrink the CPU arena after each inference (`LoadOptions::shrink_arena`).
+    shrink: Option<RunOptions>,
 }
 
 impl Embedder {
@@ -221,7 +228,12 @@ impl Embedder {
         let mapped = session.is_some();
         let session = match session { Some(session) => session, None => session_builder()?.commit_from_memory(&model).map_err(unavailable)? };
         let token_type_ids = session.inputs().iter().any(|input| input.name() == "token_type_ids");
-        Ok(Self { tokenizer: tokenizer.get(directory)?, session, token_type_ids, mapped })
+        let shrink = if options.shrink_arena {
+            let mut run = RunOptions::new().map_err(unavailable)?;
+            run.set("memory.enable_memory_arena_shrinkage", "cpu:0").map_err(unavailable)?;
+            Some(run)
+        } else { None };
+        Ok(Self { tokenizer: tokenizer.get(directory)?, session, token_type_ids, mapped, shrink })
     }
 
     /// Whether ONNX Runtime maps the word-embedding table from model.onnx rather than
@@ -253,8 +265,8 @@ impl Embedder {
                 "attention_mask" => Value::from_array(attention_mask.clone()).map_err(|error| internal(&error))?,
             ];
             if self.token_type_ids { inputs.push(("token_type_ids".into(), Value::from_array(array(types)?).map_err(|error| internal(&error))?.into())); }
-            let outputs = self.session.run(inputs).map_err(|error| internal(&error))?
-                .into_iter().map(|(name, value)| (name.to_string(), value)).collect();
+            let outputs = match &self.shrink { Some(run) => self.session.run_with_options(inputs, run), None => self.session.run(inputs) }
+                .map_err(|error| internal(&error))?.into_iter().map(|(name, value)| (name.to_string(), value)).collect();
             let pooled = SingleBatchOutput { outputs, attention_mask_array: attention_mask }
                 .select_and_pool_output(&OUTPUTS, Some(Pooling::Mean)).map_err(|error| internal(&error))?;
             for row in pooled.rows() {
