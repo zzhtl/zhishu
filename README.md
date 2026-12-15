@@ -27,6 +27,8 @@ cargo build --release --bins
 
 离线安装模型：将已初始化的 `model/` 目录完整复制到目标机器，执行 `zhishu init --offline-model /path/to/model`。程序校验每个文件的 SHA-256，不接受不同模型冒充同一向量空间。模型版本与校验值见 [模型清单](assets/model-manifest.json)。
 
+运行中的进程映射读取 `model/onnx/model.onnx`。更换模型文件请用 `zhishu init` 或 `--offline-model`（先写临时文件再改名覆盖）；不要原地覆盖正在使用的文件，否则进程会因 SIGBUS 退出。详见[服务器文档](docs/server.md#资源恢复与升级)。
+
 安装后不指定 `--data-dir` 时，使用操作系统的用户数据目录；`zhishu status` 返回实际位置。首次命令按需启动一个本机后台进程，空闲 300 秒后退出释放模型内存（启动它的命令设置环境变量 `ZHISHU_DAEMON_IDLE_SECONDS` 时改用该秒数）；`zhishu daemon stop` 可提前退出。每个数据目录独立、同时仅有一个后台进程。
 
 ### 可选：本地重排模型

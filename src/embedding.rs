@@ -4,7 +4,7 @@ use ndarray::Array2;
 use ort::{session::{Session, builder::GraphOptimizationLevel}, value::Value};
 use sha2::{Digest, Sha256};
 use tokenizers::{AddedToken, PaddingParams, PaddingStrategy, Tokenizer};
-use crate::{error::{Error, Result}, model::{EmbeddedChunk, ExperienceInput}, store::validate_vector};
+use crate::{error::{Error, Result}, model::{EmbeddedChunk, ExperienceInput}, onnx, store::validate_vector};
 
 pub const MODEL_REVISION: &str = "614241f622f53c4eeff9890bdc4f31cfecc418b3";
 pub const FINGERPRINT: &str = "multilingual-e5-small:614241f622f53c4eeff9890bdc4f31cfecc418b3:fp32:mean:l2:passage-title-context:448:64:v1";
@@ -166,32 +166,67 @@ impl SharedTokenizer {
 const OUTPUTS: &[OutputKey] = &[OutputKey::OnlyOne, OutputKey::ByName("text_embeds"), OutputKey::ByName("last_hidden_state"),
     OutputKey::ByName("sentence_embedding")];
 
+/// Size of the pinned onnx/model.onnx (see `MODEL_FILES`).
+const MODEL_BYTES: u64 = 470_268_510;
+
+/// How `Embedder::load_with` loads the model.
+#[derive(Clone, Copy)]
+pub struct LoadOptions {
+    /// The initializer ONNX Runtime maps from model.onnx instead of copying it into its own
+    /// memory (by default the word-embedding table), or None to copy the whole model. When
+    /// the file does not have the expected layout the model is copied, with a log line.
+    pub mapped_table: Option<&'static onnx::Table>,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self { Self { mapped_table: Some(&onnx::WORD_EMBEDDINGS) } }
+}
+
 /// The pinned embedding model. It computes exactly what fastembed 7.1.1's `TextEmbedding`
 /// computed for it (mean pooling, L2 normalisation, the same tokenizer settings and ONNX
-/// Runtime session options), but owns its parts, so that models can share a tokenizer.
+/// Runtime session options), but owns its parts, so that models can share a tokenizer and
+/// ONNX Runtime can map the word-embedding table from the model file.
 pub struct Embedder {
     tokenizer: Arc<Tokenizer>,
     session: Session,
     /// Whether the model takes `token_type_ids` as an input.
     token_type_ids: bool,
+    /// Whether ONNX Runtime maps the word-embedding table from model.onnx.
+    mapped: bool,
 }
 
 impl Embedder {
-    pub fn load(directory: &Path) -> Result<Self> { Self::load_shared(directory, &SharedTokenizer::default()) }
+    pub fn load(directory: &Path) -> Result<Self> { Self::load_with(directory, &SharedTokenizer::default(), LoadOptions::default()) }
 
     /// Loads the model with the tokenizer `tokenizer` holds, loading that first if needed.
-    pub fn load_shared(directory: &Path, tokenizer: &SharedTokenizer) -> Result<Self> {
+    pub fn load_with(directory: &Path, tokenizer: &SharedTokenizer, options: LoadOptions) -> Result<Self> {
         verify_model(directory)?;
-        let unavailable = |error: ort::Error| Error::ModelUnavailable(error.to_string());
-        let session = Session::builder().map_err(unavailable)?
-            .with_optimization_level(GraphOptimizationLevel::Level3).map_err(|error| unavailable(error.into()))?
-            .with_intra_threads(2).map_err(|error| unavailable(error.into()))?
-            .with_config_entry("session.intra_op.allow_spinning", "0").map_err(|error| unavailable(error.into()))?
-            .with_config_entry("session.inter_op.allow_spinning", "0").map_err(|error| unavailable(error.into()))?
-            .commit_from_memory(&std::fs::read(directory.join("onnx/model.onnx"))?).map_err(unavailable)?;
+        let path = directory.join("onnx/model.onnx");
+        // SAFETY: a read-only mapping, alive only while the session is built. The model files
+        // are replaced by rename (`install_model`), never rewritten in place: a file truncated
+        // under a running process would make its reads fault (see docs/server.md).
+        let model = unsafe { memmap2::Mmap::map(&File::open(&path)?)? };
+        let mut session = None;
+        if let Some(table) = options.mapped_table {
+            match external_model(&model, &path, table) {
+                Ok((proto, folder)) => match session_builder().and_then(|builder| builder
+                    .with_config_entry("session.model_external_initializers_file_folder_path", folder).map_err(|error| unavailable(error.into()))?
+                    .commit_from_memory(&proto).map_err(unavailable)) {
+                    Ok(built) => session = Some(built),
+                    Err(error) => eprintln!("Embedding model: {} copied into memory, ONNX Runtime did not load it mapped: {error}", table.name),
+                },
+                Err(reason) => eprintln!("Embedding model: {} copied into memory, model.onnx is not laid out as expected: {reason}", table.name),
+            }
+        }
+        let mapped = session.is_some();
+        let session = match session { Some(session) => session, None => session_builder()?.commit_from_memory(&model).map_err(unavailable)? };
         let token_type_ids = session.inputs().iter().any(|input| input.name() == "token_type_ids");
-        Ok(Self { tokenizer: tokenizer.get(directory)?, session, token_type_ids })
+        Ok(Self { tokenizer: tokenizer.get(directory)?, session, token_type_ids, mapped })
     }
+
+    /// Whether ONNX Runtime maps the word-embedding table from model.onnx rather than
+    /// holding a copy (see `LoadOptions`).
+    pub fn word_table_mapped(&self) -> bool { self.mapped }
 
     /// Embeds `texts` in batches of `batch_size`, as fastembed's `TextEmbedding::embed` did:
     /// each batch padded to its longest text, mean-pooled over the attention mask, and
@@ -394,6 +429,27 @@ pub enum PassageContext<'a> {
     Experience { applicability: &'a str, tags: &'a [String] },
 }
 
+fn unavailable(error: ort::Error) -> Error { Error::ModelUnavailable(error.to_string()) }
+
+/// The ONNX Runtime session options fastembed 7.1.1 used for the model.
+fn session_builder() -> Result<ort::session::builder::SessionBuilder> {
+    Session::builder().map_err(unavailable)?
+        .with_optimization_level(GraphOptimizationLevel::Level3).map_err(|error| unavailable(error.into()))?
+        .with_intra_threads(2).map_err(|error| unavailable(error.into()))?
+        .with_config_entry("session.intra_op.allow_spinning", "0").map_err(|error| unavailable(error.into()))?
+        .with_config_entry("session.inter_op.allow_spinning", "0").map_err(|error| unavailable(error.into()))
+}
+
+/// The model at `path` with `table` as external data in the same file, and the folder ONNX
+/// Runtime resolves that file in; or why the file is not laid out as expected.
+fn external_model(model: &[u8], path: &Path, table: &onnx::Table) -> std::result::Result<(Vec<u8>, String), String> {
+    if model.len() as u64 != MODEL_BYTES { return Err(format!("{} bytes, expected {MODEL_BYTES}", model.len())); }
+    let (Some(folder), Some(name)) = (path.parent().and_then(Path::to_str), path.file_name().and_then(|name| name.to_str())) else {
+        return Err("the model path is not UTF-8".into());
+    };
+    Ok((onnx::external_table(model, name, table)?, folder.to_owned()))
+}
+
 /// The tokenizer as fastembed 7.1.1's `load_tokenizer` set it up for a 512-token model,
 /// without truncation: callers check the model window themselves.
 fn load_tokenizer(directory: &Path) -> Result<Tokenizer> {
@@ -475,6 +531,12 @@ mod tests {
         let long = vec!["hello"; 600].join(" ");
         assert_eq!(tokenizer.encode(long.as_str(), true).unwrap().len(), 600);
         assert!(tokenizer.get_added_vocabulary().is_special_token("<mask>"));
+    }
+
+    #[test]
+    fn a_model_file_of_another_size_is_not_mapped() {
+        let error = external_model(&[0; 64], Path::new("model/onnx/model.onnx"), &onnx::WORD_EMBEDDINGS).unwrap_err();
+        assert!(error.contains("64 bytes"), "{error}");
     }
 
     #[test]

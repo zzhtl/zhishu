@@ -8,6 +8,7 @@ pub mod error;
 pub mod install;
 pub mod lexical;
 pub mod model;
+pub mod onnx;
 pub mod paths;
 pub mod protocol;
 pub mod store;

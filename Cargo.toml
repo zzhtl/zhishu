@@ -29,6 +29,8 @@ fastembed = { version = "=7.1.1", default-features = false, features = ["ort-dow
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "api-24"] }
 tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
 ndarray = { version = "0.17", default-features = false }
+# Reads model.onnx without copying it; see onnx.rs.
+memmap2 = "0.9"
 fs2 = "0.4"
 interprocess = "2.4"
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }

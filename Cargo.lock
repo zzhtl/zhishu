@@ -9152,6 +9152,7 @@ dependencies = [
  "lance",
  "lance-linalg",
  "lancedb",
+ "memmap2",
  "ndarray 0.17.2",
  "ort",
  "pdf-extract",

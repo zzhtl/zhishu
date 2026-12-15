@@ -19,8 +19,9 @@ pub struct Shared {
 }
 
 /// The writer's embedding model serves writes and background work only (the read side has
-/// its own for queries); it is released after this long without such work. One loaded model
-/// takes about 1 GB of memory.
+/// its own for queries); it is released after this long without such work. Besides the
+/// tokenizer, which both sides share, and the word-embedding table, which ONNX Runtime maps
+/// from the model file, one loaded model holds about 100 MB plus its working memory.
 const WRITER_MODEL_IDLE: Duration = Duration::from_secs(300);
 
 /// The retrieval a resident service runs once at startup (`Engine::warm_up`): Chinese and
@@ -108,7 +109,7 @@ impl Engine {
     fn model(&mut self) -> Result<&mut Embedder> {
         self.store.check_model(embedding::FINGERPRINT)?;
         self.model_used = Instant::now();
-        if self.embedder.is_none() { self.embedder = Some(Embedder::load_shared(&self.paths.model(), &self.shared.tokenizer)?); }
+        if self.embedder.is_none() { self.embedder = Some(Embedder::load_with(&self.paths.model(), &self.shared.tokenizer, embedding::LoadOptions::default())?); }
         self.embedder.as_mut().ok_or_else(|| Error::Internal("Model initialization failed".into()))
     }
 
