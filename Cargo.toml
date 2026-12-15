@@ -24,6 +24,11 @@ chrono = { version = "0.4", optional = true, default-features = false, features 
 directories = "6"
 eframe = { version = "0.34", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 fastembed = { version = "=7.1.1", default-features = false, features = ["ort-download-binaries-rustls-tls"] }
+# The embedding pipeline runs the pinned model on fastembed's ONNX Runtime and tokenizer
+# directly (see embedding.rs), so that the query and write sides can share one tokenizer.
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "api-24"] }
+tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
+ndarray = { version = "0.17", default-features = false }
 fs2 = "0.4"
 interprocess = "2.4"
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }

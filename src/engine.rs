@@ -14,6 +14,8 @@ pub struct Shared {
     /// which may remember a failed load.
     #[cfg(feature = "server")]
     rerank_installs: AtomicU64,
+    /// The tokenizer both sides' embedding models use.
+    tokenizer: embedding::SharedTokenizer,
 }
 
 /// The writer's embedding model serves writes and background work only (the read side has
@@ -70,7 +72,7 @@ impl Engine {
         #[cfg(feature = "server")]
         let reranker = crate::rerank::Reranker::new(crate::rerank::model_dir(&paths));
         #[cfg(feature = "server")]
-        let shared = Arc::new(Shared { visibility: knowledge.visibility(), rerank_installs: AtomicU64::new(0) });
+        let shared = Arc::new(Shared { visibility: knowledge.visibility(), rerank_installs: AtomicU64::new(0), tokenizer: Default::default() });
         #[cfg(not(feature = "server"))]
         let shared = Arc::new(Shared::default());
         Ok(Self { store, paths, shared, reader: false, #[cfg(feature = "server")] rerank_installs: 0, embedder: None, model_used: Instant::now(), query_vectors: Default::default(),
@@ -106,7 +108,7 @@ impl Engine {
     fn model(&mut self) -> Result<&mut Embedder> {
         self.store.check_model(embedding::FINGERPRINT)?;
         self.model_used = Instant::now();
-        if self.embedder.is_none() { self.embedder = Some(Embedder::load(&self.paths.model())?); }
+        if self.embedder.is_none() { self.embedder = Some(Embedder::load_shared(&self.paths.model(), &self.shared.tokenizer)?); }
         self.embedder.as_mut().ok_or_else(|| Error::Internal("Model initialization failed".into()))
     }
 

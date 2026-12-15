@@ -1,6 +1,9 @@
-use std::{fs::File, io::{Read, Write}, path::{Path, PathBuf}, time::Duration};
-use fastembed::{InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel};
+use std::{fs::File, io::{Read, Write}, path::{Path, PathBuf}, sync::{Arc, Mutex, Weak}, time::Duration};
+use fastembed::{OutputKey, Pooling, SingleBatchOutput};
+use ndarray::Array2;
+use ort::{session::{Session, builder::GraphOptimizationLevel}, value::Value};
 use sha2::{Digest, Sha256};
+use tokenizers::{AddedToken, PaddingParams, PaddingStrategy, Tokenizer};
 use crate::{error::{Error, Result}, model::{EmbeddedChunk, ExperienceInput}, store::validate_vector};
 
 pub const MODEL_REVISION: &str = "614241f622f53c4eeff9890bdc4f31cfecc418b3";
@@ -140,25 +143,90 @@ pub fn hash_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}",hasher.finalize()))
 }
 
-pub struct Embedder { model: TextEmbedding }
+/// The tokenizer of the pinned model, shared by the embedding models of one process: the
+/// multilingual vocabulary takes about 250 MB, as much as the rest of a model without its
+/// word-embedding table. It is loaded by the first model that needs it and dropped with
+/// the last one.
+#[derive(Default)]
+pub struct SharedTokenizer(Mutex<Weak<Tokenizer>>);
+
+impl SharedTokenizer {
+    fn get(&self, directory: &Path) -> Result<Arc<Tokenizer>> {
+        // Held while loading, so that two models starting together load one tokenizer.
+        let mut slot = self.0.lock().map_err(|_| Error::Internal("Tokenizer lock poisoned".into()))?;
+        if let Some(tokenizer) = slot.upgrade() { return Ok(tokenizer); }
+        let tokenizer = Arc::new(load_tokenizer(directory)?);
+        *slot = Arc::downgrade(&tokenizer);
+        Ok(tokenizer)
+    }
+}
+
+/// The output precedence of fastembed's text embeddings (`OUTPUT_TYPE_PRECEDENCE`, which
+/// fastembed does not export).
+const OUTPUTS: &[OutputKey] = &[OutputKey::OnlyOne, OutputKey::ByName("text_embeds"), OutputKey::ByName("last_hidden_state"),
+    OutputKey::ByName("sentence_embedding")];
+
+/// The pinned embedding model. It computes exactly what fastembed 7.1.1's `TextEmbedding`
+/// computed for it (mean pooling, L2 normalisation, the same tokenizer settings and ONNX
+/// Runtime session options), but owns its parts, so that models can share a tokenizer.
+pub struct Embedder {
+    tokenizer: Arc<Tokenizer>,
+    session: Session,
+    /// Whether the model takes `token_type_ids` as an input.
+    token_type_ids: bool,
+}
 
 impl Embedder {
-    pub fn load(directory: &Path) -> Result<Self> {
+    pub fn load(directory: &Path) -> Result<Self> { Self::load_shared(directory, &SharedTokenizer::default()) }
+
+    /// Loads the model with the tokenizer `tokenizer` holds, loading that first if needed.
+    pub fn load_shared(directory: &Path, tokenizer: &SharedTokenizer) -> Result<Self> {
         verify_model(directory)?;
-        let files = TokenizerFiles {
-            tokenizer_file: std::fs::read(directory.join("tokenizer.json"))?,
-            config_file: std::fs::read(directory.join("config.json"))?,
-            special_tokens_map_file: std::fs::read(directory.join("special_tokens_map.json"))?,
-            tokenizer_config_file: std::fs::read(directory.join("tokenizer_config.json"))?,
-        };
-        let user_model = UserDefinedEmbeddingModel::new(std::fs::read(directory.join("onnx/model.onnx"))?,files).with_pooling(Pooling::Mean);
-        let mut model = TextEmbedding::try_new_from_user_defined(user_model,
-            InitOptionsUserDefined::new().with_max_length(512).with_intra_threads(2)
-                .with_session_config("session.intra_op.allow_spinning","0")
-                .with_session_config("session.inter_op.allow_spinning","0"))
-            .map_err(|e| Error::ModelUnavailable(e.to_string()))?;
-        model.tokenizer.with_truncation(None).map_err(|e| Error::Internal(e.to_string()))?;
-        Ok(Self { model })
+        let unavailable = |error: ort::Error| Error::ModelUnavailable(error.to_string());
+        let session = Session::builder().map_err(unavailable)?
+            .with_optimization_level(GraphOptimizationLevel::Level3).map_err(|error| unavailable(error.into()))?
+            .with_intra_threads(2).map_err(|error| unavailable(error.into()))?
+            .with_config_entry("session.intra_op.allow_spinning", "0").map_err(|error| unavailable(error.into()))?
+            .with_config_entry("session.inter_op.allow_spinning", "0").map_err(|error| unavailable(error.into()))?
+            .commit_from_memory(&std::fs::read(directory.join("onnx/model.onnx"))?).map_err(unavailable)?;
+        let token_type_ids = session.inputs().iter().any(|input| input.name() == "token_type_ids");
+        Ok(Self { tokenizer: tokenizer.get(directory)?, session, token_type_ids })
+    }
+
+    /// Embeds `texts` in batches of `batch_size`, as fastembed's `TextEmbedding::embed` did:
+    /// each batch padded to its longest text, mean-pooled over the attention mask, and
+    /// L2-normalised.
+    fn embed(&mut self, texts: Vec<String>, batch_size: usize) -> Result<Vec<Vec<f32>>> {
+        let internal = |error: &dyn std::fmt::Display| Error::Internal(error.to_string());
+        let mut vectors = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(batch_size) {
+            let encodings = self.tokenizer.encode_batch(batch.iter().map(String::as_str).collect::<Vec<_>>(), true).map_err(|error| internal(&error))?;
+            let length = encodings.first().ok_or_else(|| Error::Internal("Empty embedding batch".into()))?.len();
+            let shape = (encodings.len(), length);
+            let mut ids = Vec::with_capacity(shape.0 * shape.1);
+            let mut mask = Vec::with_capacity(shape.0 * shape.1);
+            let mut types = Vec::with_capacity(shape.0 * shape.1);
+            for encoding in &encodings {
+                ids.extend(encoding.get_ids().iter().map(|&id| id as i64));
+                mask.extend(encoding.get_attention_mask().iter().map(|&bit| bit as i64));
+                types.extend(encoding.get_type_ids().iter().map(|&kind| kind as i64));
+            }
+            let array = |values: Vec<i64>| Array2::from_shape_vec(shape, values).map_err(|error| internal(&error));
+            let attention_mask = array(mask)?;
+            let mut inputs = ort::inputs![
+                "input_ids" => Value::from_array(array(ids)?).map_err(|error| internal(&error))?,
+                "attention_mask" => Value::from_array(attention_mask.clone()).map_err(|error| internal(&error))?,
+            ];
+            if self.token_type_ids { inputs.push(("token_type_ids".into(), Value::from_array(array(types)?).map_err(|error| internal(&error))?.into())); }
+            let outputs = self.session.run(inputs).map_err(|error| internal(&error))?
+                .into_iter().map(|(name, value)| (name.to_string(), value)).collect();
+            let pooled = SingleBatchOutput { outputs, attention_mask_array: attention_mask }
+                .select_and_pool_output(&OUTPUTS, Some(Pooling::Mean)).map_err(|error| internal(&error))?;
+            for row in pooled.rows() {
+                vectors.push(normalize(row.as_slice().ok_or_else(|| Error::Internal("Failed to convert array row to slice".into()))?));
+            }
+        }
+        Ok(vectors)
     }
 
     pub fn query(&mut self, query: &str) -> Result<Vec<f32>> {
@@ -175,7 +243,7 @@ impl Embedder {
         const PREFIX: &str = "query: ";
         let text = format!("{PREFIX}{query}");
         if self.token_count(&text)? <= 512 { return Ok((self.embed_query(text)?, query.len())); }
-        let encoding = self.model.tokenizer.encode(text.as_str(), false).map_err(|e| Error::Internal(e.to_string()))?;
+        let encoding = self.tokenizer.encode(text.as_str(), false).map_err(|e| Error::Internal(e.to_string()))?;
         let offsets = encoding.get_offsets();
         // Two positions are reserved for the special tokens the model adds.
         let mut keep = offsets.len().min(510);
@@ -189,7 +257,7 @@ impl Embedder {
     }
 
     fn embed_query(&mut self, text: String) -> Result<Vec<f32>> {
-        let mut embeddings = self.model.embed(vec![text],Some(1)).map_err(|e| Error::Internal(e.to_string()))?;
+        let mut embeddings = self.embed(vec![text],1)?;
         let vector = embeddings.pop().ok_or_else(|| Error::Internal("Model returned no query vector".into()))?;
         validate_vector(&vector)?;
         Ok(vector)
@@ -202,7 +270,7 @@ impl Embedder {
         if overhead > 192 {
             return Err(Error::Invalid("Title and applicability exceed 192 model tokens; move detail into body".into()));
         }
-        let encoding = self.model.tokenizer.encode(input.body.as_str(),false).map_err(|e| Error::Internal(e.to_string()))?;
+        let encoding = self.tokenizer.encode(input.body.as_str(),false).map_err(|e| Error::Internal(e.to_string()))?;
         let offsets = encoding.get_offsets();
         if offsets.is_empty() { return Err(Error::Invalid("Body contains no indexable tokens".into())); }
         let budget = 448 - overhead;
@@ -224,7 +292,7 @@ impl Embedder {
             if stop == offsets.len() { break; }
             index = stop - 64;
         }
-        let vectors = self.model.embed(texts,Some(8)).map_err(|e| Error::Internal(e.to_string()))?;
+        let vectors = self.embed(texts,8)?;
         if vectors.len() != ranges.len() { return Err(Error::Internal("Model returned an incorrect chunk count".into())); }
         ranges.into_iter().zip(vectors).map(|((start,end),vector)| {
             validate_vector(&vector)?;
@@ -233,16 +301,16 @@ impl Embedder {
     }
 
     fn token_count(&self, text: &str) -> Result<usize> {
-        // The pinned fastembed tokenizer uses BatchLongest, so a single encoding has
+        // The tokenizer pads to the batch's longest text, so a single encoding has
         // no extra padding. Avoid copying the large multilingual vocabulary per call.
-        Ok(self.model.tokenizer.encode(text,true).map_err(|e| Error::Internal(e.to_string()))?.len())
+        Ok(self.tokenizer.encode(text,true).map_err(|e| Error::Internal(e.to_string()))?.len())
     }
 
     #[cfg(feature = "server")]
     pub fn passage_ranges(&self, title: &str, text: &str) -> Result<Vec<(usize, usize)>> {
         let prefix = self.passage_prefix(title)?;
         let budget = 448 - self.token_count(&prefix)?;
-        let encoding = self.model.tokenizer.encode(text, false).map_err(|error| Error::Internal(error.to_string()))?;
+        let encoding = self.tokenizer.encode(text, false).map_err(|error| Error::Internal(error.to_string()))?;
         let offsets = encoding.get_offsets();
         let mut ranges = Vec::new();
         let mut index = 0;
@@ -266,7 +334,7 @@ impl Embedder {
         for input in &inputs {
             if self.token_count(input)? > 512 { return Err(Error::Invalid("Document chunk exceeds model token window".into())); }
         }
-        let vectors = self.model.embed(inputs, Some(4)).map_err(|error| Error::Internal(error.to_string()))?;
+        let vectors = self.embed(inputs, 4)?;
         if vectors.len() != count { return Err(Error::Internal("Model returned an incorrect chunk count".into())); }
         for vector in &vectors { validate_vector(vector)?; }
         Ok(vectors)
@@ -326,6 +394,93 @@ pub enum PassageContext<'a> {
     Experience { applicability: &'a str, tags: &'a [String] },
 }
 
+/// The tokenizer as fastembed 7.1.1's `load_tokenizer` set it up for a 512-token model,
+/// without truncation: callers check the model window themselves.
+fn load_tokenizer(directory: &Path) -> Result<Tokenizer> {
+    let json = |name: &str| -> Result<serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(directory.join(name))?).map_err(|error| Error::ModelUnavailable(format!("{name}: {error}")))
+    };
+    let (config, special_tokens, tokenizer_config) = (json("config.json")?, json("special_tokens_map.json")?, json("tokenizer_config.json")?);
+    let invalid = |error: &dyn std::fmt::Display| Error::ModelUnavailable(format!("tokenizer: {error}"));
+    let mut tokenizer = Tokenizer::from_bytes(std::fs::read(directory.join("tokenizer.json"))?).map_err(|error| invalid(&error))?;
+    let pad_token = tokenizer_config["pad_token"].as_str().or_else(|| tokenizer_config["pad_token"]["content"].as_str())
+        .ok_or_else(|| invalid(&"tokenizer_config.json has no pad_token"))?.to_owned();
+    let pad_id = config["pad_token_id"].as_u64().map(|id| id as u32).or_else(|| tokenizer.token_to_id(&pad_token)).unwrap_or(0);
+    tokenizer.with_padding(Some(PaddingParams { strategy: PaddingStrategy::BatchLongest, pad_token, pad_id, ..Default::default() }));
+    tokenizer.with_truncation(None).map_err(|error| invalid(&error))?;
+    if let serde_json::Value::Object(tokens) = special_tokens {
+        for value in tokens.values() {
+            let token = if let Some(content) = value.as_str() {
+                AddedToken { content: content.into(), special: true, ..Default::default() }
+            } else if let (Some(content), Some(single_word), Some(lstrip), Some(rstrip), Some(normalized)) = (value["content"].as_str(),
+                value["single_word"].as_bool(), value["lstrip"].as_bool(), value["rstrip"].as_bool(), value["normalized"].as_bool()) {
+                AddedToken { content: content.into(), special: true, single_word, lstrip, rstrip, normalized }
+            } else { continue };
+            tokenizer.add_special_tokens([token]).map_err(|error| invalid(&error))?;
+        }
+    }
+    Ok(tokenizer)
+}
+
+/// fastembed 7.1.1's `normalize`, operation for operation.
+fn normalize(vector: &[f32]) -> Vec<f32> {
+    let norm = (vector.iter().map(|value| value * value).sum::<f32>()).sqrt();
+    let epsilon = 1e-12;
+    vector.iter().map(|&value| value / (norm + epsilon)).collect()
+}
+
 pub fn offline_path(path: Option<PathBuf>) -> Result<Option<PathBuf>> {
     path.map(|p| p.canonicalize().map_err(Error::from)).transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A model directory with only a tiny word-level tokenizer and the JSON files beside it.
+    fn tokenizer_directory() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("tokenizer.json"), br#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null, "decoder": null,
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {"[UNK]": 0, "[PAD]": 1, "hello": 2, "<mask>": 3}}}"#).unwrap();
+        std::fs::write(directory.path().join("config.json"), br#"{"pad_token_id": 1}"#).unwrap();
+        std::fs::write(directory.path().join("tokenizer_config.json"), br#"{"model_max_length": 512, "pad_token": "[PAD]"}"#).unwrap();
+        std::fs::write(directory.path().join("special_tokens_map.json"), br#"{"pad_token": "[PAD]",
+            "mask_token": {"content": "<mask>", "single_word": false, "lstrip": true, "rstrip": false, "normalized": false}}"#).unwrap();
+        directory
+    }
+
+    #[test]
+    fn models_share_one_tokenizer_until_the_last_drops_it() {
+        let directory = tokenizer_directory();
+        let shared = SharedTokenizer::default();
+        let first = shared.get(directory.path()).unwrap();
+        let second = shared.get(directory.path()).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let weak = Arc::downgrade(&first);
+        drop((first, second));
+        assert!(weak.upgrade().is_none(), "the shared slot must not keep the tokenizer alive");
+        let again = shared.get(directory.path()).unwrap();
+        assert_eq!(Arc::strong_count(&again), 1, "a new tokenizer is loaded after the last model dropped the old one");
+    }
+
+    #[test]
+    fn tokenizer_pads_batches_to_the_longest_text_without_truncation() {
+        let directory = tokenizer_directory();
+        let tokenizer = load_tokenizer(directory.path()).unwrap();
+        let batch = tokenizer.encode_batch(vec!["hello", "hello hello hello"], true).unwrap();
+        assert_eq!(batch[0].get_ids(), &[2, 1, 1]);
+        assert_eq!(batch[0].get_attention_mask(), &[1, 0, 0]);
+        assert_eq!(batch[1].get_ids(), &[2, 2, 2]);
+        let long = vec!["hello"; 600].join(" ");
+        assert_eq!(tokenizer.encode(long.as_str(), true).unwrap().len(), 600);
+        assert!(tokenizer.get_added_vocabulary().is_special_token("<mask>"));
+    }
+
+    #[test]
+    fn normalize_scales_to_unit_length_and_keeps_zero() {
+        let vector = normalize(&[3.0, -4.0]);
+        assert!((vector[0] - 0.6).abs() < 1e-6 && (vector[1] + 0.8).abs() < 1e-6);
+        assert_eq!(normalize(&[0.0, 0.0]), vec![0.0, 0.0]);
+    }
 }
