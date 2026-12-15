@@ -189,7 +189,7 @@ Windows 打包需要 NSIS，macOS 打包需要系统 `hdiutil`。macOS 使用本
 
 - **单库事务**：rusqlite 内置 SQLite + sqlite-vec + FTS5；正文、评分、分块和索引同事务提交，WAL + `synchronous=FULL`。选择一致性和本地部署简洁性。
 - **精确检索**：持久化仍为 384 维 float32 BLOB；首次语义查询加载精简的文档元数据和归一化向量，热查询在内存中计算全部符合条件的分块，不量化、不使用 ANN。只读取最终命中文档的完整正文。数据库变更使缓存刷新，本进程评分直接更新缓存；外部连接的提交通过 SQLite `data_version` 检测。每次搜索在同一读事务中读取索引、全文匹配和正文。耗时及缓存内存随分块数增长，十万条长文不等于十万个向量；无需迁移数据库或重新生成向量。
-- **模型复用**：固定 E5-small 模型、tokenizer、校验值、前缀和切块策略；CPU 推理两线程并关闭空闲自旋，最近 128 个查询向量使用有界 LRU 缓存；不缓存搜索结果，评分、纠错和删除立即参与下一次经验检索。向量化不调用外部模型服务；服务器版问答的模型调用与外发范围见 [服务器文档](docs/server.md)。
+- **模型复用**：固定 E5-small 模型、tokenizer、校验值、前缀和切块策略；CPU 推理两线程并关闭空闲自旋，最近 128 个查询向量使用有界 LRU 缓存；tokenizers 用 `vendor/` 中打过补丁的 0.23.2（Unigram 前缀树改为紧凑数组，tokenizer 内存约 250 MB 降到约 50 MB，分词不变，说明见 [vendor/README.md](vendor/README.md)）；不缓存搜索结果，评分、纠错和删除立即参与下一次经验检索。向量化不调用外部模型服务；服务器版问答的模型调用与外发范围见 [服务器文档](docs/server.md)。
 - **共享后台**：Unix 文件 socket / Windows 命名管道，当前用户访问；文件锁保证单实例，CLI 和桌面使用同一协议。数据库文件应放在本机磁盘，不支持通过网络共享目录实现多人并发。
 - **维护语义**：覆盖纠错、无历史；修订号阻止过期覆盖；人工/AI 评分与检索相关性、来源证据分离。
 
@@ -202,6 +202,8 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 # 真实模型长正文验证：先初始化本项目的专用验证目录。
 ./target/release/zhishu --data-dir .local/validation init
 cargo test --test embedding -- --ignored
+# 打过补丁的 tokenizers（vendor/README.md）与上游 0.23.2 的分词逐个 token 一致。
+cargo test --test tokenizer -- --ignored
 # 网页服务的导入与问答（本地模拟 Chat Completions 流式接口）；模型目录也可用 ZHISHU_TEST_MODEL_DIR 指定。
 cargo test --test server -- --ignored
 # 通过实际 CLI 验证写入、检索、纠错、评分和删除，验证数据会清理。

@@ -93,3 +93,8 @@ strip = "debuginfo"
 
 [profile.dev]
 debug = 1
+
+[patch.crates-io]
+# tokenizers 0.23.2 with a compact Unigram trie: the tokenizer takes about 200 MB less memory.
+# What changed and how to upgrade: vendor/README.md.
+tokenizers = { path = "vendor/tokenizers-0.23.2" }

@@ -43,6 +43,8 @@ jobs:
         run: |
           target/release/zhishu --data-dir .local/validation init
           cargo test --locked --test embedding -- --ignored
+          # The patched tokenizers in vendor/ must tokenize exactly as upstream 0.23.2.
+          cargo test --locked --test tokenizer -- --ignored
           # Web service import and question answering (mock Chat Completions server) with the real model.
           cargo test --locked --test server -- --ignored
           cargo run --locked --release --example evaluate -- --model-dir .local/validation/model --output .local/retrieval-report.json
